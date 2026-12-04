@@ -10,7 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@oddbird/popover-polyfill": "^0.6.1"
+    "@oddbird/popover-polyfill": "^0.7.3"
   },
   "devDependencies": {
     "typescript": "^5.8.2",
