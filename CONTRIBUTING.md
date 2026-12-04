@@ -11,10 +11,11 @@ Before proposing a feature or opening a pull request, read:
 Every contribution must preserve Sidear's core invariants:
 
 1. **Honest layering, zero dual paths**: Pipeline capabilities (audio capture, replay, ASR, native audio-LLM, fast LLM, managed CLI agent runner, TTS, subtitle/audio/archive sinks) must subclass one of the 3 symmetric ABCs (`Source.run(ctx)`, `Processor.on_event(ctx, event)`, `Sink.on_event(ctx, event)`) in `src/sidear/core/base.py`, with explicit `subscribes` (`()` matches nothing; wildcard requires `("*",)`). External transport/control adapters (`src/sidear/server.py` and `src/sidear/mcp_bridge.py` `McpBridge`) sit directly over `SessionManager` — never fake `Processor` inheritance.
-2. **Audio boundary & `audio.eos`**: Raw PCM frames stay in `AudioRingBuffer` (ephemeral in-memory by default); high-frequency `audio.chunk` events circulate strictly as ephemeral live dispatches carrying `audio_ref` pointers (excluded from semantic log history and default UI WS/SSE streams). Sources and WS ingest emit `audio.eos` (`ctx.end_track(track)`) so ASR flushes trailing speech cleanly.
-3. **Uniform gating**: Slow or external-API `Processor` plugins must rely on `GatePolicy` (`cooldown_ms`, `single_flight`, `min_chars`, `predicate`) rather than ad-hoc background queues.
-4. **Read-only agent sandboxing**: Any `Processor` invoking external CLI agents (`agy`, `codex`, etc.) on live speech must enforce a strictly read-only sandbox (see [SECURITY.md](SECURITY.md)).
-5. **Offline-deterministic tests**: Unit and integration tests must run cleanly without live API keys or network calls.
+2. **Single mechanism per job**: Do not duplicate servers, transports, or thin wrapper helpers. `sidear serve` is the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (including `--replay WAV`); `sidear replay <wav>` is pure local CLI replay (no HTTP server); `sidear mcp` is pure `stdio` MCP.
+3. **Audio boundary & `audio.eos`**: Raw PCM frames stay in `AudioRingBuffer` (ephemeral in-memory by default); high-frequency `audio.chunk` events circulate strictly as ephemeral live dispatches carrying `audio_ref` pointers (excluded from semantic log history and default UI WS/SSE streams). Sources and WS ingest emit `audio.eos` (`ctx.end_track(track)`) so ASR flushes trailing speech cleanly.
+4. **Uniform gating**: Slow or external-API `Processor` plugins must rely on `GatePolicy` (`cooldown_ms`, `single_flight`, `min_chars`, `predicate`) rather than ad-hoc background queues.
+5. **Read-only agent sandboxing**: Any `Processor` invoking external CLI agents (`agy`, `codex`, etc.) on live speech must enforce a strictly read-only sandbox (see [SECURITY.md](SECURITY.md)).
+6. **Offline-deterministic tests**: Unit and integration tests must run cleanly without live API keys or network calls.
 
 ## Development Workflow
 
@@ -59,4 +60,4 @@ Every contribution must preserve Sidear's core invariants:
 - [ ] `uv run --frozen ruff check .` and `uv run --frozen pytest` pass without live API keys.
 - [ ] `npm run typecheck` and `npm run build` pass in `web/` (when touching frontend files).
 - [ ] No secrets, `.env` files, or private audio assets are included in the diff.
-- [ ] Documentation (`README.md`, `README_CN.md`, or `design/architecture.md`) is updated if contracts or CLI commands change.
+- [ ] Documentation (`README.md`, `README_CN.md`, `AGENTS.md`, or `design/architecture.md`) is updated if contracts or CLI commands change.

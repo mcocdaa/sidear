@@ -60,6 +60,7 @@ flowchart TD
 2. **无「快轨 API 路径 vs 慢轨 Agent 路径」**：`LLMProcessor` 和 `AgentProcessor` 都是 `Processor` 子类，统一受基类 `GatePolicy`（冷却、去重、单飞合并）调度。
 3. **外部控制/传输层不做伪 `Processor` 继承**：`server.py` 与 `McpBridge`（`src/sidear/mcp_bridge.py`）直接构建在 `SessionManager` 之上提供外部读写与推流，而非空实现 `on_event` 的伪插件；仅当需要由内核按事件托管触发外部 CLI Agent 时，才通过 `AgentProcessor` 接入总线。
 4. **无「`mic == 我` 特判路径」**：所有 `Track`（`mic` / `sys` / `file`）一视同仁进总线；说话人按轨道前缀隔离并由可变映射表支持改名与跨轨合并，天然兼容单人线上、会议室多人与纯线下开会。
+5. **无「多套重复服务/传输入口」**：CLI 严格遵循单一机制原则——`sidear serve` 是唯一的 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务入口（支持 `--replay WAV` 复用同一服务器做 Web UI + `/mcp` 回放）；`sidear replay <wav>` 仅做纯本地 CLI 回放（无 HTTP 服务）；`sidear mcp` 仅做纯 `stdio` MCP 桥接。
 
 ---
 
@@ -120,7 +121,7 @@ class Sink(ABC):
 - **对称签名**：`Source.run(ctx)`、`Processor.on_event(ctx, event)`、`Sink.on_event(ctx, event)` 统一以 `SessionContext` 为入口；`SidearRuntime` 提供 `wait_sources_and_flush()`，并在 `stop()` 中严格按「停 Source → `flush_all()` → `bus.drain()` → `bus.stop()` → 逆序停 Processor/Sink → `audio.close()`」顺序释放资源。
 - **显式通配**：`subscribes = ()` 默认**不匹配任何事件**，避免插件静默消费全总线；通配订阅必须显式声明 `("*",)`。
 - **原子序号与状态投影**：`EventBus.publish()` 先执行状态校验与投影再提交单调 `seq`（失败回滚，零序号空洞）；已 `final` 的字幕段拒收迟到的 `transcript.delta` 降级覆盖。
-- **冻结快照契约（`SessionContext.snapshot()`）**：返回 `{session_id, last_seq, speakers, segments, states, cards}`（无冗余 `events_count`，自动清理已过 `ttl_sec` 的卡片）。
+- **冻结快照契约（`SessionContext.snapshot()`）**：返回 `{session_id, last_seq, speakers, segments, states, cards}`（自动清理已过 `ttl_sec` 的卡片）。说话人改名、角色/颜色修改、合并与解并统一经 `SessionContext.update_speaker()` 发出 `speaker.updated`。
 
 ### 4.2 核心事件集（6 组 / 8 个规范 `EventType`）
 
@@ -134,6 +135,14 @@ class Sink(ABC):
 | `card.emit` | `card_id`, `plugin`, `kind`, `title`, `body`, `ttl_sec?` | 入日志 + UI 流（上限 100，TTL 过期清理） | `LLM` / `Agent` / `McpBridge` → 瞬时提示区 |
 | `media.out` | `mime`, `audio_ref`, `channel` | 入日志 + UI 流 | `TTS` / `AudioLLM` → `AudioOutSink` |
 
+### 4.3 CLI 单一机制契约
+
+| 命令 | 职责 | 参数契约 |
+|---|---|---|
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持 `--replay WAV` 复用同一服务做 Web UI + `/mcp` 回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（`FileReplaySource -> Core -> ASR -> CliSubtitleSink`，不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` MCP 服务（供 `agy` / `codex` 接入；Streamable HTTP `/mcp` 统一使用 `sidear serve`） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
+
 ---
 
 ## 5. v0 最小闭环与已锁定策略
@@ -146,7 +155,7 @@ class Sink(ABC):
 **已锁定默认策略**：
 1. **原始音频隐私默认**：`AudioRingBuffer` 默认**仅内存环缓（关会即焚）**，仅在显式开启 `--record` / `record_dir` 时落盘按轨 WAV。
 2. **多轨说话人默认隔离**：各轨道 `speaker_id` 默认带轨道前缀（`mic:spk_1` / `sys:spk_1` / `file:spk_1`），统一 8 色调色板，支持经 `speaker.updated` 改名、合并与解并。
-3. **v0 单/显式会话边界**：外部 HTTP/WS/MCP 仅访问 `SessionManager` 已注册的会话，未知 `session_id` 明确拒绝（`404` / `4404` / `ValueError`）。
+3. **v0 显式会话边界**：`SessionManager` 仅提供显式 `create()` / `get()`；外部 HTTP/WS/MCP 访问未知 `session_id` 明确拒绝（`404` / `4404` / `ValueError`）。
 
 **v0 明确不做（防膨胀边界）**：
 - 不做桌面 Tauri 透明悬浮壳与跨 OS 进程级音频采集；

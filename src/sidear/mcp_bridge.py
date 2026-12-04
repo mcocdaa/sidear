@@ -8,7 +8,6 @@ from typing import Any, Literal
 
 from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 
 from sidear import __version__
@@ -20,9 +19,7 @@ class McpBridge:
 
     Sibling to ``sidear.server`` (not a ``Processor``): exposes live transcripts,
     speakers, rolling states, and context documents over Streamable HTTP (``/mcp``)
-    or stdio transport for terminal CLI agents such as ``agy`` and ``codex``.
-    All mutations flow back onto the single-path ``EventBus`` via
-    ``state.patch`` and ``card.emit``.
+    or stdio transport. All mutations flow back onto the single-path ``EventBus``.
     """
 
     def __init__(
@@ -34,10 +31,7 @@ class McpBridge:
     ) -> None:
         if isinstance(sessions, SessionContext):
             default_session_id = sessions.session_id
-        self.sessions = coerce_session_manager(
-            sessions,
-            default_session_id=default_session_id,
-        )
+        self.sessions = coerce_session_manager(sessions, default_session_id=default_session_id)
         self.default_session_id = default_session_id
         self.mcp = MCPServer(
             name=server_name,
@@ -67,11 +61,7 @@ class McpBridge:
         ) -> dict[str, Any]:
             """Read recent transcript segments from a live Sidear session."""
             ctx = self._get_session(session_id)
-            segments = ctx.get_segments(
-                final_only=final_only,
-                limit=limit,
-                speaker_id=speaker_id,
-            )
+            segments = ctx.get_segments(final_only=final_only, limit=limit, speaker_id=speaker_id)
             enriched: list[dict[str, Any]] = []
             for seg in segments:
                 row = seg.model_dump()
@@ -79,11 +69,7 @@ class McpBridge:
                 row["speaker_name"] = profile.name if profile is not None else seg.speaker_id
                 row["speaker_role"] = profile.role if profile is not None else None
                 enriched.append(row)
-            return {
-                "session_id": ctx.session_id,
-                "count": len(enriched),
-                "segments": enriched,
-            }
+            return {"session_id": ctx.session_id, "count": len(enriched), "segments": enriched}
 
         @self.mcp.tool()
         def session_get_speakers(
@@ -92,17 +78,12 @@ class McpBridge:
         ) -> dict[str, Any]:
             """List speaker profiles for a live Sidear session."""
             ctx = self._get_session(session_id)
-            profiles = ctx.speakers.all_profiles()
             speakers = [
                 prof.model_dump()
-                for prof in profiles.values()
+                for prof in ctx.speakers.all_profiles().values()
                 if include_merged or prof.merged_into is None
             ]
-            return {
-                "session_id": ctx.session_id,
-                "count": len(speakers),
-                "speakers": speakers,
-            }
+            return {"session_id": ctx.session_id, "count": len(speakers), "speakers": speakers}
 
         @self.mcp.tool()
         def session_get_state(
@@ -118,10 +99,7 @@ class McpBridge:
                     "exists": namespace in ctx.states,
                     "data": ctx.states.get(namespace),
                 }
-            return {
-                "session_id": ctx.session_id,
-                "states": dict(ctx.states),
-            }
+            return {"session_id": ctx.session_id, "states": dict(ctx.states)}
 
         @self.mcp.tool()
         def session_get_context(
@@ -190,24 +168,6 @@ class McpBridge:
                 "card": card.model_dump() if card is not None else None,
             }
 
-    def streamable_http_app(
-        self,
-        *,
-        path: str = "/mcp",
-        host: str = "127.0.0.1",
-        json_response: bool = False,
-        stateless_http: bool = False,
-        transport_security: TransportSecuritySettings | None = None,
-    ) -> Starlette:
-        """Build the Starlette Streamable HTTP ASGI app for this MCP server."""
-        return self.mcp.streamable_http_app(
-            streamable_http_path=path,
-            host=host,
-            json_response=json_response,
-            stateless_http=stateless_http,
-            transport_security=transport_security,
-        )
-
     def mount_on(
         self,
         app: FastAPI,
@@ -215,23 +175,14 @@ class McpBridge:
         path: str = "/mcp",
         host: str = "127.0.0.1",
         json_response: bool = False,
-        stateless_http: bool = False,
-        transport_security: TransportSecuritySettings | None = None,
     ) -> Starlette:
-        """Mount Streamable HTTP MCP directly onto ``app`` at ``path`` without 307 redirects.
-
-        Also composes ``mcp.session_manager.run()`` into ``app.router.lifespan_context``
-        so the Streamable HTTP task group starts and shuts down cleanly with FastAPI.
-        """
-        sub_app = self.streamable_http_app(
-            path=path,
+        """Mount Streamable HTTP MCP directly onto ``app`` at ``path`` and compose lifespan."""
+        sub_app = self.mcp.streamable_http_app(
+            streamable_http_path=path,
             host=host,
             json_response=json_response,
-            stateless_http=stateless_http,
-            transport_security=transport_security,
         )
         app.router.routes.extend(sub_app.routes)
-
         orig_lifespan = app.router.lifespan_context
 
         @contextlib.asynccontextmanager

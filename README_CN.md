@@ -104,15 +104,24 @@ cd web && npm install && npm run build && cd ..
 > 提示：本地运行建议加上 `uv run --frozen ...`，可直接使用锁定的依赖环境而不改写 `uv.lock`。
 
 ```bash
-# 启动 HTTP / SSE / WS 服务 + Web Sink + Streamable HTTP /mcp（默认 http://127.0.0.1:8765）
+# 1. 启动唯一的 HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp 服务（默认 http://127.0.0.1:8765）
 uv run --frozen sidear serve
 
-# 回放本地 WAV 音频（加 --serve 可在 Web Sink 实时查看，加 --asr mock 可离线演示）
-uv run --frozen sidear replay path/to/audio.wav
+#    或在同一服务中回放本地 WAV 并通过 Web UI + /mcp 实时查看（加 --asr mock --fast 可离线演示）
+uv run --frozen sidear serve --replay path/to/audio.wav
 
-# 独立运行 Live MCP 桥接（默认 stdio，可选 --transport streamable-http）
+# 2. 纯本地 CLI 回放（FileReplaySource -> Core -> ASR -> CliSubtitleSink，不启动 HTTP 服务）
+uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
+
+# 3. 纯 stdio Live MCP 服务（供 agy / codex 接入；Streamable HTTP /mcp 请使用 sidear serve）
 uv run --frozen sidear mcp
 ```
+
+| 命令 | 职责 | 选项 |
+|---|---|---|
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（含 Web UI 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
 
 若需要前端热更新开发（`http://localhost:5173`，自动将 `/api` 和 `/ws` 代理至 `127.0.0.1:8765`）：
 
@@ -137,13 +146,13 @@ cd web && npm run typecheck && npm run build
 | 接口 | 用途 |
 |---|---|
 | `GET /api/health` | 健康检查与版本信息 |
-| `GET /api/sessions/{session_id}/snapshot` | 冻结会话快照：`{session_id, last_seq, speakers, segments, states, cards}`（已清理过期 TTL 卡片；无冗余 `events_count`） |
+| `GET /api/sessions/{session_id}/snapshot` | 冻结会话快照：`{session_id, last_seq, speakers, segments, states, cards}`（已清理过期 TTL 卡片） |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | 实时语义 JSON 事件流（默认不含 `audio.chunk`） |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE 回退事件流（`text/event-stream`，默认不含 `audio.chunk`） |
 | `WS /ws/sessions/{session_id}/audio/{track}` | 二进制 PCM16LE 16 kHz 单声道音频接入（`mic`、`sys`、`file` 等；断连自动发 `audio.eos`） |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | 改名、设置/清空 `role`、改色或合并/解并（`merge_into`），广播 `speaker.updated` |
 | `POST /api/sessions/{session_id}/cards` | 推送瞬时伴侣卡片，广播 `card.emit` |
-| `POST /mcp`（Streamable HTTP，或 `sidear mcp` stdio） | `McpBridge` 提供的 6 个 Live MCP 工具：`session_get_transcript`、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_patch_state`、`session_emit_card` |
+| `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 6 个 Live MCP 工具：`session_get_transcript`、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_patch_state`、`session_emit_card` |
 
 ---
 

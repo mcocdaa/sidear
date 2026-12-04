@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
-from sidear.cli import build_serve_app, load_dotenv, main
+from sidear.cli import build_parser, build_serve_app, load_dotenv, main
 from sidear.core import (
     SAMPLE_RATE,
     SPEAKER_PALETTE,
@@ -178,10 +178,12 @@ async def test_deepseek_asr_eof_flush_and_max_utterance_split(tmp_path: Path) ->
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         ctx = SessionContext("ds-flush")
-        asr = DeepSeekASRProcessor(
+        class _OverlapASR(DeepSeekASRProcessor):
+            overlap_ms = 200
+
+        asr = _OverlapASR(
             api_key="test-key",
             max_utterance_ms=1_500,
-            overlap_ms=200,
             min_speech_ms=300,
             emit_deltas=False,
             http_client=client,
@@ -236,15 +238,17 @@ async def test_deepseek_asr_deltas_and_retry_backoff_and_errors() -> None:
 
         ctx.bus.subscribe((EventType.TRANSCRIPT_DELTA, EventType.TRANSCRIPT_FINAL), _record)
 
-        asr = DeepSeekASRProcessor(
+        class _FastRetryASR(DeepSeekASRProcessor):
+            delta_interval_ms = 600
+            retry_base_delay_sec = 0.001
+            max_retries = 3
+
+        asr = _FastRetryASR(
             api_key="test-key",
             vad_rms_threshold=350.0,
             silence_ms=600,
             min_speech_ms=300,
             emit_deltas=True,
-            delta_interval_ms=600,
-            retry_base_delay_sec=0.001,
-            max_retries=3,
             http_client=client,
         )
         rt = SidearRuntime(ctx).add_processor(asr)
@@ -306,10 +310,10 @@ async def test_deepseek_asr_non_retryable_400_and_empty_text_suppressed() -> Non
             silence_ms=500,
             min_speech_ms=300,
             emit_deltas=False,
-            max_retries=3,
-            retry_base_delay_sec=0.001,
             http_client=client,
         )
+        asr.max_retries = 3
+        asr.retry_base_delay_sec = 0.001
         rt = SidearRuntime(ctx).add_processor(asr)
         await rt.start()
         try:
@@ -391,11 +395,11 @@ async def test_deepseek_asr_transport_retry_and_stale_delta_cancelled() -> None:
             silence_ms=500,
             min_speech_ms=300,
             emit_deltas=True,
-            delta_interval_ms=400,
-            retry_base_delay_sec=0.001,
-            max_retries=3,
             http_client=client,
         )
+        asr.delta_interval_ms = 400
+        asr.retry_base_delay_sec = 0.001
+        asr.max_retries = 3
         rt = SidearRuntime(ctx).add_processor(asr)
         await rt.start()
         try:
@@ -620,8 +624,8 @@ async def test_cli_subtitle_sink_speaker_updates_and_cards() -> None:
     rt = SidearRuntime(ctx).add_sink(sink)
     await rt.start()
     try:
-        await ctx.rename_speaker("mic:spk_1", "Alice", role="Interviewer")
-        await ctx.merge_speakers("sys:spk_2", "mic:spk_1")
+        await ctx.update_speaker("mic:spk_1", name="Alice", role="Interviewer")
+        await ctx.update_speaker("sys:spk_2", merge_into="mic:spk_1")
         await ctx.emit(
             EventType.TRANSCRIPT_FINAL,
             source="mock-asr",
@@ -718,8 +722,8 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
             "t_end": 4.2,
         },
     )
-    await ctx.rename_speaker("sys:spk_1", "Zhang San", role="Candidate")
-    await ctx.merge_speakers("sys:spk_2", "sys:spk_1")
+    await ctx.update_speaker("sys:spk_1", name="Zhang San", role="Candidate")
+    await ctx.update_speaker("sys:spk_2", merge_into="sys:spk_1")
 
     bridge = McpBridge(sessions, default_session_id="interview-1")
     assert not isinstance(bridge, Processor)
@@ -1009,19 +1013,19 @@ async def test_build_serve_app_wires_runtime_and_mcp_cleanly(tmp_path: Path) -> 
             assert init.status_code == 200
 
 
-def test_cli_replay_with_serve_no_hold_uses_runtime_cleanly(
+def test_cli_serve_with_replay_no_hold_uses_runtime_cleanly(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     wav_path = _write_wav(tmp_path / "serve_replay.wav", _tone_pcm(1.0))
     rc = main(
         [
-            "replay",
+            "serve",
+            "--replay",
             str(wav_path),
             "--asr",
             "mock",
             "--fast",
-            "--serve",
             "--no-hold",
             "--port",
             "0",
@@ -1031,6 +1035,36 @@ def test_cli_replay_with_serve_no_hold_uses_runtime_cleanly(
     assert rc == 0
     captured = capsys.readouterr()
     assert "Welcome to Sidear live captioning" in captured.out
+
+
+def test_cli_single_mechanism_flags_reject_removed_duplicates(tmp_path: Path) -> None:
+    wav_path = _write_wav(tmp_path / "sample.wav", _tone_pcm(0.5))
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["replay", str(wav_path), "--serve"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["mcp", "--transport", "streamable-http"])
+
+
+async def test_build_serve_app_with_replay_source_populates_snapshot(tmp_path: Path) -> None:
+    wav_path = _write_wav(tmp_path / "lifespan_replay.wav", _tone_pcm(1.0))
+    done = asyncio.Event()
+    app, _runtime = build_serve_app(
+        session_id="replay-demo",
+        asr_mode="mock",
+        enable_mcp=False,
+        enable_cli_sink=False,
+        sources=(FileReplaySource(wav_path, realtime=False),),
+        on_sources_done=done.set,
+    )
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(done.wait(), timeout=5.0)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            snap = await client.get("/api/sessions/replay-demo/snapshot")
+            assert snap.status_code == 200
+            texts = [seg["text"] for seg in snap.json()["segments"] if seg["is_final"]]
+            assert any("Welcome to Sidear live captioning" in t for t in texts)
 
 
 def test_cli_mcp_with_bg_replay_wires_runtime_without_fake_processor(

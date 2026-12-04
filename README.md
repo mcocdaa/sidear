@@ -104,15 +104,24 @@ cd web && npm install && npm run build && cd ..
 > Tip: Use `uv run --frozen ...` locally to run against the locked environment without re-resolving `uv.lock`.
 
 ```bash
-# Start HTTP / SSE / WS server + Web Sink + Streamable HTTP /mcp (default: http://127.0.0.1:8765)
+# 1. Start the single HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp server (http://127.0.0.1:8765)
 uv run --frozen sidear serve
 
-# Replay a WAV file through the single-path pipeline (add --serve for live Web UI, --asr mock for offline)
-uv run --frozen sidear replay path/to/audio.wav
+#    Or replay a WAV file through the same live Web UI + /mcp server (add --asr mock --fast for offline)
+uv run --frozen sidear serve --replay path/to/audio.wav
 
-# Run standalone Live MCP bridge (stdio by default, or --transport streamable-http)
+# 2. Pure local CLI replay (FileReplaySource -> Core -> ASR -> CliSubtitleSink, no HTTP server)
+uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
+
+# 3. Pure stdio Live MCP server for CLI agents (agy / codex); for Streamable HTTP /mcp, use `sidear serve`
 uv run --frozen sidear mcp
 ```
+
+| Command | Role | Options |
+|---|---|---|
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (also supports live Web UI replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
 
 For frontend development with hot reload (`http://localhost:5173`, proxying `/api` and `/ws` to `127.0.0.1:8765`):
 
@@ -137,13 +146,13 @@ Default local endpoint: `http://127.0.0.1:8765`. In v0, unknown `session_id` ret
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/health` | Health & version check |
-| `GET /api/sessions/{session_id}/snapshot` | Frozen snapshot: `{session_id, last_seq, speakers, segments, states, cards}` (expired TTL cards pruned; no `events_count`) |
+| `GET /api/sessions/{session_id}/snapshot` | Frozen snapshot: `{session_id, last_seq, speakers, segments, states, cards}` (expired TTL cards pruned) |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | Real-time semantic JSON event stream (`audio.chunk` excluded by default) |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE fallback event stream (`text/event-stream`, `audio.chunk` excluded by default) |
 | `WS /ws/sessions/{session_id}/audio/{track}` | Binary PCM16LE 16 kHz mono audio ingest (`mic`, `sys`, `file`, etc.; emits `audio.eos` on disconnect) |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | Rename, set/clear `role`, set `color`, or merge/unmerge (`merge_into`) -> emits `speaker.updated` |
 | `POST /api/sessions/{session_id}/cards` | Push a transient companion card -> emits `card.emit` |
-| `POST /mcp` (Streamable HTTP, or `sidear mcp` stdio) | `McpBridge` Live MCP tools: `session_get_transcript`, `session_get_speakers`, `session_get_state`, `session_get_context`, `session_patch_state`, `session_emit_card` |
+| `POST /mcp` (Streamable HTTP via `sidear serve`, or `sidear mcp` stdio) | `McpBridge` Live MCP tools: `session_get_transcript`, `session_get_speakers`, `session_get_state`, `session_get_context`, `session_patch_state`, `session_emit_card` |
 
 ---
 

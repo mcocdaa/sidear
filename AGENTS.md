@@ -18,10 +18,14 @@ Read [design/architecture.md](design/architecture.md) before modifying architect
   - `subscribes = ()` matches **nothing**; wildcard requires explicit `("*",)`.
   - Every `Processor` is scheduled through `GatePolicy` (`cooldown_ms`, `single_flight`, `min_chars`, `predicate`).
 - **Strict session lookup & state contract**:
-  - Unknown `session_id` returns HTTP `404`, closes WS with `4404`, and raises `ValueError` in `McpBridge` (never silently spawns dead sessions).
-  - `SessionContext.snapshot()` returns `{session_id, last_seq, speakers, segments, states, cards}` (no `events_count`; TTL-expired cards pruned).
-  - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `speaker.updated`, with unified 8-color `SPEAKER_PALETTE`. Finalized segments ignore late `transcript.delta` demotion.
+  - `SessionManager` uses explicit `create()` / `get()`; unknown `session_id` returns HTTP `404`, closes WS with `4404`, and raises `ValueError` in `McpBridge` (never silently spawns dead sessions).
+  - `SessionContext.snapshot()` returns `{session_id, last_seq, speakers, segments, states, cards}` (TTL-expired cards pruned).
+  - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `SessionContext.update_speaker()` -> `speaker.updated`, with unified 8-color `SPEAKER_PALETTE`. Finalized segments ignore late `transcript.delta` demotion.
   - `SidearRuntime.stop()` shuts down cleanly in strict order: sources -> `flush_all()` -> `bus.drain()` -> `bus.stop()` -> processors/sinks -> `audio.close()`.
+- **Single-mechanism CLI**:
+  - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--replay WAV` for live Web UI + `/mcp` replay).
+  - `sidear replay <wav>`: pure local CLI replay (`FileReplaySource -> Core -> ASR -> CliSubtitleSink`, no HTTP server).
+  - `sidear mcp`: pure `stdio` MCP server for CLI agents (`agy` / `codex`). For Streamable HTTP `/mcp`, use `sidear serve`.
 
 ## Layout
 
@@ -32,7 +36,7 @@ Read [design/architecture.md](design/architecture.md) before modifying architect
 - `src/sidear/sinks/` — `Sink` plugins (`CliSubtitleSink`)
 - `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`)
 - `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`)
-- `src/sidear/cli.py` — CLI entry point (`sidear serve`, `sidear replay`, `sidear mcp`)
+- `src/sidear/cli.py` — single-mechanism CLI (`sidear serve [--replay WAV]`, `sidear replay <wav>`, `sidear mcp`)
 - `web/` — lean Preact + TypeScript + Vite thin Web Sink (<1,000 LOC)
 - `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`)
 
@@ -40,6 +44,9 @@ Read [design/architecture.md](design/architecture.md) before modifying architect
 
 ```bash
 uv sync --frozen                 # sync .venv without mutating uv.lock
+uv run --frozen sidear serve     # HTTP/WS/SSE/Web Sink + /mcp (add --replay WAV for Web UI replay)
+uv run --frozen sidear replay <wav> --asr mock --fast  # pure local CLI replay (no HTTP server)
+uv run --frozen sidear mcp       # pure stdio MCP server (use `sidear serve` for /mcp)
 uv run --frozen pytest           # run offline tests
 uv run --frozen ruff check .     # lint
 cd web && npm run typecheck && npm run build

@@ -28,12 +28,7 @@ class _MockTrackState:
 
 
 class MockASRProcessor(Processor):
-    """Deterministic zero-key ASR processor for offline demos and tests.
-
-    Accumulates per-track ``audio.chunk`` events, emits incremental
-    ``transcript.delta`` previews and locked ``transcript.final`` segments with
-    track-prefixed speaker IDs, and flushes trailing partial utterances at EOF.
-    """
+    """Deterministic zero-key ASR processor for offline demos and tests."""
 
     subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
@@ -71,21 +66,45 @@ class MockASRProcessor(Processor):
         idx = self._seg_counter
         self._seg_counter += 1
         raw_spk = self.speakers[idx % len(self.speakers)]
-        speaker_id = raw_spk if ":" in raw_spk else f"{track}:{raw_spk}"
         state = self._track_state(track)
         state.seg_id = f"{track}_mock_{self._seg_counter}"
         state.phrase = self.phrases[idx % len(self.phrases)]
-        state.speaker_id = speaker_id
+        state.speaker_id = raw_spk if ":" in raw_spk else f"{track}:{raw_spk}"
         state.chunks_in_seg = 1
         state.t_start = t_start
         state.t_end = t_end
         return state
 
-    @staticmethod
-    def _delta_preview(phrase: str, step: int, total_steps: int) -> str:
-        ratio = min(0.85, max(0.25, step / total_steps))
-        cut = max(1, int(len(phrase) * ratio))
-        return phrase[:cut].rstrip()
+    async def _emit_segment(
+        self,
+        ctx: SessionContext,
+        event_type: EventType,
+        track: str,
+        state: _MockTrackState,
+        text: str,
+        *,
+        seg_id: str | None = None,
+    ) -> None:
+        await ctx.emit(
+            event_type,
+            source=self.id,
+            payload={
+                "seg_id": seg_id or state.seg_id,
+                "track": track,
+                "speaker_id": state.speaker_id,
+                "text": text,
+                "t_start": state.t_start,
+                "t_end": state.t_end,
+            },
+        )
+
+    async def _emit_final(self, ctx: SessionContext, track: str, state: _MockTrackState) -> None:
+        seg_id, phrase = state.seg_id, state.phrase
+        state.seg_id = None
+        state.chunks_in_seg = 0
+        await self._emit_segment(
+            ctx, EventType.TRANSCRIPT_FINAL, track, state, phrase, seg_id=seg_id
+        )
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
@@ -111,52 +130,12 @@ class MockASRProcessor(Processor):
         if state.chunks_in_seg >= self.chunks_per_utterance:
             await self._emit_final(ctx, track, state)
         elif self.emit_deltas:
-            preview = self._delta_preview(
-                state.phrase,
-                state.chunks_in_seg,
-                self.chunks_per_utterance,
-            )
-            await ctx.emit(
-                EventType.TRANSCRIPT_DELTA,
-                source=self.id,
-                payload={
-                    "seg_id": state.seg_id,
-                    "track": track,
-                    "speaker_id": state.speaker_id,
-                    "text": preview,
-                    "t_start": state.t_start,
-                    "t_end": state.t_end,
-                },
-            )
+            ratio = min(0.85, max(0.25, state.chunks_in_seg / self.chunks_per_utterance))
+            preview = state.phrase[: max(1, int(len(state.phrase) * ratio))].rstrip()
+            await self._emit_segment(ctx, EventType.TRANSCRIPT_DELTA, track, state, preview)
 
     async def flush(self, ctx: SessionContext) -> None:
         """Finalize any in-progress mock utterances at source EOF."""
         for track, state in list(self._tracks.items()):
             if state.seg_id is not None:
                 await self._emit_final(ctx, track, state)
-
-    async def _emit_final(
-        self,
-        ctx: SessionContext,
-        track: str,
-        state: _MockTrackState,
-    ) -> None:
-        seg_id = state.seg_id
-        phrase = state.phrase
-        speaker_id = state.speaker_id
-        t_start = state.t_start
-        t_end = state.t_end
-        state.seg_id = None
-        state.chunks_in_seg = 0
-        await ctx.emit(
-            EventType.TRANSCRIPT_FINAL,
-            source=self.id,
-            payload={
-                "seg_id": seg_id,
-                "track": track,
-                "speaker_id": speaker_id,
-                "text": phrase,
-                "t_start": t_start,
-                "t_end": t_end,
-            },
-        )

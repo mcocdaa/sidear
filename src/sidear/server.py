@@ -49,19 +49,12 @@ def create_app(
     cors_origins: list[str] | None = None,
     sse_heartbeat_sec: float = 15.0,
 ) -> FastAPI:
-    """Build the Sidear HTTP/SSE/WS FastAPI application.
-
-    Exposes ``app.state.sessions`` and avoids a catch-all root Mount so callers
-    (such as ``cli.py`` or ``McpBridge``) can mount ``/mcp`` cleanly.
-    When ``sessions`` is ``None``, registers a single ``"default"`` session;
-    when an explicit ``SessionManager`` is passed, serves only its registered sessions.
-    """
+    """Build the Sidear HTTP/SSE/WS FastAPI application (strict session lookup)."""
     manager = coerce_session_manager(sessions, default_session_id="default")
     dist_dir = Path(web_dist_dir) if web_dist_dir is not None else DEFAULT_WEB_DIST
 
     app = FastAPI(title="Sidear", version=__version__)
     app.state.sessions = manager
-
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins if cors_origins is not None else DEFAULT_CORS_ORIGINS,
@@ -76,14 +69,20 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
         return ctx
 
+    async def _require_ws_session(websocket: WebSocket, session_id: str) -> SessionContext | None:
+        ctx = manager.get(session_id)
+        if ctx is None:
+            await websocket.accept()
+            await websocket.close(code=4404, reason=f"Session not found: {session_id}")
+        return ctx
+
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
     @app.get("/api/sessions/{session_id}/snapshot")
     async def get_snapshot(session_id: str) -> dict[str, Any]:
-        ctx = _require_session(session_id)
-        return ctx.snapshot()
+        return _require_session(session_id).snapshot()
 
     @app.get("/api/sessions/{session_id}/events")
     async def stream_events_sse(
@@ -98,9 +97,7 @@ def create_app(
             iterator = stream.__aiter__()
             next_task: asyncio.Task[Any] | None = None
             try:
-                while True:
-                    if await request.is_disconnected():
-                        break
+                while not await request.is_disconnected():
                     if next_task is None:
                         next_task = asyncio.create_task(iterator.__anext__())
                     done, _ = await asyncio.wait({next_task}, timeout=sse_heartbeat_sec)
@@ -141,56 +138,36 @@ def create_app(
         session_id: str,
         since_seq: int = Query(default=0, ge=0),
     ) -> None:
-        ctx = manager.get(session_id)
+        ctx = await _require_ws_session(websocket, session_id)
         if ctx is None:
-            await websocket.accept()
-            await websocket.close(code=4404, reason=f"Session not found: {session_id}")
             return
         await websocket.accept()
 
         async def _writer() -> None:
-            try:
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                 async for event in ctx.bus.subscribe_stream(since_seq=since_seq):
                     await websocket.send_text(event.model_dump_json())
-            except (WebSocketDisconnect, RuntimeError):
-                pass
 
         async def _reader() -> None:
-            try:
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                 while True:
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
                         break
-            except (WebSocketDisconnect, RuntimeError):
-                pass
 
-        writer_task = asyncio.create_task(_writer())
-        reader_task = asyncio.create_task(_reader())
+        tasks = (asyncio.create_task(_writer()), asyncio.create_task(_reader()))
         try:
-            await asyncio.wait(
-                {writer_task, reader_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for task in (writer_task, reader_task):
-                if not task.done():
-                    task.cancel()
-            for task in (writer_task, reader_task):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @app.websocket("/ws/sessions/{session_id}/audio/{track}")
-    async def audio_ingest_ws(
-        websocket: WebSocket,
-        session_id: str,
-        track: str,
-    ) -> None:
-        ctx = manager.get(session_id)
-        if ctx is None:
-            await websocket.accept()
-            await websocket.close(code=4404, reason=f"Session not found: {session_id}")
-            return
-        await ingest_ws_audio(websocket, ctx, track)
+    async def audio_ingest_ws(websocket: WebSocket, session_id: str, track: str) -> None:
+        ctx = await _require_ws_session(websocket, session_id)
+        if ctx is not None:
+            await ingest_ws_audio(websocket, ctx, track)
 
     @app.post("/api/sessions/{session_id}/speakers/{speaker_id}")
     async def update_speaker(
@@ -199,12 +176,9 @@ def create_app(
         body: SpeakerUpdateRequest,
     ) -> dict[str, Any]:
         ctx = _require_session(session_id)
-        role = "" if ("role" in body.model_fields_set and body.role is None) else body.role
-        merge_into = (
-            ""
-            if ("merge_into" in body.model_fields_set and body.merge_into is None)
-            else body.merge_into
-        )
+        fields = body.model_fields_set
+        role = "" if ("role" in fields and body.role is None) else body.role
+        merge_into = "" if ("merge_into" in fields and body.merge_into is None) else body.merge_into
         event = await ctx.update_speaker(
             speaker_id,
             name=body.name,
@@ -220,10 +194,7 @@ def create_app(
         }
 
     @app.post("/api/sessions/{session_id}/cards")
-    async def create_card(
-        session_id: str,
-        body: CardCreateRequest,
-    ) -> dict[str, Any]:
+    async def create_card(session_id: str, body: CardCreateRequest) -> dict[str, Any]:
         ctx = _require_session(session_id)
         event = await ctx.emit_card(
             plugin=body.plugin,

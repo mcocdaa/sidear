@@ -21,11 +21,8 @@ class GateRunner:
     """Executes an async event handler under a GatePolicy.
 
     - ``min_chars`` / ``predicate`` filter events synchronously on submission.
-    - ``single_flight=True`` guarantees at most one concurrent invocation and
-      coalesces any events arriving while busy (or during cooldown) down to the
-      latest pending event so slow processors never build up a queue backlog.
-    - ``single_flight=False`` delivers passing events in FIFO order, optionally
-      rate-limited by leading-edge ``cooldown_ms``.
+    - ``single_flight=True`` runs at most one invocation and coalesces burst events.
+    - ``single_flight=False`` delivers FIFO, optionally rate-limited by ``cooldown_ms``.
     """
 
     def __init__(
@@ -45,20 +42,14 @@ class GateRunner:
         self._task: asyncio.Task[None] | None = None
         self._idle_event = asyncio.Event()
         self._idle_event.set()
-
-        # Single-flight coalescing slot
         self._pending: Event | None = None
         self._wakeup = asyncio.Event()
-
-        # FIFO queue for non-single-flight subscribers
         self._queue: asyncio.Queue[Event | None] = asyncio.Queue()
 
     def is_idle(self) -> bool:
         if self._in_flight:
             return False
-        if self.policy.single_flight:
-            return self._pending is None
-        return self._queue.empty()
+        return self._pending is None if self.policy.single_flight else self._queue.empty()
 
     def start(self) -> None:
         if self._closed or self._task is not None:
@@ -68,11 +59,8 @@ class GateRunner:
 
     def submit(self, event: Event) -> bool:
         """Apply policy filters and schedule ``event``. Returns True if accepted."""
-        if self._closed:
+        if self._closed or not self._passes_filters(event):
             return False
-        if not self._passes_filters(event):
-            return False
-
         self.start()
 
         if self.policy.single_flight:
@@ -92,11 +80,23 @@ class GateRunner:
         return True
 
     def _passes_filters(self, event: Event) -> bool:
-        if self.policy.min_chars > 0:
-            text = str(event.payload.get("text", "")).strip()
-            if len(text) < self.policy.min_chars:
-                return False
-        return not (self.policy.predicate is not None and not self.policy.predicate(event))
+        if (
+            self.policy.min_chars > 0
+            and len(str(event.payload.get("text", "")).strip()) < self.policy.min_chars
+        ):
+            return False
+        return self.policy.predicate is None or bool(self.policy.predicate(event))
+
+    async def _invoke(self, event: Event) -> None:
+        self._in_flight = True
+        try:
+            await self.handler(event)
+        except Exception:
+            logger.exception(
+                "GateRunner(%s) failed on seq=%s type=%s", self.name, event.seq, event.type
+            )
+        finally:
+            self._in_flight = False
 
     async def _run_single_flight(self) -> None:
         cooldown_s = self.policy.cooldown_ms / 1000.0
@@ -111,33 +111,18 @@ class GateRunner:
                             await asyncio.sleep(remaining)
                             if self._closed:
                                 return
-
-                    event = self._pending
-                    self._pending = None
+                    event, self._pending = self._pending, None
                     if event is None:
                         break
-
-                    self._in_flight = True
                     self._last_run_mono = time.monotonic()
                     try:
-                        await self.handler(event)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "GateRunner(%s) failed on seq=%s type=%s",
-                            self.name,
-                            event.seq,
-                            event.type,
-                        )
+                        await self._invoke(event)
                     finally:
-                        self._in_flight = False
                         if self._pending is None:
                             self._idle_event.set()
         except asyncio.CancelledError:
             pass
         finally:
-            self._in_flight = False
             self._pending = None
             self._idle_event.set()
 
@@ -148,27 +133,15 @@ class GateRunner:
                 if event is None:
                     self._queue.task_done()
                     break
-                self._in_flight = True
                 try:
-                    await self.handler(event)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception(
-                        "GateRunner(%s) failed on seq=%s type=%s",
-                        self.name,
-                        event.seq,
-                        event.type,
-                    )
+                    await self._invoke(event)
                 finally:
-                    self._in_flight = False
                     self._queue.task_done()
                     if self._queue.empty():
                         self._idle_event.set()
         except asyncio.CancelledError:
             pass
         finally:
-            self._in_flight = False
             self._idle_event.set()
 
     async def wait_idle(self) -> None:
@@ -200,9 +173,9 @@ class Subscription:
     _unsubscribe: Callable[[Subscription], None]
 
     def matches(self, event_type: EventType | str) -> bool:
-        if not self.subscribes:
-            return False
-        return "*" in self.subscribes or str(event_type) in self.subscribes
+        return bool(self.subscribes) and (
+            "*" in self.subscribes or str(event_type) in self.subscribes
+        )
 
     async def unsubscribe(self) -> None:
         self._unsubscribe(self)
@@ -219,29 +192,18 @@ class _StreamSubscriber:
 
     def matches(self, event_type: EventType | str) -> bool:
         et = str(event_type)
-        if self.event_types is None:
-            return self.include_audio or et != EventType.AUDIO_CHUNK
-        if not self.event_types:
-            return False
-        if et in self.event_types:
+        if self.event_types is not None and et in self.event_types:
             return True
-        if "*" in self.event_types:
+        if self.event_types is None or "*" in self.event_types:
             return self.include_audio or et != EventType.AUDIO_CHUNK
         return False
 
-    def push(self, event: Event) -> None:
+    def push(self, item: Event | None) -> None:
         if self.queue.full():
             with contextlib.suppress(asyncio.QueueEmpty):
                 self.queue.get_nowait()
         with contextlib.suppress(asyncio.QueueFull):
-            self.queue.put_nowait(event)
-
-    def close(self) -> None:
-        if self.queue.full():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self.queue.get_nowait()
-        with contextlib.suppress(asyncio.QueueFull):
-            self.queue.put_nowait(None)
+            self.queue.put_nowait(item)
 
 
 class EventBus:
@@ -266,9 +228,7 @@ class EventBus:
         return self._seq
 
     def history(self, *, since_seq: int = 0) -> list[Event]:
-        if since_seq <= 0:
-            return list(self._log)
-        return [ev for ev in self._log if ev.seq > since_seq]
+        return [ev for ev in self._log if ev.seq > since_seq] if since_seq > 0 else list(self._log)
 
     def subscribe(
         self,
@@ -278,11 +238,9 @@ class EventBus:
         gate: GatePolicy | None = None,
         name: str = "subscriber",
     ) -> Subscription:
-        event_types = frozenset(str(t) for t in subscribes)
-        runner = GateRunner(handler, gate, name=name)
         sub = Subscription(
-            subscribes=event_types,
-            runner=runner,
+            subscribes=frozenset(str(t) for t in subscribes),
+            runner=GateRunner(handler, gate, name=name),
             _unsubscribe=self._remove_sub,
         )
         self._subs.append(sub)
@@ -299,7 +257,6 @@ class EventBus:
 
         next_seq = self._seq + 1
         event.seq = next_seq
-
         if self._on_publish is not None:
             try:
                 self._on_publish(event)
@@ -316,11 +273,9 @@ class EventBus:
         for sub in list(self._subs):
             if sub.matches(event.type):
                 sub.runner.submit(event)
-
         for stream in list(self._streams):
             if stream.matches(event.type):
                 stream.push(event)
-
         return event
 
     async def subscribe_stream(
@@ -334,20 +289,18 @@ class EventBus:
         """Yield matching historical events after ``since_seq`` followed by live events."""
         if max_queue < 1:
             raise ValueError("max_queue must be >= 1")
-        allowed = None if event_types is None else frozenset(str(t) for t in event_types)
         stream = _StreamSubscriber(
             queue=asyncio.Queue(maxsize=max_queue),
-            event_types=allowed,
+            event_types=None if event_types is None else frozenset(str(t) for t in event_types),
             include_audio=include_audio,
         )
         self._streams.add(stream)
         last_sent = since_seq
         try:
             for ev in self.history(since_seq=since_seq):
-                if not stream.matches(ev.type):
-                    continue
-                last_sent = ev.seq
-                yield ev
+                if stream.matches(ev.type):
+                    last_sent = ev.seq
+                    yield ev
             while not self._closed:
                 ev = await stream.queue.get()
                 if ev is None:
@@ -388,6 +341,6 @@ class EventBus:
             return
         self._closed = True
         for stream in list(self._streams):
-            stream.close()
+            stream.push(None)
         await asyncio.gather(*(sub.runner.stop() for sub in list(self._subs)))
         self._subs.clear()

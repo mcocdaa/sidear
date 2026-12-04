@@ -611,8 +611,8 @@ async def test_speaker_track_isolation_rename_and_retroactive_merge() -> None:
     # Track-prefixed isolation by default
     assert [s.speaker_id for s in ctx.segments] == ["mic:spk_1", "sys:spk_1", "file:spk_2"]
 
-    # Rename & set role
-    await ctx.rename_speaker("mic:spk_1", "Alice", role="interviewer", color="#112233")
+    # Rename & set role via unified update_speaker()
+    await ctx.update_speaker("mic:spk_1", name="Alice", role="interviewer", color="#112233")
     alice = ctx.speakers.get("mic:spk_1")
     assert alice is not None
     assert alice.name == "Alice"
@@ -620,10 +620,10 @@ async def test_speaker_track_isolation_rename_and_retroactive_merge() -> None:
     assert alice.color == "#112233"
 
     # Cross-track merge: file:spk_2 -> sys:spk_1, then sys:spk_1 -> mic:spk_1
-    await ctx.merge_speakers("file:spk_2", "sys:spk_1")
+    await ctx.update_speaker("file:spk_2", merge_into="sys:spk_1")
     assert ctx.speakers.resolve("file:spk_2") == "sys:spk_1"
 
-    merge_ev = await ctx.merge_speakers("sys:spk_1", "mic:spk_1", name="Alice (Unified)")
+    merge_ev = await ctx.update_speaker("sys:spk_1", merge_into="mic:spk_1", name="Alice (Unified)")
     assert merge_ev.type == EventType.SPEAKER_UPDATED
 
     # Transitive path compression & retroactive segment resolution

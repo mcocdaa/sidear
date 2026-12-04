@@ -8,14 +8,14 @@ import contextlib
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
 
 from sidear import __version__
-from sidear.core import Processor, SessionContext, SessionManager, SidearRuntime, Source
+from sidear.core import SessionManager, SidearRuntime, Source
 from sidear.mcp_bridge import McpBridge
 from sidear.processors import DeepSeekASRProcessor, MockASRProcessor
 from sidear.server import create_app
@@ -27,57 +27,25 @@ logger = logging.getLogger(__name__)
 
 def load_dotenv(path: Path | None = None) -> int:
     """Safely load unset variables from a local `.env` file without logging values."""
-    candidates: list[Path] = []
-    if path is not None:
-        candidates.append(Path(path))
-    else:
-        candidates.append(Path.cwd() / ".env")
-        repo_env = Path(__file__).resolve().parents[2] / ".env"
-        if repo_env not in candidates:
-            candidates.append(repo_env)
-
+    candidates = (
+        [Path(path)]
+        if path is not None
+        else [Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"]
+    )
     env_file = next((p for p in candidates if p.is_file()), None)
     if env_file is None:
         return 0
-
     loaded = 0
-    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+    for line in (raw.strip() for raw in env_file.read_text(encoding="utf-8").splitlines()):
+        if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith("export "):
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if not key:
-            continue
+        key, val = (p.strip() for p in line.removeprefix("export ").split("=", 1))
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
-        if key not in os.environ:
+        if key and key not in os.environ:
             os.environ[key] = val
             loaded += 1
     return loaded
-
-
-def _load_context_docs(ctx: SessionContext, entries: Sequence[str] | None) -> None:
-    if not entries:
-        return
-    for item in entries:
-        if "=" in item:
-            name, raw_path = item.split("=", 1)
-            name = name.strip()
-            doc_path = Path(raw_path.strip())
-        else:
-            doc_path = Path(item.strip())
-            name = doc_path.stem
-        if not name:
-            raise ValueError(f"Invalid --context specification: {item!r}")
-        if not doc_path.is_file():
-            raise FileNotFoundError(f"Context document not found: {doc_path}")
-        ctx.context_docs[name] = doc_path.read_text(encoding="utf-8")
 
 
 def _resolve_asr_mode(mode: str | None) -> str:
@@ -86,19 +54,12 @@ def _resolve_asr_mode(mode: str | None) -> str:
     return mode
 
 
-def _build_asr_processor(mode: str | None, *, emit_deltas: bool = True) -> Processor | None:
-    resolved = _resolve_asr_mode(mode)
-    if resolved == "none":
-        return None
-    if resolved == "mock":
-        return MockASRProcessor(emit_deltas=emit_deltas)
-    if resolved == "deepseek":
-        if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-            raise RuntimeError(
-                "DEEPSEEK_API_KEY is not set. Set it in .env / environment or use --asr mock."
-            )
-        return DeepSeekASRProcessor(emit_deltas=emit_deltas)
-    raise ValueError(f"Unsupported ASR mode: {resolved!r}")
+def _make_replay(
+    wav_path: Path, *, track: str = "file", chunk_ms: int = 500, fast: bool = False
+) -> FileReplaySource:
+    if not wav_path.is_file():
+        raise FileNotFoundError(f"WAV file not found: {wav_path}")
+    return FileReplaySource(wav_path, track=track, chunk_ms=chunk_ms, realtime=not fast)
 
 
 def _build_runtime(
@@ -112,20 +73,70 @@ def _build_runtime(
     context_docs: Sequence[str] | None = None,
     sources: Sequence[Source] = (),
 ) -> tuple[SessionManager, SidearRuntime]:
-    """Create a SessionManager + single-path SidearRuntime with shared plugin wiring."""
     sessions = SessionManager(record_dir=None if flat_record_dir else record_dir)
     ctx = sessions.create(session_id, record_dir=record_dir if flat_record_dir else None)
-    _load_context_docs(ctx, context_docs)
+    for item in context_docs or ():
+        name, raw_path = item.split("=", 1) if "=" in item else ("", item)
+        doc_path = Path(raw_path.strip())
+        key = name.strip() if "=" in item else doc_path.stem
+        if not key:
+            raise ValueError(f"Invalid --context specification: {item!r}")
+        if not doc_path.is_file():
+            raise FileNotFoundError(f"Context document not found: {doc_path}")
+        ctx.context_docs[key] = doc_path.read_text(encoding="utf-8")
 
     runtime = SidearRuntime(ctx)
     for source in sources:
         runtime.add_source(source)
-    asr = _build_asr_processor(asr_mode, emit_deltas=emit_deltas)
-    if asr is not None:
-        runtime.add_processor(asr)
+
+    resolved = _resolve_asr_mode(asr_mode)
+    if resolved == "mock":
+        runtime.add_processor(MockASRProcessor(emit_deltas=emit_deltas))
+    elif resolved == "deepseek":
+        if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
+            raise RuntimeError(
+                "DEEPSEEK_API_KEY is not set. Set it in .env / environment or use --asr mock."
+            )
+        runtime.add_processor(DeepSeekASRProcessor(emit_deltas=emit_deltas))
+    elif resolved != "none":
+        raise ValueError(f"Unsupported ASR mode: {resolved!r}")
+
     if enable_cli_sink:
         runtime.add_sink(CliSubtitleSink(show_deltas=emit_deltas))
     return sessions, runtime
+
+
+@contextlib.asynccontextmanager
+async def _managed_runtime(
+    sessions: SessionManager,
+    runtime: SidearRuntime,
+    *,
+    watch_sources: bool = False,
+    on_sources_done: Callable[[], None] | None = None,
+) -> AsyncIterator[None]:
+    """Start runtime, optionally flush replay sources in background, and cleanly tear down."""
+    await runtime.start()
+    watcher: asyncio.Task[None] | None = None
+    if watch_sources:
+
+        async def _watch() -> None:
+            try:
+                await runtime.wait_sources_and_flush(drain_timeout=30.0)
+            except Exception:
+                logger.exception("Replay source task failed")
+            if on_sources_done is not None:
+                on_sources_done()
+
+        watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
+    try:
+        yield
+    finally:
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+        await runtime.stop()
+        await sessions.close_all()
 
 
 def build_serve_app(
@@ -138,150 +149,88 @@ def build_serve_app(
     emit_deltas: bool = True,
     host: str = "127.0.0.1",
     context_docs: Sequence[str] | None = None,
+    sources: Sequence[Source] = (),
+    on_sources_done: Callable[[], None] | None = None,
 ) -> tuple[FastAPI, SidearRuntime]:
-    """Build a fully wired FastAPI + SidearRuntime (+ optional Streamable HTTP `/mcp`) app."""
+    """Build a wired FastAPI + SidearRuntime (+ optional `/mcp` & replay sources) app."""
     sessions, runtime = _build_runtime(
-        session_id=session_id,
-        asr_mode=asr_mode,
-        record_dir=record_dir,
-        emit_deltas=emit_deltas,
-        enable_cli_sink=enable_cli_sink,
-        context_docs=context_docs,
+        session_id=session_id, asr_mode=asr_mode, record_dir=record_dir,
+        emit_deltas=emit_deltas, enable_cli_sink=enable_cli_sink,
+        context_docs=context_docs, sources=sources,
     )
-
     app = create_app(sessions)
-
     orig_lifespan = app.router.lifespan_context
 
     @contextlib.asynccontextmanager
-    async def _runtime_lifespan(target_app: FastAPI) -> AsyncIterator[None]:
-        async with orig_lifespan(target_app):
-            await runtime.start()
-            try:
-                yield
-            finally:
-                await runtime.stop()
-                await sessions.close_all()
+    async def _lifespan(target_app: FastAPI) -> AsyncIterator[None]:
+        async with (
+            orig_lifespan(target_app),
+            _managed_runtime(
+                sessions, runtime, watch_sources=bool(sources), on_sources_done=on_sources_done
+            ),
+        ):
+            yield
 
-    app.router.lifespan_context = _runtime_lifespan
-
+    app.router.lifespan_context = _lifespan
     if enable_mcp:
         McpBridge(sessions, default_session_id=session_id).mount_on(app, path="/mcp", host=host)
-
     app.state.runtime = runtime
     return app, runtime
 
 
-async def _run_replay(args: argparse.Namespace) -> int:
-    wav_path = Path(args.wav)
-    if not wav_path.is_file():
-        print(f"Error: WAV file not found: {wav_path}", file=sys.stderr)
-        return 2
-
-    source = FileReplaySource(
-        wav_path,
-        track=args.track,
-        chunk_ms=args.chunk_ms,
-        realtime=not args.fast,
-    )
-    sessions, runtime = _build_runtime(
-        session_id=args.session,
-        asr_mode=args.asr,
-        record_dir=args.record,
-        flat_record_dir=not args.serve,
-        emit_deltas=not args.no_deltas,
-        enable_cli_sink=True,
-        context_docs=args.context,
-        sources=(source,),
-    )
-
-    if not args.serve:
-        try:
-            await runtime.run_until_complete()
-        finally:
-            await sessions.close_all()
-        return 0
-
-    app = create_app(sessions)
-    if not args.no_mcp:
-        McpBridge(sessions, default_session_id=args.session).mount_on(
-            app, path="/mcp", host=args.host
+async def _run_serve(args: argparse.Namespace) -> int:
+    sources: tuple[Source, ...] = ()
+    if args.replay is not None:
+        sources = (
+            _make_replay(args.replay, track=args.track, chunk_ms=args.chunk_ms, fast=args.fast),
         )
+    server: uvicorn.Server | None = None
 
-    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
-    server = uvicorn.Server(config)
+    def _on_done() -> None:
+        if args.hold:
+            print("Replay finished. Server staying live (Ctrl+C to stop).", file=sys.stderr)
+        elif server is not None:
+            server.should_exit = True
 
+    resolved_asr = _resolve_asr_mode(args.asr)
+    app, _ = build_serve_app(
+        session_id=args.session, asr_mode=resolved_asr, record_dir=args.record,
+        enable_mcp=not args.no_mcp, enable_cli_sink=not args.no_cli_sink,
+        emit_deltas=not args.no_deltas, host=args.host, context_docs=args.context,
+        sources=sources, on_sources_done=_on_done if sources else None,
+    )
     print(
-        f"Sidear replay server listening on http://{args.host}:{args.port} "
-        f"(session={args.session}, mcp={'off' if args.no_mcp else '/mcp'})",
+        f"Sidear v{__version__} serving http://{args.host}:{args.port} "
+        f"(session={args.session}, asr={resolved_asr}, mcp={'off' if args.no_mcp else '/mcp'})",
         file=sys.stderr,
     )
+    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
+    await server.serve()
+    return 0
 
-    await runtime.start()
-    server_task = asyncio.create_task(server.serve(), name="sidear-replay-server")
+
+async def _run_replay(args: argparse.Namespace) -> int:
+    source = _make_replay(args.wav, track=args.track, chunk_ms=args.chunk_ms, fast=args.fast)
+    sessions, runtime = _build_runtime(
+        session_id=args.session, asr_mode=args.asr, record_dir=args.record,
+        flat_record_dir=True, emit_deltas=not args.no_deltas, enable_cli_sink=True,
+        context_docs=args.context, sources=(source,),
+    )
     try:
-        await runtime.wait_sources_and_flush(drain_timeout=30.0)
-        if args.hold and not server_task.done():
-            print("Replay finished. Server staying live (Ctrl+C to stop).", file=sys.stderr)
-            await server_task
-        else:
-            server.should_exit = True
-            await server_task
+        await runtime.run_until_complete()
     finally:
-        server.should_exit = True
-        if not server_task.done():
-            server_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await server_task
-        await runtime.stop()
         await sessions.close_all()
     return 0
 
 
 async def _run_mcp(args: argparse.Namespace) -> int:
-    sources: tuple[Source, ...] = ()
-    asr_mode: str | None = "none"
-    if args.replay:
-        wav_path = Path(args.replay)
-        if not wav_path.is_file():
-            print(f"Error: WAV file not found: {wav_path}", file=sys.stderr)
-            return 2
-        sources = (FileReplaySource(wav_path, realtime=not args.fast),)
-        asr_mode = args.asr
-
+    sources = (_make_replay(args.replay, fast=args.fast),) if args.replay else ()
     sessions, runtime = _build_runtime(
-        session_id=args.session,
-        asr_mode=asr_mode,
-        emit_deltas=False,
-        enable_cli_sink=False,
-        context_docs=args.context,
-        sources=sources,
+        session_id=args.session, asr_mode=args.asr if sources else "none",
+        emit_deltas=False, context_docs=args.context, sources=sources,
     )
-    bridge = McpBridge(sessions, default_session_id=args.session)
-    replay_task: asyncio.Task[None] | None = None
-
-    await runtime.start()
-    if sources:
-        replay_task = asyncio.create_task(
-            runtime.wait_sources_and_flush(drain_timeout=30.0),
-            name="sidear-mcp-replay",
-        )
-
-    try:
-        if args.transport == "stdio":
-            await bridge.run_stdio()
-        else:
-            mcp_app = bridge.streamable_http_app(path=args.path, host=args.host)
-            config = uvicorn.Config(mcp_app, host=args.host, port=args.port, log_level="info")
-            server = uvicorn.Server(config)
-            await server.serve()
-    finally:
-        if replay_task is not None and not replay_task.done():
-            replay_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await replay_task
-        await runtime.stop()
-        await sessions.close_all()
+    async with _managed_runtime(sessions, runtime, watch_sources=bool(sources)):
+        await McpBridge(sessions, default_session_id=args.session).run_stdio()
     return 0
 
 
@@ -291,145 +240,51 @@ def build_parser() -> argparse.ArgumentParser:
         description="Sidear — single-path real-time audio-semantic stream kernel.",
     )
     parser.add_argument("--version", action="version", version=f"sidear {__version__}")
-
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # sidear serve
-    p_serve = sub.add_parser("serve", help="Run the Sidear HTTP / SSE / WS / MCP server.")
+    p_serve = sub.add_parser("serve", help="Run the HTTP / SSE / WS / Web Sink / MCP server.")
     p_serve.add_argument("--host", default=os.environ.get("SIDEAR_HOST", "127.0.0.1"))
     p_serve.add_argument("--port", type=int, default=int(os.environ.get("SIDEAR_PORT", "8765")))
-    p_serve.add_argument("--session", default="default", help="Default session ID.")
+    p_serve.add_argument("--asr", choices=["auto", "deepseek", "mock", "none"], default="auto")
+    p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
+    p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
     p_serve.add_argument(
-        "--asr",
-        choices=["auto", "deepseek", "mock", "none"],
-        default="auto",
-        help="ASR processor backend (auto picks deepseek if DEEPSEEK_API_KEY is set, else mock).",
+        "--hold", action=argparse.BooleanOptionalAction, default=True,
+        help="With --replay, keep server alive after replay finishes (default: true).",
     )
-    p_serve.add_argument("--record", type=Path, default=None, help="Opt-in WAV recording dir.")
     p_serve.add_argument("--no-mcp", action="store_true", help="Disable Streamable HTTP /mcp.")
     p_serve.add_argument("--no-cli-sink", action="store_true", help="Disable terminal CC output.")
-    p_serve.add_argument(
-        "--no-deltas", action="store_true", help="Emit finalized transcripts only."
-    )
-    p_serve.add_argument(
-        "--context",
-        action="append",
-        default=[],
-        metavar="[KEY=]PATH",
-        help="Attach a read-only context document (e.g. resume=./resume.md).",
-    )
 
-    # sidear replay <wav>
-    p_replay = sub.add_parser("replay", help="Replay a WAV file through the Sidear pipeline.")
+    p_replay = sub.add_parser("replay", help="Replay a WAV file to terminal CC subtitles.")
     p_replay.add_argument("wav", type=Path, help="Path to local WAV file.")
-    p_replay.add_argument(
-        "--asr",
-        choices=["deepseek", "mock"],
-        default=None,
-        help="ASR processor (defaults to deepseek if DEEPSEEK_API_KEY is set, else mock).",
-    )
+    p_replay.add_argument("--asr", choices=["deepseek", "mock"], default=None)
     pacing = p_replay.add_mutually_exclusive_group()
-    pacing.add_argument(
-        "--fast",
-        action="store_true",
-        help="Replay audio as fast as possible (no real-time pacing).",
-    )
-    pacing.add_argument(
-        "--realtime",
-        action="store_true",
-        help="Pace audio replay at 1x real-time speed (default).",
-    )
-    p_replay.add_argument(
-        "--serve",
-        action="store_true",
-        help="Also expose HTTP/WS/SSE/Web Sink and /mcp while replaying.",
-    )
-    p_replay.add_argument(
-        "--hold",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="With --serve, keep server alive after replay finishes (default: true).",
-    )
-    p_replay.add_argument("--host", default=os.environ.get("SIDEAR_HOST", "127.0.0.1"))
-    p_replay.add_argument("--port", type=int, default=int(os.environ.get("SIDEAR_PORT", "8765")))
-    p_replay.add_argument("--record", type=Path, default=None, help="Opt-in WAV recording dir.")
-    p_replay.add_argument("--track", default="file", help="Audio track label (default: file).")
-    p_replay.add_argument("--chunk-ms", type=int, default=500, help="Replay chunk size in ms.")
-    p_replay.add_argument("--session", default="default", help="Session ID.")
-    p_replay.add_argument(
-        "--no-deltas", action="store_true", help="Disable interim delta captions."
-    )
-    p_replay.add_argument("--no-mcp", action="store_true", help="Disable /mcp when using --serve.")
-    p_replay.add_argument(
-        "--context",
-        action="append",
-        default=[],
-        metavar="[KEY=]PATH",
-        help="Attach a read-only context document.",
-    )
+    pacing.add_argument("--fast", action="store_true", help="Replay without 1x pacing.")
+    pacing.add_argument("--realtime", action="store_true", help="1x real-time pacing (default).")
 
-    # sidear mcp
-    p_mcp = sub.add_parser("mcp", help="Run the Sidear Live MCP server (stdio or Streamable HTTP).")
-    p_mcp.add_argument(
-        "--transport",
-        choices=["stdio", "streamable-http"],
-        default="stdio",
-        help="MCP transport mode (default: stdio).",
-    )
-    p_mcp.add_argument("--host", default="127.0.0.1")
-    p_mcp.add_argument("--port", type=int, default=8766)
-    p_mcp.add_argument("--path", default="/mcp")
-    p_mcp.add_argument("--session", default="default")
+    p_mcp = sub.add_parser("mcp", help="Run the Sidear Live MCP server over stdio.")
     p_mcp.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay in bg.")
     p_mcp.add_argument("--asr", choices=["deepseek", "mock"], default=None)
-    p_mcp.add_argument("--fast", action="store_true")
-    p_mcp.add_argument(
-        "--context",
-        action="append",
-        default=[],
-        metavar="[KEY=]PATH",
-        help="Attach a read-only context document.",
-    )
+    p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
+    for p in (p_serve, p_replay):
+        p.add_argument("--track", default="file", help="Audio track label (default: file).")
+        p.add_argument("--chunk-ms", type=int, default=500, help="Replay chunk size in ms.")
+        p.add_argument("--record", type=Path, default=None, help="Opt-in WAV recording dir.")
+        p.add_argument("--no-deltas", action="store_true", help="Emit finalized captions only.")
+    for p in (p_serve, p_replay, p_mcp):
+        p.add_argument("--session", default="default", help="Session ID.")
+        p.add_argument("--context", action="append", default=[], metavar="[KEY=]PATH")
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
     if load_env:
         load_dotenv()
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+    args = build_parser().parse_args(argv)
+    handlers = {"serve": _run_serve, "replay": _run_replay, "mcp": _run_mcp}
     try:
-        if args.command == "serve":
-            resolved_asr = _resolve_asr_mode(args.asr)
-            app, _runtime = build_serve_app(
-                session_id=args.session,
-                asr_mode=resolved_asr,
-                record_dir=args.record,
-                enable_mcp=not args.no_mcp,
-                enable_cli_sink=not args.no_cli_sink,
-                emit_deltas=not args.no_deltas,
-                host=args.host,
-                context_docs=args.context,
-            )
-            print(
-                f"Sidear v{__version__} serving http://{args.host}:{args.port} "
-                f"(session={args.session}, asr={resolved_asr}, "
-                f"mcp={'off' if args.no_mcp else '/mcp'})",
-                file=sys.stderr,
-            )
-            uvicorn.run(app, host=args.host, port=args.port)
-            return 0
-
-        if args.command == "replay":
-            return asyncio.run(_run_replay(args))
-
-        if args.command == "mcp":
-            return asyncio.run(_run_mcp(args))
-
-        parser.error(f"Unknown command: {args.command}")
-        return 2
+        return asyncio.run(handlers[args.command](args))
     except KeyboardInterrupt:
         return 130
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
