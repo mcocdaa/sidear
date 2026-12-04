@@ -1,0 +1,3 @@
+"""Sidear — single-path real-time audio-semantic stream kernel."""
+
+__version__ = "0.1.0"
