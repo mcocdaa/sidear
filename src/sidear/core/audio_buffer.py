@@ -24,6 +24,22 @@ def _safe_filename(track: str) -> str:
     return cleaned or "track"
 
 
+def pcm16_to_wav_bytes(
+    pcm: bytes,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    channels: int = CHANNELS,
+) -> bytes:
+    """Wrap raw PCM16LE bytes in an in-memory RIFF WAV container."""
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(SAMPLE_WIDTH)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return bio.getvalue()
+
+
 @dataclass
 class _TrackState:
     buf: bytearray = field(default_factory=bytearray)
@@ -127,28 +143,7 @@ class AudioRingBuffer:
 
     def read_wav_bytes(self, audio_ref: str | AudioRef) -> bytes:
         """Return ``audio_ref`` wrapped in an in-memory 16 kHz mono WAV container."""
-        pcm = self.read_pcm(audio_ref)
-        bio = io.BytesIO()
-        with wave.open(bio, "wb") as wf:
-            wf.setnchannels(CHANNELS)
-            wf.setsampwidth(SAMPLE_WIDTH)
-            wf.setframerate(self.sample_rate)
-            wf.writeframes(pcm)
-        return bio.getvalue()
-
-    def read_track_pcm(self, track: str, *, last_seconds: float | None = None) -> bytes:
-        """Read buffered PCM for ``track`` (optionally limited to trailing ``last_seconds``)."""
-        state = self._tracks.get(track)
-        if state is None:
-            return b""
-        if last_seconds is None:
-            return bytes(state.buf)
-        nbytes = max(0, int(last_seconds * self.bytes_per_second) & ~1)
-        return bytes(state.buf[-nbytes:]) if nbytes else b""
-
-    def track_bytes(self, track: str) -> int:
-        state = self._tracks.get(track)
-        return state.total_bytes if state is not None else 0
+        return pcm16_to_wav_bytes(self.read_pcm(audio_ref), sample_rate=self.sample_rate)
 
     def tracks(self) -> list[str]:
         return list(self._tracks)

@@ -1,7 +1,7 @@
 # Sidear — 根架构设计稿（单路径 · 插件化）
 
-> **一句话定位**：**Sidear（耳朵的 Sidecar）** 是一个本地/可远端的**实时音频-语义流内核**。
-> **核心铁律：内核零双路径。** 所有差异（本地/远端、录音/回放、传统 ASR/原生音频 LLM、轻量 API/通用 Agent、字幕/解说音频/归档）全部收口为 **3 个基类的插件子类**。
+> **一句话定位**：**Sidear（耳朵的 Sidecar）** 是一个本地优先、可平滑切换远端的**实时音频-语义流内核**。
+> **核心铁律：内核零双路径、零伪继承。** 系统由三层清晰构成：**Core 流内核**（`AudioRingBuffer` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`）、**外部传输层**（`server.py` HTTP/SSE/WS 与 `mcp_bridge.py` Live MCP，基于 `SessionManager`），以及 **3 个纯插件基类**（`Source` / `Processor` / `Sink`）。
 
 ---
 
@@ -9,124 +9,146 @@
 
 ```mermaid
 flowchart LR
-    SRC["Source 插件群 音频/回放输入"] -->|"PCM 流"| CORE
+    SRC["Source 插件群 (WAV 回放 / WS 音频 / 实时采集)"] -->|"PCM16LE 16kHz + audio.eos"| CORE
 
-    subgraph CORE["Sidear Core 唯一流内核 Python"]
-        BUF["Audio RingBuffer 按 audio_ref 寻址"]
-        BUS["Event Bus 唯一事件流"]
-        STATE["Session State 说话人表 + 状态卡片"]
+    subgraph CORE["Sidear Core (Python)"]
+        BUF["AudioRingBuffer (默认纯内存, audio_ref 寻址)"]
+        BUS["EventBus (6 组核心事件 + GatePolicy)"]
+        STATE["SessionContext / SessionManager (SpeakerRegistry + State + Cards)"]
     end
 
-    CORE <-->|"统一订阅 + Gate + 回写"| PROC["Processor 插件群 所有感知/分析/Agent/TTS"]
-    CORE -->|"统一只读推流 WS/SSE"| SINK["Sink 插件群 字幕/HUD/音频播报/归档"]
+    CORE <-->|"显式订阅 + Gate + 回写"| PROC["Processor 插件群 (ASR / LLM / Agent / TTS / Audio-LLM)"]
+    CORE -->|"进程内只读订阅"| SINK["Sink 插件群 (CLI 字幕 / 音频播报 / 归档)"]
+    CORE <-->|"SessionManager 读写 / 只读推流"| TRANS["外部传输层 (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
+    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 瘦前端, <1k LOC)"]
+    TRANS <-->|"stdio / Streamable HTTP /mcp"| AGENT["外部 MCP 客户端 (agy / codex)"]
 ```
 
-- **纯本地 = C/S 特例**：`Source` / `Sink` 默认连 `ws://127.0.0.1`，换成远端服务器地址即变为跨 OS 桌面端+服务端模式，内核代码零分叉。
-- **音频不进 JSON 总线**：高频 PCM 进 `Audio RingBuffer`，总线上只流转带 `audio_ref` 指针的轻量事件，所以**传统 ASR 和未来原生音频 LLM 走的是完全同一条总线**。
+- **纯本地 = C/S 特例**：客户端默认连 `127.0.0.1:8765`，换成远端地址即切换跨 OS 桌面端+服务端模式，内核代码零分叉。
+- **音频不进 JSON 总线，且 `audio.chunk` 仅作实时派发**：高频 16 kHz 单声道 PCM16LE 留在 `AudioRingBuffer`，总线上仅流转带 `audio_ref` 指针的事件；同时 `audio.chunk` **不进入语义历史 `_log`**、默认**不推送至 UI WS/SSE 流**（`subscribe_stream` 默认 `include_audio=False`，有界队列 `max_queue=512`），确保长会议绝不驱逐字幕/卡片或洪泛前端。
+- **v0 严格会话查表**：HTTP/SSE 访问未注册 `session_id` 直接返回 `404`，WebSocket（`/events` 与 `/audio/{track}`）以 close code `4404` 关闭，`McpBridge` 抛出 `ValueError`，绝不静默创建无处理器的“空死会话”。
 
 ---
 
-## 2. 消除所有双路径：3 个基类统管一切扩展
+## 2. 3 个纯插件基类 + 外部传输层（零双路径、零伪继承）
 
 ```mermaid
 flowchart TD
     S["基类: Source (输入源)"]
-    S --> S1["LiveCaptureSource (Mic / System 进程采集)"]
-    S --> S2["FileReplaySource (本地 WAV 离线回放)"]
+    S --> S1["FileReplaySource (本地 WAV 回放 + audio.eos)"]
+    S --> S2["LiveCaptureSource (路线图: Mic / System 进程采集)"]
 
-    P["基类: Processor (自带统一 Gate: 过滤/冷却/单飞)"]
-    P --> P1["ASRProcessor (订阅 audio -> 吐字幕 + 音色说话人)"]
-    P --> P2["AudioLLMProcessor (未来: 订阅 audio -> 直出卡片/解说)"]
-    P --> P3["LLMProcessor (订阅字幕 -> BYO Fast API: 术语/摘要/解说词)"]
-    P --> P4["AgentProcessor (订阅字幕 -> 桥接 agy / codex 只读沙箱)"]
-    P --> P5["TTSProcessor (订阅解说词 -> 吐 media.out 音频)"]
-    P --> P6["McpBridgeProcessor (把当前 Session 暴露给终端手开的 agy/codex 读写)"]
+    P["基类: Processor (统一 Gate: 过滤/冷却/单飞)"]
+    P --> P1["ASRProcessor (DeepSeekASR / MockASR: 订阅 audio.chunk + audio.eos -> 字幕)"]
+    P --> P2["AudioLLMProcessor (路线图: 订阅 audio -> 直出卡片/解说)"]
+    P --> P3["LLMProcessor (路线图: 订阅字幕 -> BYO Fast API: 术语/摘要/解说词)"]
+    P --> P4["AgentProcessor (路线图: 订阅字幕 -> 托管 agy / codex 只读沙箱)"]
+    P --> P5["TTSProcessor (路线图: 订阅解说词 -> 吐 media.out 音频)"]
 
-    K["基类: Sink (纯只读消费与呈现)"]
-    K --> K1["SubtitleSink (无障碍 CC 字幕条)"]
-    K --> K2["HudSink (伴侣多卡片面板)"]
-    K --> K3["AudioOutSink (独立音轨播报 足球解说)"]
-    K --> K4["ArchiveSink (会后推给 MeetFlow / Markdown)"]
+    K["基类: Sink (进程内只读消费与呈现)"]
+    K --> K1["CliSubtitleSink (终端 ANSI 实时字幕)"]
+    K --> K2["AudioOutSink (路线图: 独立音轨播报)"]
+    K --> K3["ArchiveSink (路线图: 会后导出 Markdown / MeetFlow)"]
+
+    T["外部传输层 (基于 SessionManager, 非插件基类)"]
+    T --> T1["server.py (FastAPI HTTP / SSE / WS + ws_ingest 二进制音频接入)"]
+    T --> T2["McpBridge (src/sidear/mcp_bridge.py: Live MCP stdio & /mcp)"]
 ```
 
-**看看消除了哪些双路径：**
+**消除了哪些双路径与伪抽象：**
 1. **无「传统 ASR 路径 vs 音频 LLM 路径」**：两者都是 `Processor` 子类，只是订阅 `audio.chunk` 后吐出的事件不同。
-2. **无「快轨 API 路径 vs 慢轨 Agent 路径」**：`LLMProcessor` 和 `AgentProcessor` 都是 `Processor` 子类，统一受基类 `Gate`（冷却、去重、单飞合并）调度。
-3. **无「进程内插件 vs 进程外插件两套内核机制」**：内核只认 `Processor` 抽象；外部 `agy`/`codex` 或远端服务统一包成一个 `Processor` 适配器子类即可。
-4. **无「`mic == 我` 特判路径」**：所有 `Track`（`mic` / `system`）一视同仁进总线；说话人统一由模型按音色区分并维护可变映射表，天然兼容单人线上、会议室多人、纯线下开会。
+2. **无「快轨 API 路径 vs 慢轨 Agent 路径」**：`LLMProcessor` 和 `AgentProcessor` 都是 `Processor` 子类，统一受基类 `GatePolicy`（冷却、去重、单飞合并）调度。
+3. **外部控制/传输层不做伪 `Processor` 继承**：`server.py` 与 `McpBridge`（`src/sidear/mcp_bridge.py`）直接构建在 `SessionManager` 之上提供外部读写与推流，而非空实现 `on_event` 的伪插件；仅当需要由内核按事件托管触发外部 CLI Agent 时，才通过 `AgentProcessor` 接入总线。
+4. **无「`mic == 我` 特判路径」**：所有 `Track`（`mic` / `sys` / `file`）一视同仁进总线；说话人按轨道前缀隔离并由可变映射表支持改名与跨轨合并，天然兼容单人线上、会议室多人与纯线下开会。
 
 ---
 
-## 3. 统一运行闭环（含说话人回溯修正）
+## 3. 统一运行闭环（含 `audio.eos` 冲刷与说话人回溯修正）
 
 ```mermaid
 sequenceDiagram
-    participant Src as "Source (采集/回放)"
-    participant Bus as "Sidear Core (Bus + State)"
-    participant P1 as "Processor A (ASR+音色)"
-    participant P2 as "Processor B (术语/Agent/TTS)"
-    participant Snk as "Sink (CC字幕/HUD/解说播放)"
+    participant Src as "Source / ws_ingest"
+    participant Bus as "Sidear Core (Buffer + Bus + State)"
+    participant P1 as "Processor A (ASR)"
+    participant P2 as "Processor B (LLM / Agent / TTS)"
+    participant Out as "Sinks / Web Sink / McpBridge"
 
-    Src->>Bus: 推入音频流 -> 触发 audio.chunk (含 audio_ref)
-    Bus->>P1: 分发 audio.chunk
-    P1->>Bus: transcript.final (seg#12, track, speaker=spk_1)
-    Bus->>Snk: 实时渲染 CC 字幕
-    Bus->>P2: 经基类 Gate (去重/冷却/单飞) 后唤醒
+    Src->>Bus: 推入 PCM16LE -> audio.chunk (含 audio_ref, 仅实时派发)
+    Bus->>P1: 实时分发 audio.chunk
+    P1->>Bus: transcript.delta / transcript.final (seg_id, track, speaker_id)
+    Bus->>Out: 推送实时 CC 字幕与语义事件流
+    Bus->>P2: 经 GatePolicy (过滤/冷却/单飞) 唤醒
     P2->>Bus: card.emit / state.patch / media.out
-    Bus->>Snk: 刷新卡片 或 播放解说音频
+    Bus->>Out: 刷新伴侣卡片 或 播放解说音频
 
-    Note over P1,Bus: 模型声纹收敛 或 用户改名
-    P1->>Bus: speaker.updated (spk_2 合并至 spk_1 -> "候选人-张三")
-    Bus->>Snk: 广播更新，历史字幕与上下文同步刷新
+    Note over Src,P1: 回放结束 或 WS 音频断连
+    Src->>Bus: end_track(track) -> audio.eos (track)
+    Bus->>P1: 立即 flush 该轨尾部语音 -> transcript.final
+
+    Note over Out,Bus: 声纹收敛 或 用户通过 UI/API 改名与合并
+    Out->>Bus: speaker.updated (spk_2 merge_into spk_1 -> "候选人-张三")
+    Bus->>Out: 广播更新，历史字幕与会话上下文同步回溯刷新
 ```
 
-- **安全红线**：`AgentProcessor` 内部启动 `agy`/`codex` 时强制只读沙箱，防止对方口述内容触发提示词注入执行本地写操作。
+- **安全红线**：口述音频属于不可信输入。任何接入 Sidear 的外部 CLI Agent（`agy` / `codex`）及未来的 `AgentProcessor` 均须运行在严格**只读沙箱**中，防止对方语音通过提示词注入执行本地写操作。
 
 ---
 
 ## 4. 最小统一契约
 
-### 4.1 基类接口（极简 Python 抽象）
+### 4.1 对称基类接口与核心不变量
 
 ```python
 class Source(ABC):
-    async def run(self, emit_audio) -> None: ...
+    id: str = "source"
+    async def run(self, ctx: SessionContext) -> None: ...  # ctx.push_audio(...) + ctx.end_track(...)
+    async def stop(self) -> None: ...
 
 class Processor(ABC):
     id: str
-    subscribes: tuple[str, ...]      # 如 ("audio.chunk",) 或 ("transcript.final",)
-    gate: GatePolicy                 # 统一内置：cooldown_ms / single_flight / filter
+    subscribes: tuple[EventType | str, ...] = ()           # 空元组不匹配任何事件；通配须显式 ("*",)
+    gate: GatePolicy = GatePolicy()                        # cooldown_ms / single_flight / min_chars / predicate
     async def on_event(self, ctx: SessionContext, event: Event) -> None: ...
+    async def flush(self, ctx: SessionContext) -> None: ...
 
 class Sink(ABC):
-    subscribes: tuple[str, ...]
+    id: str = "sink"
+    subscribes: tuple[EventType | str, ...] = ()           # 同上，显式声明订阅集合
     async def on_event(self, ctx: SessionContext, event: Event) -> None: ...
 ```
 
-### 4.2 核心事件集（Bus 上只认这 6 组）
+- **对称签名**：`Source.run(ctx)`、`Processor.on_event(ctx, event)`、`Sink.on_event(ctx, event)` 统一以 `SessionContext` 为入口；`SidearRuntime` 提供 `wait_sources_and_flush()`，并在 `stop()` 中严格按「停 Source → `flush_all()` → `bus.drain()` → `bus.stop()` → 逆序停 Processor/Sink → `audio.close()`」顺序释放资源。
+- **显式通配**：`subscribes = ()` 默认**不匹配任何事件**，避免插件静默消费全总线；通配订阅必须显式声明 `("*",)`。
+- **原子序号与状态投影**：`EventBus.publish()` 先执行状态校验与投影再提交单调 `seq`（失败回滚，零序号空洞）；已 `final` 的字幕段拒收迟到的 `transcript.delta` 降级覆盖。
+- **冻结快照契约（`SessionContext.snapshot()`）**：返回 `{session_id, last_seq, speakers, segments, states, cards}`（无冗余 `events_count`，自动清理已过 `ttl_sec` 的卡片）。
 
-| 事件类型 | 核心字段 | 典型产出 → 消费 |
-|---|---|---|
-| `audio.chunk` | `track`, `t_start`, `t_end`, `audio_ref` | `AudioBuffer` → `ASR` / `AudioLLM` |
-| `transcript.delta` / `final` | `seg_id`, `track`, `speaker_id`, `text` | `ASR` → `CC字幕` / 分析插件 / 归档 |
-| `speaker.updated` | `speaker_id`, `merge_into?`, `name?`, `role?` | 音色模型 / 用户 → 所有 `Sink` 与 `State` |
-| `state.patch` | `namespace`, `op`, `data`（画像/Rubric/纪要） | `LLM`/`Agent` → `HUD` 持久卡片 |
-| `card.emit` | `plugin`, `kind`, `title`, `body`, `ttl?` | `LLM`/`Agent` → `HUD` 瞬时提示区 |
-| `media.out` | `mime`, `audio_ref`, `channel` | `TTS`/`AudioLLM` → `AudioOutSink` |
+### 4.2 核心事件集（6 组 / 8 个规范 `EventType`）
+
+| 事件类型 | 核心字段 | 日志与 UI 推流策略 | 典型产出 → 消费 |
+|---|---|---|---|
+| `audio.chunk` | `track`, `t_start`, `t_end`, `audio_ref` | **仅实时派发**（不入 `_log`，默认不推 UI） | `Source` / `ws_ingest` → `ASR` / `AudioLLM` |
+| `audio.eos` | `track` | 入语义日志 | `FileReplaySource` / `ws_ingest` 断连 → `ASR`（立即冲刷尾音） |
+| `transcript.delta` / `final` | `seg_id`, `track`, `speaker_id`, `text`, `t_start`, `t_end` | 入日志 + UI 流（已 `final` 拒收迟到 `delta`） | `ASR` → 字幕 / 分析插件 / 归档 |
+| `speaker.updated` | `speaker_id`, `merge_into?`, `name?`, `role?`, `color?` | 入日志 + UI 流（`role=""` 清空，`merge_into=""` 解并） | 音色模型 / 用户 → 所有 `Sink` 与 `State` |
+| `state.patch` | `namespace`, `op`, `data`（`replace` / `merge`） | 入日志 + UI 流 | `LLM` / `Agent` / `McpBridge` → 伴侣持久状态卡 |
+| `card.emit` | `card_id`, `plugin`, `kind`, `title`, `body`, `ttl_sec?` | 入日志 + UI 流（上限 100，TTL 过期清理） | `LLM` / `Agent` / `McpBridge` → 瞬时提示区 |
+| `media.out` | `mime`, `audio_ref`, `channel` | 入日志 + UI 流 | `TTS` / `AudioLLM` → `AudioOutSink` |
 
 ---
 
 ## 5. v0 最小闭环与已锁定策略
 
-**v0 范围（最短端到端闭环）**：
-- `Core`（Python）：`Audio RingBuffer` + `Event Bus` + `SessionContext`（含 `Speaker` 映射）+ 3 个基类（`Source` / `Processor` / `Sink`）
-- 最小插件各 1 个：`FileReplaySource` + 1 个 `ASRProcessor`（带模型音色区分）+ `SubtitleSink`（极简实时 CC 字幕）+ `McpBridgeProcessor`（供 `agy`/`codex` 实时读写）
+**v0 范围（干净、可冻结的端到端主干）**：
+- **Core（Python）**：`AudioRingBuffer` + `EventBus`（`GateRunner`、有界 UI 流、原子 `seq`）+ `SessionContext`（`SpeakerRegistry`、`SessionManager`）+ 3 个对称插件基类 + `SidearRuntime`
+- **外部传输层**：`server.py`（FastAPI HTTP / SSE / WS，未知会话返回 `404` / `4404`）+ `McpBridge`（`src/sidear/mcp_bridge.py`，通过 `stdio` 或 Streamable HTTP `/mcp` 向 `agy` / `codex` 暴露 6 个实时会话工具）
+- **最小插件与瘦前端**：`FileReplaySource` + `ws_ingest`、`DeepSeekASRProcessor` / `MockASRProcessor`、`CliSubtitleSink`，以及 `web/`（**Preact + TypeScript + Vite 瘦 Web Sink，<1,000 LOC**，消费冻结的 HTTP/WS/SSE 契约）
 
 **已锁定默认策略**：
-1. **原始音频隐私默认**：`Audio RingBuffer` 默认**仅内存环缓（关会即焚）**，显式开启录制参数时才落盘供复盘/重跑。
-2. **多轨说话人默认隔离**：各轨道 `speaker_id` 默认带轨道前缀（`mic:spk_1` / `sys:spk_1`），通过 `speaker.updated` 支持改名与跨轨合并。
+1. **原始音频隐私默认**：`AudioRingBuffer` 默认**仅内存环缓（关会即焚）**，仅在显式开启 `--record` / `record_dir` 时落盘按轨 WAV。
+2. **多轨说话人默认隔离**：各轨道 `speaker_id` 默认带轨道前缀（`mic:spk_1` / `sys:spk_1` / `file:spk_1`），统一 8 色调色板，支持经 `speaker.updated` 改名、合并与解并。
+3. **v0 单/显式会话边界**：外部 HTTP/WS/MCP 仅访问 `SessionManager` 已注册的会话，未知 `session_id` 明确拒绝（`404` / `4404` / `ValueError`）。
 
 **v0 明确不做（防膨胀边界）**：
-- 不做桌面 Tauri 透明悬浮壳与跨 OS 进程级音频采集（先用 `FileReplaySource` + 简单本机输入跑透主干协议）；
-- 不做自研本地声纹聚类模型（说话人区分由模型提供）；
-- 不做内置垂域重 UI 插件（面试/术语/解说等全部作为 v0 之后的独立插件挂上主干）。
+- 不做桌面 Tauri 透明悬浮壳与跨 OS 进程级音频采集；
+- 不做自研本地声纹聚类模型（说话人区分由上游模型提供）；
+- 不做内置垂域重 UI 插件（面试/术语/解说等均作为 v0 之后的独立插件挂载主干）。

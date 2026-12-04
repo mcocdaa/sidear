@@ -7,13 +7,13 @@ Sidear processes live meeting audio, transcripts, and AI agent interactions. Pri
 ### 1. Local Audio Privacy (Memory-Only by Default)
 - **Ephemeral Ring Buffer**: `AudioRingBuffer` keeps raw PCM16LE audio strictly **in memory by default** and clears it when the session ends (burn-after-session).
 - **Opt-In Disk Recording Only**: Raw audio tracks are never written to disk unless disk recording is explicitly enabled (e.g., via an explicit recording directory / CLI flag). Local `recordings/`, `*.wav`, and `*.pcm` paths are excluded in `.gitignore`.
-- **No Raw Audio on the Event Bus**: High-frequency PCM bytes do not enter the JSON `EventBus`, SSE, or event WebSocket stream; only lightweight `audio_ref` pointers are circulated internally.
+- **No Raw Audio on JSON / UI Streams**: Raw PCM bytes never enter JSON streams; `audio.chunk` events carry lightweight `audio_ref` pointers as ephemeral live dispatches only (excluded from `EventBus` semantic history and default UI WS/SSE streams).
 - **BYO External APIs**: When an external ASR or LLM `Processor` (such as `DeepSeekASRProcessor`) is enabled, only the audio/text required by that processor is transmitted directly to your configured provider using your own API key.
 
 ### 2. Read-Only Agent Sandbox Policy (Prompt-Injection Defense)
 - **Spoken Audio Is Untrusted Input**: Remote participants in a call or audio replay can speak adversarial instructions intended to hijack downstream LLM/agent workflows.
 - **Mandatory Read-Only Sandbox**: Any `AgentProcessor` or CLI agent (`agy`, `codex`, etc.) connected to Sidear **must execute inside a strictly read-only sandbox** with no arbitrary shell writes, filesystem mutations, credential access, or destructive side effects triggered by transcribed speech.
-- **Scoped MCP Bridge**: `McpBridgeProcessor` exposes bounded session context and structured Sidear state (`speakers`, `state.patch`, `card.emit`) rather than host execution privileges.
+- **Scoped External MCP Bridge**: `McpBridge` (`src/sidear/mcp_bridge.py`, an external transport over `SessionManager` rather than a `Processor`) exposes only bounded session context and structured Sidear state (`speakers`, `state.patch`, `card.emit`) for explicitly registered sessions — never host execution privileges.
 
 ### 3. Secrets & Network Boundary
 - **Secrets**: Store API keys exclusively in local `.env` (git-ignored) or process environment variables. Never commit `.env`, log `Authorization` headers, or embed live keys in tests or issue reports.

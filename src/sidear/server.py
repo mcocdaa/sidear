@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from sidear import __version__
-from sidear.core.session import SessionContext, SessionManager
+from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
 from sidear.sources.ws_ingest import ingest_ws_audio
 
 DEFAULT_CORS_ORIGINS: list[str] = [
@@ -42,15 +42,6 @@ class CardCreateRequest(BaseModel):
     ttl_sec: float | None = None
 
 
-def _coerce_session_manager(sessions: SessionManager | SessionContext | None) -> SessionManager:
-    if isinstance(sessions, SessionManager):
-        return sessions
-    manager = SessionManager()
-    if isinstance(sessions, SessionContext):
-        manager.register(sessions)
-    return manager
-
-
 def create_app(
     sessions: SessionManager | SessionContext | None = None,
     *,
@@ -61,9 +52,11 @@ def create_app(
     """Build the Sidear HTTP/SSE/WS FastAPI application.
 
     Exposes ``app.state.sessions`` and avoids a catch-all root Mount so callers
-    (such as ``cli.py`` or ``McpBridgeProcessor``) can mount ``/mcp`` cleanly.
+    (such as ``cli.py`` or ``McpBridge``) can mount ``/mcp`` cleanly.
+    When ``sessions`` is ``None``, registers a single ``"default"`` session;
+    when an explicit ``SessionManager`` is passed, serves only its registered sessions.
     """
-    manager = _coerce_session_manager(sessions)
+    manager = coerce_session_manager(sessions, default_session_id="default")
     dist_dir = Path(web_dist_dir) if web_dist_dir is not None else DEFAULT_WEB_DIST
 
     app = FastAPI(title="Sidear", version=__version__)
@@ -77,13 +70,19 @@ def create_app(
         allow_headers=["*"],
     )
 
+    def _require_session(session_id: str) -> SessionContext:
+        ctx = manager.get(session_id)
+        if ctx is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return ctx
+
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
     @app.get("/api/sessions/{session_id}/snapshot")
     async def get_snapshot(session_id: str) -> dict[str, Any]:
-        ctx = manager.get_or_create(session_id)
+        ctx = _require_session(session_id)
         return ctx.snapshot()
 
     @app.get("/api/sessions/{session_id}/events")
@@ -92,7 +91,7 @@ def create_app(
         session_id: str,
         since_seq: int = Query(default=0, ge=0),
     ) -> StreamingResponse:
-        ctx = manager.get_or_create(session_id)
+        ctx = _require_session(session_id)
 
         async def _event_gen() -> AsyncIterator[str]:
             stream = ctx.bus.subscribe_stream(since_seq=since_seq)
@@ -142,14 +141,18 @@ def create_app(
         session_id: str,
         since_seq: int = Query(default=0, ge=0),
     ) -> None:
-        ctx = manager.get_or_create(session_id)
+        ctx = manager.get(session_id)
+        if ctx is None:
+            await websocket.accept()
+            await websocket.close(code=4404, reason=f"Session not found: {session_id}")
+            return
         await websocket.accept()
 
         async def _writer() -> None:
             try:
                 async for event in ctx.bus.subscribe_stream(since_seq=since_seq):
                     await websocket.send_text(event.model_dump_json())
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, RuntimeError):
                 pass
 
         async def _reader() -> None:
@@ -158,7 +161,7 @@ def create_app(
                     msg = await websocket.receive()
                     if msg.get("type") == "websocket.disconnect":
                         break
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, RuntimeError):
                 pass
 
         writer_task = asyncio.create_task(_writer())
@@ -182,7 +185,11 @@ def create_app(
         session_id: str,
         track: str,
     ) -> None:
-        ctx = manager.get_or_create(session_id)
+        ctx = manager.get(session_id)
+        if ctx is None:
+            await websocket.accept()
+            await websocket.close(code=4404, reason=f"Session not found: {session_id}")
+            return
         await ingest_ws_audio(websocket, ctx, track)
 
     @app.post("/api/sessions/{session_id}/speakers/{speaker_id}")
@@ -191,13 +198,19 @@ def create_app(
         speaker_id: str,
         body: SpeakerUpdateRequest,
     ) -> dict[str, Any]:
-        ctx = manager.get_or_create(session_id)
+        ctx = _require_session(session_id)
+        role = "" if ("role" in body.model_fields_set and body.role is None) else body.role
+        merge_into = (
+            ""
+            if ("merge_into" in body.model_fields_set and body.merge_into is None)
+            else body.merge_into
+        )
         event = await ctx.update_speaker(
             speaker_id,
             name=body.name,
-            role=body.role,
+            role=role,
             color=body.color,
-            merge_into=body.merge_into,
+            merge_into=merge_into,
             source="api",
         )
         profile = ctx.speakers.get(speaker_id, resolve_alias=True)
@@ -211,7 +224,7 @@ def create_app(
         session_id: str,
         body: CardCreateRequest,
     ) -> dict[str, Any]:
-        ctx = manager.get_or_create(session_id)
+        ctx = _require_session(session_id)
         event = await ctx.emit_card(
             plugin=body.plugin,
             kind=body.kind,
@@ -220,9 +233,10 @@ def create_app(
             ttl_sec=body.ttl_sec,
             source=body.plugin,
         )
+        card = ctx.get_card(str(event.payload["card_id"]))
         return {
             "event": event.model_dump(),
-            "card": ctx.cards[-1].model_dump(),
+            "card": card.model_dump() if card is not None else None,
         }
 
     @app.get("/", response_model=None)

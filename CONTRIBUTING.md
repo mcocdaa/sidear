@@ -10,8 +10,8 @@ Before proposing a feature or opening a pull request, read:
 
 Every contribution must preserve Sidear's core invariants:
 
-1. **Zero dual paths in core**: New capabilities (audio capture, replay, ASR, native audio-LLM, fast LLM, external CLI agent bridge, TTS, subtitle/HUD/audio/archive sinks) must be implemented as subclasses of the 3 core ABCs (`Source`, `Processor`, `Sink`) in `src/sidear/core/base.py`.
-2. **Audio never enters the JSON bus**: Raw PCM frames stay in `AudioRingBuffer` (ephemeral in-memory by default) and move across `EventBus` strictly via lightweight `audio_ref` pointers.
+1. **Honest layering, zero dual paths**: Pipeline capabilities (audio capture, replay, ASR, native audio-LLM, fast LLM, managed CLI agent runner, TTS, subtitle/audio/archive sinks) must subclass one of the 3 symmetric ABCs (`Source.run(ctx)`, `Processor.on_event(ctx, event)`, `Sink.on_event(ctx, event)`) in `src/sidear/core/base.py`, with explicit `subscribes` (`()` matches nothing; wildcard requires `("*",)`). External transport/control adapters (`src/sidear/server.py` and `src/sidear/mcp_bridge.py` `McpBridge`) sit directly over `SessionManager` — never fake `Processor` inheritance.
+2. **Audio boundary & `audio.eos`**: Raw PCM frames stay in `AudioRingBuffer` (ephemeral in-memory by default); high-frequency `audio.chunk` events circulate strictly as ephemeral live dispatches carrying `audio_ref` pointers (excluded from semantic log history and default UI WS/SSE streams). Sources and WS ingest emit `audio.eos` (`ctx.end_track(track)`) so ASR flushes trailing speech cleanly.
 3. **Uniform gating**: Slow or external-API `Processor` plugins must rely on `GatePolicy` (`cooldown_ms`, `single_flight`, `min_chars`, `predicate`) rather than ad-hoc background queues.
 4. **Read-only agent sandboxing**: Any `Processor` invoking external CLI agents (`agy`, `codex`, etc.) on live speech must enforce a strictly read-only sandbox (see [SECURITY.md](SECURITY.md)).
 5. **Offline-deterministic tests**: Unit and integration tests must run cleanly without live API keys or network calls.
@@ -27,17 +27,17 @@ Every contribution must preserve Sidear's core invariants:
    ```
 3. **Set up your local environment** (Python 3.12+, [`uv`](https://docs.astral.sh/uv/), Node.js 22+):
    ```bash
-   uv sync
+   uv sync --frozen
    cp .env.example .env
    cd web && npm install && cd ..
    ```
-   Never commit `.env`, API keys, or private audio recordings (`*.wav`, `*.pcm`, `recordings/`).
+   Never commit `.env`, API keys, or private audio recordings (`*.wav`, `*.pcm`, `recordings/`). Use `--frozen` with `uv` locally so `uv.lock` stays pinned to official PyPI.
 
 4. **Run verification gates before submitting**:
    ```bash
    # Python lint & tests
-   uv run ruff check .
-   uv run pytest
+   uv run --frozen ruff check .
+   uv run --frozen pytest
 
    # Web Sink typecheck & build
    cd web
@@ -55,8 +55,8 @@ Every contribution must preserve Sidear's core invariants:
 
 ## Pull Request Checklist
 
-- [ ] Changes respect the single-path `Source -> Core Bus ⇄ Processor -> Sink` contract.
-- [ ] `uv run ruff check .` and `uv run pytest` pass without live API keys.
+- [ ] Changes respect the honest single-path contract (`Source -> Core Bus ⇄ Processor -> Sink`, with external transports like `server.py` / `McpBridge` over `SessionManager`).
+- [ ] `uv run --frozen ruff check .` and `uv run --frozen pytest` pass without live API keys.
 - [ ] `npm run typecheck` and `npm run build` pass in `web/` (when touching frontend files).
 - [ ] No secrets, `.env` files, or private audio assets are included in the diff.
 - [ ] Documentation (`README.md`, `README_CN.md`, or `design/architecture.md`) is updated if contracts or CLI commands change.

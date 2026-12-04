@@ -35,7 +35,7 @@ class MockASRProcessor(Processor):
     track-prefixed speaker IDs, and flushes trailing partial utterances at EOF.
     """
 
-    subscribes = (EventType.AUDIO_CHUNK,)
+    subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
 
     def __init__(
@@ -90,6 +90,12 @@ class MockASRProcessor(Processor):
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
         if not track:
+            return
+
+        if event.type == EventType.AUDIO_EOS:
+            state = self._tracks.get(track)
+            if state is not None and state.seg_id is not None:
+                await self._emit_final(ctx, track, state)
             return
 
         t_start = float(event.payload.get("t_start", 0.0))

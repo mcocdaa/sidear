@@ -1,310 +1,136 @@
-import { ALL_EVENT_TYPES } from './types.ts';
-import type {
-  SessionSnapshot,
-  SidearEvent,
-  SinkConfig,
-  SpeakerProfile,
-  SpeakerUpdateRequest,
-} from './types.ts';
-import type { SidearStore } from './store.ts';
+import type { SessionSnapshot, SidearEvent, SidearStore, SpeakerUpdateRequest } from './store.ts';
 
-export function resolveSinkConfig(search: string = window.location.search): SinkConfig {
+const SSE_EVENTS = ['transcript.delta', 'transcript.final', 'speaker.updated', 'state.patch', 'card.emit', 'media.out'];
+export type SinkConfig = { apiBase: string; sessionId: string };
+
+export function resolveSinkConfig(search = window.location.search): SinkConfig {
   const params = new URLSearchParams(search);
-  const rawApi = (params.get('api') ?? '').trim().replace(/\/+$/, '');
-  const rawSession = (params.get('session') ?? 'default').trim() || 'default';
   return {
-    apiBase: rawApi,
-    sessionId: rawSession,
+    apiBase: (params.get('api') ?? '').trim().replace(/\/+$/, ''),
+    sessionId: (params.get('session') ?? 'default').trim() || 'default',
   };
 }
 
-function buildWsBase(apiBase: string): string {
-  if (apiBase) {
-    if (apiBase.startsWith('https://')) return `wss://${apiBase.slice('https://'.length)}`;
-    if (apiBase.startsWith('http://')) return `ws://${apiBase.slice('http://'.length)}`;
-    if (apiBase.startsWith('wss://') || apiBase.startsWith('ws://')) return apiBase;
-  }
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}`;
-}
-
 export class SidearClient {
-  private readonly config: SinkConfig;
-  private readonly store: SidearStore;
-
-  private ws: WebSocket | null = null;
-  private sse: EventSource | null = null;
-  private abortController: AbortController | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private ws?: WebSocket;
+  private sse?: EventSource;
+  private abort?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
+  private gen = 0;
   private attempt = 0;
-  private wsConsecutiveFailures = 0;
-  private stopped = false;
 
-  constructor(config: SinkConfig, store: SidearStore) {
-    this.config = config;
-    this.store = store;
-  }
+  constructor(private readonly config: SinkConfig, private readonly store: SidearStore) {}
 
-  private get encodedSession(): string {
-    return encodeURIComponent(this.config.sessionId);
-  }
-
-  private snapshotUrl(): string {
-    return `${this.config.apiBase}/api/sessions/${this.encodedSession}/snapshot`;
-  }
-
-  private wsEventsUrl(sinceSeq: number): string {
-    return `${buildWsBase(this.config.apiBase)}/ws/sessions/${this.encodedSession}/events?since_seq=${sinceSeq}`;
-  }
-
-  private sseEventsUrl(sinceSeq: number): string {
-    return `${this.config.apiBase}/api/sessions/${this.encodedSession}/events?since_seq=${sinceSeq}`;
-  }
-
-  private speakerUpdateUrl(speakerId: string): string {
-    return `${this.config.apiBase}/api/sessions/${this.encodedSession}/speakers/${encodeURIComponent(speakerId)}`;
+  private url(path: string, ws = false): string {
+    const api = this.config.apiBase;
+    const wsRoot = /^https?:\/\//.test(api)
+      ? api.replace(/^http/, 'ws')
+      : api || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
+    return `${ws ? wsRoot : api}${ws ? '/ws' : '/api'}/sessions/${encodeURIComponent(this.config.sessionId)}${path}`;
   }
 
   start(): void {
-    this.stopped = false;
+    this.stop();
     this.attempt = 0;
-    this.wsConsecutiveFailures = 0;
-    void this.connectCycle();
-  }
-
-  reconnect(): void {
-    this.stopped = false;
-    this.attempt = 0;
-    this.wsConsecutiveFailures = 0;
-    this.teardownStreams();
-    void this.connectCycle();
+    void this.connect();
   }
 
   stop(): void {
-    this.stopped = true;
-    this.teardownStreams();
+    this.gen += 1;
+    clearTimeout(this.timer);
+    this.abort?.abort();
+    this.ws?.close();
+    this.sse?.close();
+    this.timer = this.abort = this.ws = this.sse = undefined;
   }
 
-  async updateSpeaker(
-    speakerId: string,
-    payload: SpeakerUpdateRequest,
-  ): Promise<{ event?: SidearEvent; speaker?: Partial<SpeakerProfile> | null } | null> {
-    const res = await fetch(this.speakerUpdateUrl(speakerId), {
+  // Returns void intentionally: ordered WS/SSE delivers speaker.updated so lastSeq never skips ahead.
+  async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
+    const res = await fetch(this.url(`/speakers/${encodeURIComponent(speakerId)}`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-
     if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const errBody = (await res.json()) as { detail?: unknown; message?: unknown };
-        if (typeof errBody.detail === 'string') detail = errBody.detail;
-        else if (typeof errBody.message === 'string') detail = errBody.message;
-      } catch {
-        // Ignore non-JSON error body
-      }
-      throw new Error(`Could not update speaker (${detail})`);
-    }
-
-    try {
-      const body = (await res.json()) as Record<string, unknown>;
-      if (body && typeof body === 'object' && ('event' in body || 'speaker' in body)) {
-        return body as { event?: SidearEvent; speaker?: Partial<SpeakerProfile> | null };
-      }
-      return { speaker: body as Partial<SpeakerProfile> };
-    } catch {
-      return null;
+      const err = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
+      throw new Error(`Could not update speaker (${err?.detail ?? err?.message ?? `HTTP ${res.status}`})`);
     }
   }
 
-  private teardownStreams(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.abortController) {
-      this.abortController.abort();
-      this.abortController = null;
-    }
-    if (this.ws) {
-      this.ws.onopen = null;
-      this.ws.onmessage = null;
-      this.ws.onerror = null;
-      this.ws.onclose = null;
-      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
-        this.ws.close();
-      }
-      this.ws = null;
-    }
-    if (this.sse) {
-      this.sse.close();
-      this.sse = null;
-    }
-  }
-
-  private async connectCycle(): Promise<void> {
-    if (this.stopped) return;
-    this.teardownStreams();
-
-    this.store.setTransport({
-      kind: this.attempt === 0 ? 'connecting' : 'reconnecting',
-      detail:
-        this.attempt === 0
-          ? 'Connecting to Sidear core…'
-          : `Reconnecting to Sidear core (attempt ${this.attempt})…`,
-      attempt: this.attempt,
-    });
-
-    const controller = new AbortController();
-    this.abortController = controller;
-
+  private async connect(): Promise<void> {
+    this.stop();
+    const gen = this.gen;
+    this.store.setTransport(
+      this.attempt === 0 ? 'connecting' : 'reconnecting',
+      this.attempt === 0 ? 'Connecting…' : `Reconnecting (attempt ${this.attempt})…`,
+    );
+    this.abort = new AbortController();
     try {
-      const res = await fetch(this.snapshotUrl(), {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) {
-        throw new Error(`Snapshot returned HTTP ${res.status}`);
+      const res = await fetch(this.url('/snapshot'), { signal: this.abort.signal });
+      if (gen !== this.gen) return;
+      if (res.status === 404) {
+        return this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
       }
-      const snapshot = (await res.json()) as SessionSnapshot;
-      if (this.stopped || controller.signal.aborted) return;
-      this.store.applySnapshot(snapshot);
+      if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
+      const snap = (await res.json()) as SessionSnapshot;
+      if (gen === this.gen) this.store.applySnapshot(snap);
     } catch (err) {
-      if (this.stopped || controller.signal.aborted) return;
-      const reason = err instanceof Error ? err.message : 'Unable to reach Sidear core';
-      this.scheduleReconnect(reason);
+      if (gen === this.gen) this.retry(err instanceof Error ? err.message : 'Unable to reach server');
       return;
     }
+    if (gen === this.gen) this.openWs(gen);
+  }
 
-    if (this.stopped) return;
-
-    if (this.wsConsecutiveFailures >= 2) {
-      this.openSseStream();
-    } else {
-      this.openWebSocketStream();
+  private onFrame(gen: number, raw: unknown): void {
+    if (gen !== this.gen || typeof raw !== 'string' || !raw.trim()) return;
+    try {
+      const ev = JSON.parse(raw) as Partial<SidearEvent>;
+      if (typeof ev?.type === 'string') this.store.applyEvent(ev as SidearEvent);
+    } catch {
+      // Ignore keepalive frames
     }
   }
 
-  private openWebSocketStream(): void {
-    const url = this.wsEventsUrl(this.store.lastSeq);
+  private openWs(gen: number): void {
     let opened = false;
-    let settled = false;
-
-    let socket: WebSocket;
-    try {
-      socket = new WebSocket(url);
-    } catch {
-      this.wsConsecutiveFailures += 1;
-      this.openSseStream();
-      return;
-    }
-
+    const socket = new WebSocket(this.url(`/events?since_seq=${this.store.lastSeq}`, true));
     this.ws = socket;
-
     socket.onopen = () => {
-      if (this.ws !== socket || this.stopped) return;
+      if (gen !== this.gen) return;
       opened = true;
       this.attempt = 0;
-      this.wsConsecutiveFailures = 0;
-      this.store.setTransport({
-        kind: 'ws',
-        detail: 'Live via WebSocket',
-        attempt: 0,
-      });
+      this.store.setTransport('ws', 'Live via WebSocket');
     };
-
-    socket.onmessage = (msg) => {
-      if (this.ws !== socket || this.stopped) return;
-      this.handleRawEventPayload(msg.data);
-    };
-
-    socket.onerror = () => {
-      // Wait for onclose to decide fallback/reconnect
-    };
-
-    socket.onclose = () => {
-      if (this.ws !== socket || this.stopped || settled) return;
-      settled = true;
-      this.ws = null;
-
-      if (!opened) {
-        this.wsConsecutiveFailures += 1;
-        this.openSseStream();
-      } else {
-        this.scheduleReconnect('WebSocket connection closed');
-      }
+    socket.onmessage = (ev) => this.onFrame(gen, ev.data);
+    socket.onclose = (ev) => {
+      if (gen !== this.gen) return;
+      this.ws = undefined;
+      if (ev.code === 4404) this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (WS 4404).`);
+      else if (!opened) this.openSse(gen);
+      else this.retry('WebSocket closed');
     };
   }
 
-  private openSseStream(): void {
-    if (this.stopped || typeof EventSource === 'undefined') {
-      this.scheduleReconnect('Live stream unavailable');
-      return;
-    }
-
-    const url = this.sseEventsUrl(this.store.lastSeq);
-    const source = new EventSource(url);
-    this.sse = source;
-
-    const handleSseMessage = (ev: MessageEvent<string>) => {
-      if (this.sse !== source || this.stopped) return;
-      this.handleRawEventPayload(ev.data);
-    };
-
-    source.onopen = () => {
-      if (this.sse !== source || this.stopped) return;
+  private openSse(gen: number): void {
+    const src = new EventSource(this.url(`/events?since_seq=${this.store.lastSeq}`));
+    this.sse = src;
+    const onMsg = (ev: MessageEvent<string>) => this.onFrame(gen, ev.data);
+    src.onopen = () => {
+      if (gen !== this.gen) return;
       this.attempt = 0;
-      this.store.setTransport({
-        kind: 'sse',
-        detail: 'Live via SSE fallback',
-        attempt: 0,
-      });
+      this.store.setTransport('sse', 'Live via SSE fallback');
     };
-
-    source.onmessage = handleSseMessage;
-    for (const eventType of ALL_EVENT_TYPES) {
-      source.addEventListener(eventType, handleSseMessage as EventListener);
-    }
-
-    source.onerror = () => {
-      if (this.sse !== source || this.stopped) return;
-      source.close();
-      this.sse = null;
-      this.wsConsecutiveFailures = 0;
-      this.scheduleReconnect('Event stream interrupted');
-    };
+    src.onmessage = onMsg;
+    for (const t of SSE_EVENTS) src.addEventListener(t, onMsg as EventListener);
+    src.onerror = () => gen === this.gen && this.retry('Event stream interrupted');
   }
 
-  private handleRawEventPayload(raw: unknown): void {
-    if (typeof raw !== 'string' || !raw.trim()) return;
-    try {
-      const parsed = JSON.parse(raw) as SidearEvent;
-      if (parsed && typeof parsed === 'object' && typeof parsed.type === 'string') {
-        this.store.applyEvent(parsed);
-      }
-    } catch {
-      // Ignore non-JSON keepalive frames
-    }
-  }
-
-  private scheduleReconnect(reason: string): void {
-    if (this.stopped) return;
-    this.teardownStreams();
+  private retry(reason: string): void {
+    this.stop();
+    const gen = this.gen;
     this.attempt += 1;
-    const baseMs = Math.min(10_000, 800 * Math.pow(1.8, Math.min(this.attempt - 1, 5)));
-    const jitterMs = Math.round(Math.random() * 350);
-    const delayMs = Math.round(baseMs + jitterMs);
-
-    this.store.setTransport({
-      kind: this.attempt >= 4 ? 'error' : 'reconnecting',
-      detail: `${reason} — retrying in ${(delayMs / 1000).toFixed(1)}s`,
-      attempt: this.attempt,
-    });
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.connectCycle();
-    }, delayMs);
+    const delay = Math.round(Math.min(10_000, 800 * Math.pow(1.8, Math.min(this.attempt - 1, 5))) + Math.random() * 350);
+    this.store.setTransport(this.attempt >= 4 ? 'error' : 'reconnecting', `${reason} — retrying in ${(delay / 1000).toFixed(1)}s`);
+    this.timer = setTimeout(() => gen === this.gen && void this.connect(), delay);
   }
 }

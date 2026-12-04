@@ -18,20 +18,23 @@ import pytest
 from sidear.cli import build_serve_app, load_dotenv, main
 from sidear.core import (
     SAMPLE_RATE,
+    SPEAKER_PALETTE,
     Event,
     EventType,
+    Processor,
     SessionContext,
     SessionManager,
     SidearRuntime,
 )
+from sidear.mcp_bridge import McpBridge
 from sidear.processors import (
     DeepSeekASRProcessor,
-    McpBridgeProcessor,
     MockASRProcessor,
     pcm16_rms,
 )
 from sidear.server import create_app
 from sidear.sinks import CliSubtitleSink
+from sidear.sinks.cli_subtitle import _HEX_TO_ANSI
 from sidear.sources import FileReplaySource
 
 
@@ -250,11 +253,13 @@ async def test_deepseek_asr_deltas_and_retry_backoff_and_errors() -> None:
             await ctx.push_audio("sys", _tone_pcm(0.5))
             await ctx.push_audio("sys", _tone_pcm(0.5))
             await ctx.bus.drain()
-            # Give the background single-flight delta task a tick to complete.
-            await asyncio.sleep(0.05)
+            # Deterministic wait for tracked single-flight delta task (no sleep race).
+            await asr.wait_idle()
             await ctx.bus.drain()
             # Trailing silence triggers finalization (which retries 429 -> 503 -> 200).
             await ctx.push_audio("sys", _silence_pcm(0.7))
+            await ctx.bus.drain()
+            await asr.wait_idle()
             await ctx.bus.drain()
         finally:
             await rt.stop()
@@ -312,6 +317,7 @@ async def test_deepseek_asr_non_retryable_400_and_empty_text_suppressed() -> Non
             await ctx.push_audio("mic", _tone_pcm(0.5))
             await ctx.push_audio("mic", _silence_pcm(0.6))
             await ctx.bus.drain()
+            await asr.wait_idle()
             assert calls == 1
             assert asr.error_count == 1
 
@@ -319,6 +325,7 @@ async def test_deepseek_asr_non_retryable_400_and_empty_text_suppressed() -> Non
             await ctx.push_audio("mic", _tone_pcm(0.5))
             await ctx.push_audio("mic", _silence_pcm(0.6))
             await ctx.bus.drain()
+            await asr.wait_idle()
             assert calls == 2
         finally:
             await rt.stop()
@@ -407,6 +414,157 @@ async def test_deepseek_asr_transport_retry_and_stale_delta_cancelled() -> None:
     assert asr.error_count == 1
 
 
+async def test_deepseek_asr_audio_eos_flushes_only_target_track() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        is_mic = b'filename="mic.wav"' in request.content
+        text = "mic flushed on eos" if is_mic else "sys flushed later"
+        return httpx.Response(200, json={"request_id": "ok", "text": text, "duration_ms": 500})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = SessionContext("ds-eos")
+        asr = DeepSeekASRProcessor(
+            api_key="test-key",
+            silence_ms=1_000,
+            min_speech_ms=300,
+            emit_deltas=False,
+            http_client=client,
+        )
+        rt = SidearRuntime(ctx).add_processor(asr)
+        await rt.start()
+        try:
+            # Both tracks speak with no trailing silence
+            await ctx.push_audio("mic", _tone_pcm(0.5))
+            await ctx.push_audio("sys", _tone_pcm(0.5))
+            await ctx.bus.drain()
+            assert ctx.get_segments(final_only=True) == []
+
+            # Only mic hits audio.eos -> mic finalizes immediately while sys stays buffered
+            await ctx.end_track("mic", source="ws-ingest")
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+
+            finals_mid = ctx.get_segments(final_only=True)
+            assert [(s.track, s.text) for s in finals_mid] == [("mic", "mic flushed on eos")]
+        finally:
+            await rt.stop()
+
+    # Remaining sys track flushed cleanly during rt.stop()
+    finals_all = ctx.get_segments(final_only=True)
+    assert [(s.track, s.text) for s in finals_all] == [
+        ("mic", "mic flushed on eos"),
+        ("sys", "sys flushed later"),
+    ]
+
+
+async def test_deepseek_asr_concurrent_tracks_no_starvation_and_per_track_order() -> None:
+    mic_started = asyncio.Event()
+    release_mic_first = asyncio.Event()
+    completion_order: list[str] = []
+    mic_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal mic_calls
+        if b'filename="mic.wav"' in request.content:
+            mic_calls += 1
+            if mic_calls == 1:
+                mic_started.set()
+                await release_mic_first.wait()
+                completion_order.append("mic-1")
+                return httpx.Response(200, json={"request_id": "m1", "text": "mic first"})
+            completion_order.append("mic-2")
+            return httpx.Response(200, json={"request_id": "m2", "text": "mic second"})
+        completion_order.append("sys-1")
+        return httpx.Response(200, json={"request_id": "s1", "text": "sys fast"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = SessionContext("ds-concurrent")
+        asr = DeepSeekASRProcessor(
+            api_key="test-key",
+            silence_ms=500,
+            min_speech_ms=300,
+            emit_deltas=False,
+            http_client=client,
+        )
+        rt = SidearRuntime(ctx).add_processor(asr)
+        await rt.start()
+        try:
+            # Start slow mic utterance 1 + queued mic utterance 2
+            await ctx.push_audio("mic", _tone_pcm(0.5))
+            await ctx.push_audio("mic", _silence_pcm(0.6))
+            await ctx.bus.drain()
+            await asyncio.wait_for(mic_started.wait(), timeout=2.0)
+
+            await ctx.push_audio("mic", _tone_pcm(0.5))
+            await ctx.push_audio("mic", _silence_pcm(0.6))
+
+            # Meanwhile sys finishes rapidly and must NOT be blocked behind mic-1!
+            await ctx.push_audio("sys", _tone_pcm(0.5))
+            await ctx.push_audio("sys", _silence_pcm(0.6))
+            await ctx.bus.drain()
+
+            # Wait briefly for sys-1 to emit while mic-1 is still blocked
+            for _ in range(50):
+                if "sys-1" in completion_order:
+                    break
+                await asyncio.sleep(0.01)
+            assert completion_order == ["sys-1"]
+
+            release_mic_first.set()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    # sys finished first; mic utterances stayed strictly ordered (mic-1 before mic-2)
+    assert completion_order == ["sys-1", "mic-1", "mic-2"]
+    mic_texts = [s.text for s in ctx.get_segments(final_only=True) if s.track == "mic"]
+    assert mic_texts == ["mic first", "mic second"]
+
+
+async def test_deepseek_asr_skips_evicted_audio_ref_without_crashing() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"request_id": "ok", "text": "recovered cleanly"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # Tiny 0.5s ring buffer so earlier byte ranges get evicted quickly
+        ctx = SessionContext("ds-evict", audio_max_seconds=0.5)
+        asr = DeepSeekASRProcessor(
+            api_key="test-key",
+            silence_ms=500,
+            min_speech_ms=300,
+            emit_deltas=False,
+            http_client=client,
+        )
+        rt = SidearRuntime(ctx).add_processor(asr)
+        await rt.start()
+        try:
+            # Fill and wrap the ring buffer directly so offset 0..8000 is evicted
+            stale_ref, _, _ = ctx.audio.append("mic", _tone_pcm(0.5))
+            ctx.audio.append("mic", _tone_pcm(0.5))
+
+            # Emit an audio.chunk pointing to the already-evicted ref -> must skip cleanly
+            await ctx.emit(
+                EventType.AUDIO_CHUNK,
+                source="test",
+                payload={"track": "mic", "t_start": 0.0, "t_end": 0.5, "audio_ref": stale_ref},
+            )
+            await ctx.bus.drain()
+
+            # Subsequent valid audio still transcribes normally
+            await ctx.push_audio("mic", _tone_pcm(0.4))
+            await ctx.end_track("mic", source="test")
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    finals = ctx.get_segments(final_only=True)
+    assert [s.text for s in finals] == ["recovered cleanly"]
+    assert asr.error_count == 0
+
+
 # ---------------------------------------------------------------------------
 # 2. MockASRProcessor + FileReplaySource + CliSubtitleSink E2E
 # ---------------------------------------------------------------------------
@@ -493,14 +651,48 @@ async def test_cli_subtitle_sink_speaker_updates_and_cards() -> None:
     assert "[card:term/jargon] Consistent Hashing — Minimizes key remapping" in out
 
 
+async def test_mock_asr_audio_eos_and_cli_subtitle_unified_palette() -> None:
+    assert tuple(_HEX_TO_ANSI.keys()) == SPEAKER_PALETTE
+    assert "#f97316" in _HEX_TO_ANSI
+
+    buf = io.StringIO()
+    ctx = SessionContext("mock-eos")
+    asr = MockASRProcessor(
+        phrases=("Flushed via EOS.",),
+        chunks_per_utterance=4,
+        emit_deltas=False,
+    )
+    sink = CliSubtitleSink(stream=buf, color=True, show_deltas=False)
+    rt = SidearRuntime(ctx).add_processor(asr).add_sink(sink)
+    await rt.start()
+    try:
+        # Assign 7th palette color (#f97316 orange) to verify ANSI rendering
+        await ctx.update_speaker("mic:spk_1", name="OrangeSpk", color="#f97316")
+        await ctx.push_audio("mic", _tone_pcm(0.5))
+        await ctx.bus.drain()
+        assert ctx.get_segments(final_only=True) == []
+
+        # audio.eos immediately finalizes partial utterance without runtime stop
+        await ctx.end_track("mic", source="ws-ingest")
+        await ctx.bus.drain()
+        finals = ctx.get_segments(final_only=True)
+        assert len(finals) == 1
+        assert finals[0].text == "Flushed via EOS."
+    finally:
+        await rt.stop()
+
+    assert _HEX_TO_ANSI["#f97316"] in buf.getvalue()
+    assert "Flushed via EOS." in buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
-# 3. McpBridgeProcessor: all 6 tools (direct + FastAPI Streamable HTTP /mcp)
+# 3. McpBridge (external transport adapter): all 6 tools + strict sessions
 # ---------------------------------------------------------------------------
 
 
 async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
     sessions = SessionManager()
-    ctx = sessions.get_or_create("interview-1")
+    ctx = sessions.create("interview-1")
     ctx.context_docs["resume"] = "Candidate: Zhang San, 6y Go/Kubernetes."
     ctx.context_docs["rubric"] = "Probe distributed systems & observability."
 
@@ -529,7 +721,8 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
     await ctx.rename_speaker("sys:spk_1", "Zhang San", role="Candidate")
     await ctx.merge_speakers("sys:spk_2", "sys:spk_1")
 
-    bridge = McpBridgeProcessor(sessions, default_session_id="interview-1")
+    bridge = McpBridge(sessions, default_session_id="interview-1")
+    assert not isinstance(bridge, Processor)
     tools = await bridge.mcp.list_tools()
     tool_names = {t.name for t in tools}
     assert tool_names == {
@@ -540,6 +733,15 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
         "session_patch_state",
         "session_emit_card",
     }
+
+    # Strict session lookup: unknown session raises clear ValueError and is NOT created
+    with pytest.raises(ValueError, match="Session not found: ghost"):
+        bridge._get_session("ghost")
+    with pytest.raises(Exception) as mcp_err:
+        await bridge.mcp.call_tool("session_get_transcript", {"session_id": "ghost"})
+    assert isinstance(mcp_err.value.__cause__, ValueError)
+    assert "Session not found: ghost" in str(mcp_err.value.__cause__)
+    assert sessions.has("ghost") is False
 
     # Direct MCP tool calls
     tr = _decode_tool_json(
@@ -767,13 +969,16 @@ def test_cli_replay_deepseek_missing_key_fails_cleanly(
 async def test_build_serve_app_wires_runtime_and_mcp_cleanly(tmp_path: Path) -> None:
     doc = tmp_path / "notes.md"
     doc.write_text("Meeting agenda: Sidear v0 demo.", encoding="utf-8")
-    app, _runtime = build_serve_app(
+    app, runtime = build_serve_app(
         session_id="demo",
         asr_mode="mock",
         enable_mcp=True,
         enable_cli_sink=False,
         context_docs=[f"agenda={doc}"],
     )
+    # McpBridge is mounted as an external transport, never added as a fake Processor
+    assert isinstance(app.state.mcp_bridge, McpBridge)
+    assert all(not isinstance(p, McpBridge) for p in runtime._processors)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -785,6 +990,8 @@ async def test_build_serve_app_wires_runtime_and_mcp_cleanly(tmp_path: Path) -> 
             snap = await client.get("/api/sessions/demo/snapshot")
             assert snap.status_code == 200
             assert snap.json()["session_id"] == "demo"
+            missing = await client.get("/api/sessions/unknown/snapshot")
+            assert missing.status_code == 404
             init = await client.post(
                 "/mcp",
                 headers={"Accept": "application/json, text/event-stream"},
@@ -800,3 +1007,61 @@ async def test_build_serve_app_wires_runtime_and_mcp_cleanly(tmp_path: Path) -> 
                 },
             )
             assert init.status_code == 200
+
+
+def test_cli_replay_with_serve_no_hold_uses_runtime_cleanly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wav_path = _write_wav(tmp_path / "serve_replay.wav", _tone_pcm(1.0))
+    rc = main(
+        [
+            "replay",
+            str(wav_path),
+            "--asr",
+            "mock",
+            "--fast",
+            "--serve",
+            "--no-hold",
+            "--port",
+            "0",
+        ],
+        load_env=False,
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "Welcome to Sidear live captioning" in captured.out
+
+
+def test_cli_mcp_with_bg_replay_wires_runtime_without_fake_processor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav_path = _write_wav(tmp_path / "mcp_replay.wav", _tone_pcm(1.0))
+    observed_segments: list[str] = []
+
+    async def _fake_run_stdio(self: McpBridge) -> None:
+        # Wait briefly for background runtime.wait_sources_and_flush() to populate transcript
+        for _ in range(50):
+            ctx = self.sessions.get("mcp-demo")
+            if ctx is not None and ctx.get_segments(final_only=True):
+                observed_segments.extend(s.text for s in ctx.get_segments(final_only=True))
+                return
+            await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(McpBridge, "run_stdio", _fake_run_stdio)
+    rc = main(
+        [
+            "mcp",
+            "--session",
+            "mcp-demo",
+            "--replay",
+            str(wav_path),
+            "--asr",
+            "mock",
+            "--fast",
+        ],
+        load_env=False,
+    )
+    assert rc == 0
+    assert any("Welcome to Sidear live captioning" in t for t in observed_segments)

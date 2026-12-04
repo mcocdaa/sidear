@@ -1,4 +1,4 @@
-"""Live MCP bridge processor exposing Sidear sessions to external CLI agents."""
+"""Live MCP transport adapter exposing Sidear sessions to external CLI agents."""
 
 from __future__ import annotations
 
@@ -12,31 +12,18 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 
 from sidear import __version__
-from sidear.core.base import Processor
-from sidear.core.models import Event, EventType, GatePolicy
-from sidear.core.session import SessionContext, SessionManager
+from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
 
 
-def _coerce_sessions(sessions: SessionManager | SessionContext | None) -> SessionManager:
-    if isinstance(sessions, SessionManager):
-        return sessions
-    manager = SessionManager()
-    if isinstance(sessions, SessionContext):
-        manager.register(sessions)
-    return manager
+class McpBridge:
+    """External Live MCP transport adapter over ``SessionManager``.
 
-
-class McpBridgeProcessor(Processor):
-    """Processor that exposes live Sidear SessionContext state over MCP.
-
-    Supports both Streamable HTTP (mountable directly onto FastAPI at ``/mcp``)
-    and stdio transport for terminal CLI agents such as ``agy`` and ``codex``.
+    Sibling to ``sidear.server`` (not a ``Processor``): exposes live transcripts,
+    speakers, rolling states, and context documents over Streamable HTTP (``/mcp``)
+    or stdio transport for terminal CLI agents such as ``agy`` and ``codex``.
     All mutations flow back onto the single-path ``EventBus`` via
     ``state.patch`` and ``card.emit``.
     """
-
-    subscribes = (EventType.TRANSCRIPT_FINAL, EventType.SPEAKER_UPDATED)
-    gate = GatePolicy()
 
     def __init__(
         self,
@@ -44,14 +31,14 @@ class McpBridgeProcessor(Processor):
         *,
         default_session_id: str = "default",
         server_name: str = "sidear",
-        processor_id: str = "mcp-bridge",
     ) -> None:
-        self.id = processor_id
-        self.sessions = _coerce_sessions(sessions)
         if isinstance(sessions, SessionContext):
             default_session_id = sessions.session_id
+        self.sessions = coerce_session_manager(
+            sessions,
+            default_session_id=default_session_id,
+        )
         self.default_session_id = default_session_id
-        self.events_observed = 0
         self.mcp = MCPServer(
             name=server_name,
             version=__version__,
@@ -65,7 +52,10 @@ class McpBridgeProcessor(Processor):
 
     def _get_session(self, session_id: str | None = None) -> SessionContext:
         sid = (session_id or self.default_session_id).strip() or self.default_session_id
-        return self.sessions.get_or_create(sid)
+        ctx = self.sessions.get(sid)
+        if ctx is None:
+            raise ValueError(f"Session not found: {sid}")
+        return ctx
 
     def _register_tools(self) -> None:
         @self.mcp.tool()
@@ -192,21 +182,13 @@ class McpBridgeProcessor(Processor):
                 ttl_sec=ttl_sec,
                 source=plugin,
             )
+            card = ctx.get_card(str(event.payload["card_id"]))
             return {
                 "ok": True,
                 "session_id": ctx.session_id,
                 "seq": event.seq,
-                "card": ctx.cards[-1].model_dump(),
+                "card": card.model_dump() if card is not None else None,
             }
-
-    async def start(self, ctx: SessionContext) -> None:
-        self.sessions.register(ctx)
-        self.default_session_id = ctx.session_id
-
-    async def on_event(self, ctx: SessionContext, event: Event) -> None:
-        if self.sessions.get(ctx.session_id) is None:
-            self.sessions.register(ctx)
-        self.events_observed += 1
 
     def streamable_http_app(
         self,

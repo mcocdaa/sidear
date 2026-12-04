@@ -5,19 +5,17 @@ from __future__ import annotations
 import array
 import asyncio
 import contextlib
-import io
 import logging
 import math
 import os
 import random
 import sys
-import wave
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
 
-from sidear.core.audio_buffer import CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
+from sidear.core.audio_buffer import SAMPLE_RATE, pcm16_to_wav_bytes
 from sidear.core.base import Processor
 from sidear.core.models import Event, EventType, GatePolicy
 from sidear.core.session import SessionContext
@@ -47,20 +45,9 @@ def pcm16_rms(pcm: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
-def pcm16_to_wav_bytes(pcm: bytes, *, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Wrap raw 16 kHz mono PCM16LE bytes in an in-memory RIFF WAV container."""
-    bio = io.BytesIO()
-    with wave.open(bio, "wb") as wf:
-        wf.setnchannels(CHANNELS)
-        wf.setsampwidth(SAMPLE_WIDTH)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm)
-    return bio.getvalue()
-
-
 @dataclass
 class _TrackUtteranceState:
-    """Per-track speech accumulation and single-flight delta state."""
+    """Per-track speech accumulation, delta task, and serialized finalization tail."""
 
     track: str
     buf: bytearray = field(default_factory=bytearray)
@@ -71,6 +58,7 @@ class _TrackUtteranceState:
     trailing_silence_ms: float = 0.0
     last_delta_ms: float = 0.0
     delta_task: asyncio.Task[None] | None = None
+    last_finalize_task: asyncio.Task[None] | None = None
     generation: int = 0
 
     def reset(self) -> None:
@@ -93,11 +81,12 @@ class DeepSeekASRProcessor(Processor):
 
     This processor keeps tracks isolated, gates out silence with lightweight
     per-track RMS VAD, emits optional single-flight ``transcript.delta`` updates,
-    finalizes utterances on trailing silence / max-duration cap / EOF ``flush()``,
+    finalizes utterances asynchronously per track (serialized per track, concurrent
+    across tracks) on trailing silence / max-duration cap / ``audio.eos`` / ``flush()``,
     and resolves speaker IDs via ``speaker_resolver`` (default ``f"{track}:spk_1"``).
     """
 
-    subscribes = (EventType.AUDIO_CHUNK,)
+    subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
 
     def __init__(
@@ -161,6 +150,8 @@ class DeepSeekASRProcessor(Processor):
         self._client: httpx.AsyncClient | None = http_client
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._tracks: dict[str, _TrackUtteranceState] = {}
+        self._finalize_tasks: set[asyncio.Task[None]] = set()
+        self._delta_tasks: set[asyncio.Task[None]] = set()
         self._seg_counter = 0
         self.request_count = 0
         self.error_count = 0
@@ -202,11 +193,33 @@ class DeepSeekASRProcessor(Processor):
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
-        audio_ref = event.payload.get("audio_ref")
-        if not track or not audio_ref:
+        if not track:
             return
 
-        pcm = ctx.audio.read_pcm(audio_ref)
+        if event.type == EventType.AUDIO_EOS:
+            state = self._tracks.get(track)
+            if state is not None and state.buf:
+                if state.speech_ms >= self.min_speech_ms:
+                    self._schedule_finalize(ctx, state, carry_overlap=False)
+                else:
+                    self._cancel_delta_nowait(state)
+                    state.reset()
+            return
+
+        audio_ref = event.payload.get("audio_ref")
+        if not audio_ref:
+            return
+
+        try:
+            pcm = ctx.audio.read_pcm(audio_ref)
+        except (IndexError, KeyError) as exc:
+            logger.warning(
+                "DeepSeekASRProcessor skipping unavailable audio_ref=%s on track=%s: %s",
+                audio_ref,
+                track,
+                exc,
+            )
+            return
         if not pcm:
             return
 
@@ -246,15 +259,15 @@ class DeepSeekASRProcessor(Processor):
         # Trigger 1: trailing silence reached -> finalize or drop tiny noise spike.
         if state.trailing_silence_ms >= self.silence_ms:
             if state.speech_ms >= self.min_speech_ms:
-                await self._finalize_track(ctx, state, carry_overlap=False)
+                self._schedule_finalize(ctx, state, carry_overlap=False)
             else:
-                await self._cancel_delta(state)
+                self._cancel_delta_nowait(state)
                 state.reset()
             return
 
         # Trigger 2: hard max-utterance duration cap -> finalize with optional overlap carry.
         if total_ms >= self.max_utterance_ms:
-            await self._finalize_track(ctx, state, carry_overlap=is_speech and self.overlap_ms > 0)
+            self._schedule_finalize(ctx, state, carry_overlap=is_speech and self.overlap_ms > 0)
             return
 
         # Optional single-flight interim delta while active speech utterance is still open.
@@ -271,38 +284,57 @@ class DeepSeekASRProcessor(Processor):
             state.seg_id = seg_id
             gen = state.generation
             t0, t1 = state.t_start, state.t_end
-            state.delta_task = asyncio.create_task(
+            delta_task = asyncio.create_task(
                 self._emit_delta(ctx, state, gen, seg_id, pcm_snapshot, t0, t1),
                 name=f"sidear-ds-delta-{track}",
             )
+            state.delta_task = delta_task
+            self._delta_tasks.add(delta_task)
+            delta_task.add_done_callback(self._delta_tasks.discard)
+
+    async def wait_idle(self) -> None:
+        """Await all in-flight per-track finalization and delta tasks."""
+        while True:
+            pending = [t for t in (*self._finalize_tasks, *self._delta_tasks) if not t.done()]
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def flush(self, ctx: SessionContext) -> None:
-        """Finalize any buffered speech remaining at source EOF."""
+        """Finalize any buffered speech and await all in-flight ASR tasks."""
         for state in list(self._tracks.values()):
             if not state.buf:
                 continue
             if state.speech_ms >= self.min_speech_ms:
-                await self._finalize_track(ctx, state, carry_overlap=False)
+                self._schedule_finalize(ctx, state, carry_overlap=False)
             else:
-                await self._cancel_delta(state)
+                self._cancel_delta_nowait(state)
                 state.reset()
+        await self.wait_idle()
 
     async def stop(self, ctx: SessionContext) -> None:
         for state in self._tracks.values():
-            await self._cancel_delta(state)
+            self._cancel_delta_nowait(state)
             state.reset()
+            state.last_finalize_task = None
+        pending = [t for t in (*self._finalize_tasks, *self._delta_tasks) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._finalize_tasks.clear()
+        self._delta_tasks.clear()
         self._tracks.clear()
         if self._client is not None and self._external_client is None:
             await self._client.aclose()
             self._client = None
 
-    async def _cancel_delta(self, state: _TrackUtteranceState) -> None:
+    @staticmethod
+    def _cancel_delta_nowait(state: _TrackUtteranceState) -> None:
         task = state.delta_task
         state.delta_task = None
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
 
     async def _emit_delta(
         self,
@@ -339,16 +371,18 @@ class DeepSeekASRProcessor(Processor):
         except Exception:
             logger.exception("DeepSeekASRProcessor delta failed on track=%s", state.track)
 
-    async def _finalize_track(
+    def _schedule_finalize(
         self,
         ctx: SessionContext,
         state: _TrackUtteranceState,
         *,
         carry_overlap: bool,
-    ) -> None:
-        await self._cancel_delta(state)
+    ) -> asyncio.Task[None]:
+        """Snapshot track audio and schedule per-track serialized finalization off ``on_event``."""
+        self._cancel_delta_nowait(state)
         pcm = bytes(state.buf)
-        seg_id = state.seg_id or self._next_seg_id(state.track)
+        track = state.track
+        seg_id = state.seg_id or self._next_seg_id(track)
         t_start = state.t_start
         t_end = state.t_end
         bps = ctx.audio.bytes_per_second
@@ -362,28 +396,70 @@ class DeepSeekASRProcessor(Processor):
         state.reset()
         if overlap_pcm:
             overlap_sec = len(overlap_pcm) / bps
-            state.seg_id = self._next_seg_id(state.track)
+            state.seg_id = self._next_seg_id(track)
             state.t_start = max(t_start, t_end - overlap_sec)
             state.t_end = t_end
             state.buf.extend(overlap_pcm)
             state.speech_ms = overlap_sec * 1000.0
 
-        text = await self._transcribe_pcm(pcm, state.track, sample_rate=ctx.audio.sample_rate)
-        if not text:
-            return
-        speaker_id = self.speaker_resolver(pcm, state.track)
-        await ctx.emit(
-            EventType.TRANSCRIPT_FINAL,
-            source=self.id,
-            payload={
-                "seg_id": seg_id,
-                "track": state.track,
-                "speaker_id": speaker_id,
-                "text": text,
-                "t_start": t_start,
-                "t_end": t_end,
-            },
-        )
+        prev_task = state.last_finalize_task
+
+        async def _run_finalize() -> None:
+            if prev_task is not None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await prev_task
+            await self._transcribe_and_emit(
+                ctx,
+                track=track,
+                seg_id=seg_id,
+                pcm=pcm,
+                t_start=t_start,
+                t_end=t_end,
+            )
+
+        task = asyncio.create_task(_run_finalize(), name=f"sidear-ds-final-{track}-{seg_id}")
+        state.last_finalize_task = task
+        self._finalize_tasks.add(task)
+
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            self._finalize_tasks.discard(done)
+            if state.last_finalize_task is done:
+                state.last_finalize_task = None
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    async def _transcribe_and_emit(
+        self,
+        ctx: SessionContext,
+        *,
+        track: str,
+        seg_id: str,
+        pcm: bytes,
+        t_start: float,
+        t_end: float,
+    ) -> None:
+        try:
+            text = await self._transcribe_pcm(pcm, track, sample_rate=ctx.audio.sample_rate)
+            if not text:
+                return
+            speaker_id = self.speaker_resolver(pcm, track)
+            await ctx.emit(
+                EventType.TRANSCRIPT_FINAL,
+                source=self.id,
+                payload={
+                    "seg_id": seg_id,
+                    "track": track,
+                    "speaker_id": speaker_id,
+                    "text": text,
+                    "t_start": t_start,
+                    "t_end": t_end,
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("DeepSeekASRProcessor finalize failed on track=%s", track)
 
     async def _transcribe_pcm(
         self,

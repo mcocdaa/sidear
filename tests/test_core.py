@@ -7,17 +7,20 @@ import asyncio
 import io
 import json
 import math
+import time
 import wave
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from sidear.core import (
     BYTES_PER_SECOND,
     SAMPLE_RATE,
     SAMPLE_WIDTH,
+    SPEAKER_PALETTE,
     AudioRef,
     AudioRingBuffer,
     Event,
@@ -29,6 +32,9 @@ from sidear.core import (
     SessionManager,
     SidearRuntime,
     Sink,
+    Source,
+    coerce_session_manager,
+    pcm16_to_wav_bytes,
 )
 from sidear.server import create_app
 from sidear.sources import FileReplaySource, load_wav_as_pcm16
@@ -177,19 +183,137 @@ def test_wav_normalization_stereo_44k_to_16k_mono(tmp_path: Path) -> None:
     assert abs(len(pcm) - (BYTES_PER_SECOND // 2)) <= SAMPLE_WIDTH * 2
 
 
-async def test_file_replay_realtime_can_be_stopped_early(tmp_path: Path) -> None:
+async def test_file_replay_realtime_can_be_stopped_early_and_emits_eos(tmp_path: Path) -> None:
     wav_path = _write_wav(tmp_path / "long.wav", _make_sine_pcm16(2.0))
-    src = FileReplaySource(wav_path, chunk_ms=500, realtime=True)
-    emitted: list[bytes] = []
+    ctx = SessionContext("early-stop")
+    src = FileReplaySource(wav_path, track="file", chunk_ms=500, realtime=True)
+    chunks: list[Event] = []
+    eos_events: list[Event] = []
 
-    async def _emit(track: str, pcm: bytes) -> Event:
-        emitted.append(pcm)
-        if len(emitted) >= 1:
+    async def _on_chunk(ev: Event) -> None:
+        chunks.append(ev)
+        if len(chunks) >= 1:
             await src.stop()
-        return Event(type=EventType.AUDIO_CHUNK, source="test", payload={"track": track})
 
-    await asyncio.wait_for(src.run(_emit), timeout=1.0)
-    assert len(emitted) == 1
+    async def _on_eos(ev: Event) -> None:
+        eos_events.append(ev)
+
+    ctx.bus.subscribe((EventType.AUDIO_CHUNK,), _on_chunk, name="chunk")
+    ctx.bus.subscribe((EventType.AUDIO_EOS,), _on_eos, name="eos")
+    ctx.bus.start()
+    try:
+        await asyncio.wait_for(src.run(ctx), timeout=1.0)
+        await ctx.bus.drain(timeout=2.0)
+    finally:
+        await ctx.close()
+
+    assert len(chunks) == 1
+    assert len(eos_events) == 1
+    assert eos_events[0].payload == {"track": "file"}
+
+
+async def test_runtime_forbids_mutation_after_start_and_enforces_stop_order() -> None:
+    order: list[str] = []
+    ctx = SessionContext("lifecycle")
+
+    class _LoopSource(Source):
+        id = "loop-src"
+
+        def __init__(self) -> None:
+            self._stop = asyncio.Event()
+
+        async def run(self, run_ctx: SessionContext) -> None:
+            await run_ctx.push_audio("mic", _make_sine_pcm16(0.05), source=self.id)
+            await self._stop.wait()
+
+        async def stop(self) -> None:
+            order.append("source.stop")
+            self._stop.set()
+
+    class _OrderProcessor(Processor):
+        id = "order-proc"
+        subscribes = (EventType.AUDIO_CHUNK,)
+
+        async def on_event(self, p_ctx: SessionContext, event: Event) -> None:
+            order.append("proc.on_event")
+
+        async def flush(self, p_ctx: SessionContext) -> None:
+            order.append("proc.flush")
+            await p_ctx.emit_card(plugin=self.id, kind="info", title="flushed", body="tail")
+
+        async def stop(self, p_ctx: SessionContext) -> None:
+            order.append("proc.stop")
+
+    class _OrderSink(Sink):
+        id = "order-sink"
+        subscribes = (EventType.CARD_EMIT,)
+
+        def __init__(self) -> None:
+            self.stopped = False
+            self.events_after_stop = 0
+
+        async def on_event(self, s_ctx: SessionContext, event: Event) -> None:
+            if self.stopped:
+                self.events_after_stop += 1
+            order.append("sink.on_event")
+
+        async def stop(self, s_ctx: SessionContext) -> None:
+            self.stopped = True
+            order.append("sink.stop")
+
+    sink = _OrderSink()
+    rt = (
+        SidearRuntime(ctx)
+        .add_source(_LoopSource())
+        .add_processor(_OrderProcessor())
+        .add_sink(sink)
+    )
+    await rt.start()
+    await asyncio.sleep(0.02)
+
+    with pytest.raises(RuntimeError):
+        rt.add_source(_LoopSource())
+    with pytest.raises(RuntimeError):
+        rt.add_processor(_OrderProcessor())
+    with pytest.raises(RuntimeError):
+        rt.add_sink(_OrderSink())
+
+    await rt.stop()
+
+    assert sink.events_after_stop == 0
+    assert ctx.audio.tracks() == []
+    # Exact lifecycle ordering: source.stop -> proc.flush -> sink.on_event -> proc.stop -> sink.stop
+    assert order.index("source.stop") < order.index("proc.flush")
+    assert order.index("proc.flush") < order.index("sink.on_event")
+    assert order.index("sink.on_event") < order.index("proc.stop")
+    assert order.index("proc.stop") < order.index("sink.stop")
+
+
+async def test_runtime_wait_sources_and_flush_keeps_runtime_alive(tmp_path: Path) -> None:
+    wav_path = _write_wav(tmp_path / "hold.wav", _make_sine_pcm16(0.5))
+    ctx = SessionContext("hold-mode")
+    asr = _DummyASRProcessor()
+    sink = _CollectorSink()
+
+    rt = (
+        SidearRuntime(ctx)
+        .add_source(FileReplaySource(wav_path, track="file", chunk_ms=250, realtime=False))
+        .add_processor(asr)
+        .add_sink(sink)
+    )
+    await rt.start()
+    try:
+        await rt.wait_sources_and_flush()
+        assert asr.chunks_seen == 2
+        assert asr.flushed is True
+        assert len(sink.events) == 3  # 2 chunks + 1 flush
+
+        # Runtime stays live for subsequent events (e.g. --serve --hold)
+        await ctx.emit_card(plugin="live", kind="note", title="Post-replay", body="Still live")
+        await ctx.bus.drain(timeout=2.0)
+        assert len(sink.events) == 4
+    finally:
+        await rt.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +429,140 @@ async def test_bus_isolates_failing_subscriber() -> None:
     assert healthy_seen == [1]
 
 
+async def test_bus_explicit_wildcard_vs_empty_subscribes() -> None:
+    bus = EventBus()
+    empty_seen: list[EventType] = []
+    wildcard_seen: list[EventType] = []
+
+    async def _on_empty(ev: Event) -> None:
+        empty_seen.append(ev.type)
+
+    async def _on_wildcard(ev: Event) -> None:
+        wildcard_seen.append(ev.type)
+
+    bus.subscribe((), _on_empty, name="empty")
+    bus.subscribe(("*",), _on_wildcard, name="wild")
+
+    bus.publish(Event(type=EventType.AUDIO_CHUNK, source="src", payload={"track": "mic"}))
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "c"}))
+    await bus.drain(timeout=2.0)
+    await bus.stop()
+
+    assert empty_seen == []
+    assert wildcard_seen == [EventType.AUDIO_CHUNK, EventType.CARD_EMIT]
+
+
+async def test_bus_separates_audio_chunks_from_log_and_default_stream_with_bounded_queue() -> None:
+    bus = EventBus(max_log=3)
+    audio_live: list[int] = []
+
+    async def _on_audio(ev: Event) -> None:
+        audio_live.append(ev.seq)
+
+    bus.subscribe((EventType.AUDIO_CHUNK,), _on_audio, name="asr")
+
+    # Seed semantic event, then flood with audio.chunk far exceeding max_log=3
+    ev_card = bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "keep"}))
+    for _ in range(10):
+        bus.publish(Event(type=EventType.AUDIO_CHUNK, source="src", payload={"track": "mic"}))
+    ev_eos = bus.publish(Event(type=EventType.AUDIO_EOS, source="src", payload={"track": "mic"}))
+
+    await bus.drain(timeout=2.0)
+    assert len(audio_live) == 10
+    # Semantic log must still retain ev_card (never evicted by audio.chunk!)
+    hist = bus.history()
+    assert [e.seq for e in hist] == [ev_card.seq, ev_eos.seq]
+    assert all(e.type != EventType.AUDIO_CHUNK for e in hist)
+
+    # Default subscribe_stream drops audio.chunk; include_audio=True / explicit event_types get it
+    default_got: list[EventType] = []
+    audio_opt_in_got: list[EventType] = []
+    explicit_audio_got: list[EventType] = []
+    bounded_got: list[int] = []
+
+    async def _collect_default() -> None:
+        async for ev in bus.subscribe_stream(since_seq=ev_eos.seq):
+            default_got.append(ev.type)
+
+    async def _collect_opt_in() -> None:
+        async for ev in bus.subscribe_stream(since_seq=ev_eos.seq, include_audio=True):
+            audio_opt_in_got.append(ev.type)
+
+    async def _collect_explicit() -> None:
+        async for ev in bus.subscribe_stream(
+            since_seq=ev_eos.seq, event_types=(EventType.AUDIO_CHUNK,)
+        ):
+            explicit_audio_got.append(ev.type)
+
+    # Bounded stream with max_queue=2 that waits before consuming 5 rapid events
+    slow_ready = asyncio.Event()
+    release_slow = asyncio.Event()
+
+    async def _collect_bounded() -> None:
+        gen = bus.subscribe_stream(since_seq=ev_eos.seq, max_queue=2)
+        it = gen.__aiter__()
+        # Register stream before blocking consumer
+        first = asyncio.create_task(it.__anext__())
+        await asyncio.sleep(0)
+        slow_ready.set()
+        await release_slow.wait()
+        try:
+            bounded_got.append((await first).seq)
+            async for ev in it:
+                bounded_got.append(ev.seq)
+        except StopAsyncIteration:
+            pass
+
+    t_def = asyncio.create_task(_collect_default())
+    t_opt = asyncio.create_task(_collect_opt_in())
+    t_exp = asyncio.create_task(_collect_explicit())
+    t_bnd = asyncio.create_task(_collect_bounded())
+    await slow_ready.wait()
+    await asyncio.sleep(0)
+
+    bus.publish(Event(type=EventType.AUDIO_CHUNK, source="src", payload={"track": "mic"}))
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "1"}))
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "2"}))
+    c3 = bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "3"}))
+    c4 = bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "4"}))
+    await asyncio.sleep(0)
+    release_slow.set()
+    await asyncio.sleep(0)
+    await bus.stop()
+    await asyncio.gather(t_def, t_opt, t_exp, t_bnd)
+
+    assert EventType.AUDIO_CHUNK not in default_got
+    assert len(default_got) == 4
+    assert audio_opt_in_got[0] == EventType.AUDIO_CHUNK
+    assert len(audio_opt_in_got) == 5
+    assert explicit_audio_got == [EventType.AUDIO_CHUNK]
+    # Bounded stream never raises QueueFull/OOM and drops oldest when full (retaining newest 2)
+    assert bounded_got == [c3.seq, c4.seq]
+
+
+async def test_bus_atomic_seq_no_gaps_on_invalid_payload() -> None:
+    ctx = SessionContext("atomic-seq")
+    ev1 = await ctx.emit_card(plugin="p", kind="k", title="ok1", body="b")
+    assert ev1.seq == 1
+    assert ctx.bus.last_seq == 1
+
+    # Missing required 'speaker_id' fails in _apply_event before seq commits
+    with pytest.raises(KeyError):
+        await ctx.emit(EventType.SPEAKER_UPDATED, source="api", payload={})
+    assert ctx.bus.last_seq == 1
+
+    # Missing required 'namespace' fails before seq commits
+    with pytest.raises(KeyError):
+        await ctx.emit(EventType.STATE_PATCH, source="plugin", payload={"data": 1})
+    assert ctx.bus.last_seq == 1
+
+    # Next valid event gets seq == 2 with zero gaps
+    ev2 = await ctx.emit_card(plugin="p", kind="k", title="ok2", body="b")
+    assert ev2.seq == 2
+    assert [e.seq for e in ctx.bus.history()] == [1, 2]
+    await ctx.close()
+
+
 # ---------------------------------------------------------------------------
 # 3. SpeakerRegistry: track prefixing, rename, cross-track merge & resolution
 # ---------------------------------------------------------------------------
@@ -396,6 +654,98 @@ async def test_speaker_track_isolation_rename_and_retroactive_merge() -> None:
     await ctx.close()
 
 
+async def test_session_palette_delta_guard_role_clear_unmerge_and_card_ttl() -> None:
+    assert SPEAKER_PALETTE == (
+        "#3b82f6",
+        "#10b981",
+        "#f59e0b",
+        "#ec4899",
+        "#8b5cf6",
+        "#06b6d4",
+        "#f97316",
+        "#84cc16",
+    )
+
+    ctx = SessionContext("contracts")
+    assert ctx._max_cards == 100
+
+    # Late transcript.delta must NOT demote or overwrite a finalized segment
+    await ctx.emit(
+        EventType.TRANSCRIPT_FINAL,
+        source="asr",
+        payload={
+            "seg_id": "seg_1",
+            "track": "mic",
+            "speaker_id": "spk_1",
+            "text": "Final locked text",
+            "t_start": 0.0,
+            "t_end": 2.0,
+        },
+    )
+    await ctx.emit(
+        EventType.TRANSCRIPT_DELTA,
+        source="asr",
+        payload={
+            "seg_id": "seg_1",
+            "track": "mic",
+            "speaker_id": "spk_1",
+            "text": "Stale late delta",
+            "t_start": 0.0,
+            "t_end": 1.0,
+        },
+    )
+    assert len(ctx.segments) == 1
+    assert ctx.segments[0].is_final is True
+    assert ctx.segments[0].text == "Final locked text"
+
+    # Normalize role="" -> None, while role=None leaves unchanged
+    await ctx.update_speaker("mic:spk_1", name="Alice", role="Host")
+    assert ctx.speakers.get("mic:spk_1").role == "Host"  # type: ignore[union-attr]
+    await ctx.update_speaker("mic:spk_1", name="Alice Chen")  # role=None -> unchanged
+    assert ctx.speakers.get("mic:spk_1").role == "Host"  # type: ignore[union-attr]
+    await ctx.update_speaker("mic:spk_1", role="")
+    assert ctx.speakers.get("mic:spk_1").role is None  # type: ignore[union-attr]
+
+    # Merge then clean unmerge with merge_into="" (while merge_into=None leaves merged)
+    await ctx.update_speaker("sys:spk_2", merge_into="mic:spk_1")
+    assert ctx.speakers.resolve("sys:spk_2") == "mic:spk_1"
+    await ctx.update_speaker("sys:spk_2", name="Alice Shared")  # merge_into=None -> stays merged
+    assert ctx.speakers.resolve("sys:spk_2") == "mic:spk_1"
+    await ctx.update_speaker("sys:spk_2", merge_into="")
+    assert ctx.speakers.resolve("sys:spk_2") == "sys:spk_2"
+    raw_spk2 = ctx.speakers.get("sys:spk_2", resolve_alias=False)
+    assert raw_spk2 is not None and raw_spk2.merged_into is None
+
+    # Card TTL expiry + get_card() + max_cards cap
+    ev_short = await ctx.emit_card(
+        plugin="p", kind="hint", title="Ephemeral", body="Expires fast", ttl_sec=0.05
+    )
+    ev_keep = await ctx.emit_card(plugin="p", kind="note", title="Persistent", body="Stays")
+    short_id = ev_short.payload["card_id"]
+    keep_id = ev_keep.payload["card_id"]
+    assert ctx.get_card(short_id) is not None
+    assert ctx.get_card(keep_id) is not None
+
+    future_now = time.time() + 1.0
+    active_cards = ctx.get_cards(now=future_now)
+    assert [c.card_id for c in active_cards] == [keep_id]
+    assert ctx.get_card(short_id) is None
+
+    # Snapshot also prunes expired cards
+    await ctx.emit_card(plugin="p", kind="hint", title="Gone", body="Zero TTL", ttl_sec=0.0)
+    snap = ctx.snapshot()
+    assert [c["card_id"] for c in snap["cards"]] == [keep_id]
+
+    # Unified max_cards=100 cap retains latest 100 cards
+    for i in range(110):
+        await ctx.emit_card(plugin="p", kind="note", title=f"C{i}", body=f"body {i}")
+    assert len(ctx.get_cards()) == 100
+    assert ctx.get_cards()[0].title == "C10"
+    assert ctx.get_cards()[-1].title == "C109"
+
+    await ctx.close()
+
+
 # ---------------------------------------------------------------------------
 # 4. AudioRingBuffer: memory-only default vs opt-in record_dir persistence
 # ---------------------------------------------------------------------------
@@ -412,8 +762,9 @@ def test_audio_ring_buffer_memory_default_and_eviction() -> None:
     assert (t0, t1, t1b, t2) == (0.0, 0.25, 0.25, 0.5)
     assert buf.read_pcm(ref1) == chunk
 
-    # Verify read_wav_bytes produces a valid 16kHz mono PCM16 WAV
+    # Verify standalone pcm16_to_wav_bytes and read_wav_bytes produce identical 16kHz mono WAV
     wav_bytes = buf.read_wav_bytes(ref2)
+    assert wav_bytes == pcm16_to_wav_bytes(chunk, sample_rate=SAMPLE_RATE, channels=1)
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         assert wf.getnchannels() == 1
         assert wf.getsampwidth() == 2
@@ -460,7 +811,9 @@ def test_audio_ring_buffer_opt_in_disk_recording(tmp_path: Path) -> None:
 
 def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
     manager = SessionManager()
-    ctx = manager.get_or_create("s1")
+    ctx = manager.create("s1")
+    assert manager.has("s1") is True
+    assert manager.has("missing") is False
     app = create_app(manager, web_dist_dir=tmp_path / "nonexistent_dist")
     with TestClient(app) as client:
         # Health & fallback index
@@ -477,7 +830,7 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         )
         assert cors_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
-        # Initial snapshot schema matches frozen contract
+        # Initial snapshot schema matches frozen contract (no events_count)
         snap = client.get("/api/sessions/s1/snapshot").json()
         assert set(snap.keys()) == {
             "session_id",
@@ -486,19 +839,21 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
             "segments",
             "states",
             "cards",
-            "events_count",
         }
         assert snap["session_id"] == "s1"
         assert snap["last_seq"] == 0
 
-        # WS audio ingest with intentionally odd-byte split across frames
+        # WS audio ingest with intentionally odd-byte split across frames + audio.eos on disconnect
         pcm = _make_sine_pcm16(0.1)  # 3200 bytes
         with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio:
             ws_audio.send_bytes(pcm[:1001])  # odd length -> 1000 emitted, 1 carried
             ws_audio.send_bytes(pcm[1001:])  # 2200 emitted -> total 3200
 
-        assert ctx.audio.track_bytes("mic") == len(pcm)
-        assert ctx.audio.read_track_pcm("mic") == pcm
+        assert ctx.audio.read_pcm(f"mic:0:{len(pcm)}") == pcm
+        eos_hist = [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS]
+        assert len(eos_hist) == 1
+        assert eos_hist[0].source == "ws-ingest"
+        assert eos_hist[0].payload == {"track": "mic"}
 
         # POST card
         card_res = client.post(
@@ -516,7 +871,7 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         assert card_data["title"] == "KV Cache"
         assert card_data["card_id"]
 
-        # Seed two transcript segments, then POST speaker rename & merge
+        # Seed two transcript segments, then POST speaker rename, role clear, merge, unmerge
         asyncio.run(
             ctx.emit(
                 EventType.TRANSCRIPT_FINAL,
@@ -538,6 +893,21 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         )
         assert spk_res.status_code == 200
         assert spk_res.json()["speaker"]["name"] == "Host"
+        assert spk_res.json()["speaker"]["role"] == "host"
+
+        # Explicit role="" clears role to None, and JSON null also clears while omission keeps
+        clear_role_res = client.post(
+            "/api/sessions/s1/speakers/mic:spk_1",
+            json={"role": ""},
+        )
+        assert clear_role_res.status_code == 200
+        assert clear_role_res.json()["speaker"]["role"] is None
+
+        client.post("/api/sessions/s1/speakers/mic:spk_1", json={"role": "moderator"})
+        keep_role_res = client.post("/api/sessions/s1/speakers/mic:spk_1", json={"name": "Host"})
+        assert keep_role_res.json()["speaker"]["role"] == "moderator"
+        null_role_res = client.post("/api/sessions/s1/speakers/mic:spk_1", json={"role": None})
+        assert null_role_res.json()["speaker"]["role"] is None
 
         merge_res = client.post(
             "/api/sessions/s1/speakers/sys%3Aspk_1",
@@ -550,18 +920,27 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         assert all(seg["speaker_id"] == "mic:spk_1" for seg in snap2["segments"])
         assert snap2["speakers"]["sys:spk_1"]["merged_into"] == "mic:spk_1"
 
-        # WS event stream: replay since_seq=0 + live event push
-        with client.websocket_connect("/ws/sessions/s1/events?since_seq=0") as ws_ev:
-            first_ev = json.loads(ws_ev.receive_text())
-            assert first_ev["seq"] == 1
-            assert first_ev["type"] == "audio.chunk"
+        # Unmerge via merge_into=""
+        unmerge_res = client.post(
+            "/api/sessions/s1/speakers/sys%3Aspk_1",
+            json={"merge_into": ""},
+        )
+        assert unmerge_res.status_code == 200
+        assert unmerge_res.json()["speaker"]["merged_into"] is None
 
-            # Drain remaining historical events up to last_seq
-            last_seen = first_ev["seq"]
-            while last_seen < snap2["last_seq"]:
+        snap3 = client.get("/api/sessions/s1/snapshot").json()
+
+        # WS event stream: replay since_seq=0 excludes audio.chunk + pushes live events
+        with client.websocket_connect("/ws/sessions/s1/events?since_seq=0") as ws_ev:
+            seen_events: list[dict[str, object]] = []
+            last_seen = 0
+            while last_seen < snap3["last_seq"]:
                 ev = json.loads(ws_ev.receive_text())
-                assert ev["seq"] == last_seen + 1
+                assert ev["type"] != "audio.chunk"
+                assert ev["seq"] > last_seen
                 last_seen = ev["seq"]
+                seen_events.append(ev)
+            assert seen_events[0]["type"] == "audio.eos"
 
             # Trigger a live card while WS is connected and verify instant delivery
             live_res = client.post(
@@ -572,6 +951,53 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
             live_ev = json.loads(ws_ev.receive_text())
             assert live_ev["type"] == "card.emit"
             assert live_ev["payload"]["title"] == "Live"
+
+
+def test_server_strict_404_and_ws_4404_for_unknown_sessions(tmp_path: Path) -> None:
+    # create_app(None) registers "default"; explicit SessionManager serves only its own sessions
+    default_app = create_app(None, web_dist_dir=tmp_path / "no_dist")
+    assert default_app.state.sessions.list_ids() == ["default"]
+
+    manager = SessionManager()
+    manager.create("only-one")
+    assert coerce_session_manager(manager) is manager
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+    assert app.state.sessions.list_ids() == ["only-one"]
+
+    with TestClient(app) as client:
+        assert client.get("/api/sessions/ghost/snapshot").status_code == 404
+        assert client.get("/api/sessions/ghost/events").status_code == 404
+        assert (
+            client.post("/api/sessions/ghost/speakers/mic:spk_1", json={"name": "X"}).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/sessions/ghost/cards",
+                json={"plugin": "p", "kind": "k", "title": "t", "body": "b"},
+            ).status_code
+            == 404
+        )
+
+        # WS /events closes with 4404 for unknown session
+        with (
+            pytest.raises(WebSocketDisconnect) as ev_exc,
+            client.websocket_connect("/ws/sessions/ghost/events") as ws_ev,
+        ):
+            ws_ev.receive_text()
+        assert ev_exc.value.code == 4404
+
+        # WS /audio/{track} closes with 4404 for unknown session
+        with (
+            pytest.raises(WebSocketDisconnect) as aud_exc,
+            client.websocket_connect("/ws/sessions/ghost/audio/mic") as ws_aud,
+        ):
+            ws_aud.receive_text()
+        assert aud_exc.value.code == 4404
+
+    # Must NEVER silently spawn unknown sessions
+    assert manager.has("ghost") is False
+    assert manager.list_ids() == ["only-one"]
 
 
 async def test_server_sse_stream_and_static_serving(tmp_path: Path) -> None:

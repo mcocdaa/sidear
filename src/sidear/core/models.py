@@ -16,6 +16,7 @@ class EventType(StrEnum):
     """Canonical Sidear event types (single-path core contract)."""
 
     AUDIO_CHUNK = "audio.chunk"
+    AUDIO_EOS = "audio.eos"
     TRANSCRIPT_DELTA = "transcript.delta"
     TRANSCRIPT_FINAL = "transcript.final"
     SPEAKER_UPDATED = "speaker.updated"

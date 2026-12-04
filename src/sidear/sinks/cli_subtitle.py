@@ -7,7 +7,7 @@ from typing import TextIO
 
 from sidear.core.base import Sink
 from sidear.core.models import Event, EventType
-from sidear.core.session import SessionContext
+from sidear.core.session import SPEAKER_PALETTE, SessionContext
 
 _RESET = "\x1b[0m"
 _BOLD = "\x1b[1m"
@@ -15,17 +15,18 @@ _DIM = "\x1b[2m"
 _ITALIC = "\x1b[3m"
 _CLEAR_LINE = "\r\x1b[2K"
 
-_HEX_TO_ANSI: dict[str, str] = {
-    "#3b82f6": "\x1b[94m",  # blue
-    "#10b981": "\x1b[92m",  # emerald
-    "#f59e0b": "\x1b[93m",  # amber
-    "#ec4899": "\x1b[95m",  # pink
-    "#8b5cf6": "\x1b[35m",  # violet
-    "#06b6d4": "\x1b[96m",  # cyan
-    "#ef4444": "\x1b[91m",  # red
-    "#84cc16": "\x1b[32m",  # lime
-}
-_FALLBACK_ANSI: tuple[str, ...] = tuple(_HEX_TO_ANSI.values())
+_PALETTE_ANSI: tuple[str, ...] = (
+    "\x1b[94m",  # blue    (#3b82f6)
+    "\x1b[92m",  # emerald (#10b981)
+    "\x1b[93m",  # amber   (#f59e0b)
+    "\x1b[95m",  # pink    (#ec4899)
+    "\x1b[35m",  # violet  (#8b5cf6)
+    "\x1b[96m",  # cyan    (#06b6d4)
+    "\x1b[91m",  # orange  (#f97316)
+    "\x1b[32m",  # lime    (#84cc16)
+)
+_HEX_TO_ANSI: dict[str, str] = dict(zip(SPEAKER_PALETTE, _PALETTE_ANSI, strict=True))
+_FALLBACK_ANSI: tuple[str, ...] = _PALETTE_ANSI
 
 
 def _fmt_time(seconds: float) -> str:

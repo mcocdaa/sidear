@@ -200,13 +200,48 @@ class Subscription:
     _unsubscribe: Callable[[Subscription], None]
 
     def matches(self, event_type: EventType | str) -> bool:
-        if not self.subscribes or "*" in self.subscribes:
-            return True
-        return str(event_type) in self.subscribes
+        if not self.subscribes:
+            return False
+        return "*" in self.subscribes or str(event_type) in self.subscribes
 
     async def unsubscribe(self) -> None:
         self._unsubscribe(self)
         await self.runner.stop()
+
+
+@dataclass(eq=False)
+class _StreamSubscriber:
+    """Bounded async event stream subscription with optional event-type filtering."""
+
+    queue: asyncio.Queue[Event | None]
+    event_types: frozenset[str] | None
+    include_audio: bool
+
+    def matches(self, event_type: EventType | str) -> bool:
+        et = str(event_type)
+        if self.event_types is None:
+            return self.include_audio or et != EventType.AUDIO_CHUNK
+        if not self.event_types:
+            return False
+        if et in self.event_types:
+            return True
+        if "*" in self.event_types:
+            return self.include_audio or et != EventType.AUDIO_CHUNK
+        return False
+
+    def push(self, event: Event) -> None:
+        if self.queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self.queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            self.queue.put_nowait(event)
+
+    def close(self) -> None:
+        if self.queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self.queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            self.queue.put_nowait(None)
 
 
 class EventBus:
@@ -220,20 +255,15 @@ class EventBus:
     ) -> None:
         self._max_log = max_log
         self._on_publish = on_publish
-        self._next_seq = 1
-        self._events_count = 0
+        self._seq = 0
         self._log: list[Event] = []
         self._subs: list[Subscription] = []
-        self._streams: set[asyncio.Queue[Event | None]] = set()
+        self._streams: set[_StreamSubscriber] = set()
         self._closed = False
 
     @property
     def last_seq(self) -> int:
-        return self._next_seq - 1
-
-    @property
-    def events_count(self) -> int:
-        return self._events_count
+        return self._seq
 
     def history(self, *, since_seq: int = 0) -> list[Event]:
         if since_seq <= 0:
@@ -263,41 +293,63 @@ class EventBus:
             self._subs.remove(sub)
 
     def publish(self, event: Event) -> Event:
-        """Assign monotonic ``seq``, update session state hook, log, and dispatch."""
+        """Atomically validate/project, commit monotonic ``seq``, log, and dispatch."""
         if self._closed:
             raise RuntimeError("EventBus is closed")
 
-        event.seq = self._next_seq
-        self._next_seq += 1
-        self._events_count += 1
+        next_seq = self._seq + 1
+        event.seq = next_seq
 
         if self._on_publish is not None:
-            self._on_publish(event)
+            try:
+                self._on_publish(event)
+            except Exception:
+                event.seq = 0
+                raise
 
-        self._log.append(event)
-        if len(self._log) > self._max_log:
-            del self._log[: len(self._log) - self._max_log]
+        self._seq = next_seq
+        if event.type != EventType.AUDIO_CHUNK:
+            self._log.append(event)
+            if len(self._log) > self._max_log:
+                del self._log[: len(self._log) - self._max_log]
 
         for sub in list(self._subs):
             if sub.matches(event.type):
                 sub.runner.submit(event)
 
-        for queue in list(self._streams):
-            queue.put_nowait(event)
+        for stream in list(self._streams):
+            if stream.matches(event.type):
+                stream.push(event)
 
         return event
 
-    async def subscribe_stream(self, *, since_seq: int = 0) -> AsyncIterator[Event]:
-        """Yield historical events after ``since_seq`` followed by live events without gaps."""
-        queue: asyncio.Queue[Event | None] = asyncio.Queue()
-        self._streams.add(queue)
+    async def subscribe_stream(
+        self,
+        *,
+        since_seq: int = 0,
+        event_types: Iterable[EventType | str] | None = None,
+        include_audio: bool = False,
+        max_queue: int = 512,
+    ) -> AsyncIterator[Event]:
+        """Yield matching historical events after ``since_seq`` followed by live events."""
+        if max_queue < 1:
+            raise ValueError("max_queue must be >= 1")
+        allowed = None if event_types is None else frozenset(str(t) for t in event_types)
+        stream = _StreamSubscriber(
+            queue=asyncio.Queue(maxsize=max_queue),
+            event_types=allowed,
+            include_audio=include_audio,
+        )
+        self._streams.add(stream)
         last_sent = since_seq
         try:
             for ev in self.history(since_seq=since_seq):
+                if not stream.matches(ev.type):
+                    continue
                 last_sent = ev.seq
                 yield ev
             while not self._closed:
-                ev = await queue.get()
+                ev = await stream.queue.get()
                 if ev is None:
                     break
                 if ev.seq <= last_sent:
@@ -305,11 +357,12 @@ class EventBus:
                 last_sent = ev.seq
                 yield ev
         finally:
-            self._streams.discard(queue)
+            self._streams.discard(stream)
 
     def start(self) -> None:
         for sub in list(self._subs):
-            sub.runner.start()
+            if sub.subscribes:
+                sub.runner.start()
 
     async def drain(self, *, timeout: float | None = 30.0) -> None:
         """Wait until all subscribers finish all queued, in-flight, and cascading events."""
@@ -334,7 +387,7 @@ class EventBus:
         if self._closed:
             return
         self._closed = True
-        for queue in list(self._streams):
-            queue.put_nowait(None)
+        for stream in list(self._streams):
+            stream.close()
         await asyncio.gather(*(sub.runner.stop() for sub in list(self._subs)))
         self._subs.clear()

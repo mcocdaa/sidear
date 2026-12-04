@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import sys
 import time
 import wave
 from pathlib import Path
 
 from sidear.core.audio_buffer import BYTES_PER_SECOND, CHANNELS, SAMPLE_RATE, SAMPLE_WIDTH
-from sidear.core.base import EmitAudio, Source
+from sidear.core.base import Source
+from sidear.core.session import SessionContext
 
 
 def _decode_to_int16(raw: bytes, sampwidth: int) -> array.array:
@@ -117,32 +119,33 @@ class FileReplaySource(Source):
     async def stop(self) -> None:
         self._stop_event.set()
 
-    async def run(self, emit_audio: EmitAudio) -> None:
+    async def run(self, ctx: SessionContext) -> None:
         self._stop_event.clear()
-        pcm = load_wav_as_pcm16(self.path)
-        if not pcm:
-            return
+        pcm = await asyncio.to_thread(load_wav_as_pcm16, self.path)
+        if pcm:
+            chunk_bytes = max(
+                SAMPLE_WIDTH,
+                int(SAMPLE_RATE * SAMPLE_WIDTH * (self.chunk_ms / 1000.0)) & ~1,
+            )
+            start_mono = time.monotonic()
 
-        chunk_bytes = max(
-            SAMPLE_WIDTH,
-            int(SAMPLE_RATE * SAMPLE_WIDTH * (self.chunk_ms / 1000.0)) & ~1,
-        )
-        start_mono = time.monotonic()
+            for offset in range(0, len(pcm), chunk_bytes):
+                if self._stop_event.is_set():
+                    break
+                chunk = pcm[offset : offset + chunk_bytes]
+                await ctx.push_audio(self.track, chunk, source=self.id)
 
-        for offset in range(0, len(pcm), chunk_bytes):
-            if self._stop_event.is_set():
-                break
-            chunk = pcm[offset : offset + chunk_bytes]
-            await emit_audio(self.track, chunk)
+                if self.realtime:
+                    emitted_sec = (offset + len(chunk)) / BYTES_PER_SECOND
+                    delay = (start_mono + emitted_sec) - time.monotonic()
+                    if delay > 0:
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                            break
+                        except TimeoutError:
+                            pass
+                else:
+                    await asyncio.sleep(0)
 
-            if self.realtime:
-                emitted_sec = (offset + len(chunk)) / BYTES_PER_SECOND
-                delay = (start_mono + emitted_sec) - time.monotonic()
-                if delay > 0:
-                    try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                        break
-                    except TimeoutError:
-                        pass
-            else:
-                await asyncio.sleep(0)
+        with contextlib.suppress(RuntimeError):
+            await ctx.end_track(self.track, source=self.id)

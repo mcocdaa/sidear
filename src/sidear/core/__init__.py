@@ -6,8 +6,9 @@ from sidear.core.audio_buffer import (
     SAMPLE_RATE,
     SAMPLE_WIDTH,
     AudioRingBuffer,
+    pcm16_to_wav_bytes,
 )
-from sidear.core.base import EmitAudio, Processor, SidearRuntime, Sink, Source
+from sidear.core.base import Processor, SidearRuntime, Sink, Source
 from sidear.core.bus import EventBus, GateRunner, Subscription
 from sidear.core.models import (
     AudioRef,
@@ -18,7 +19,13 @@ from sidear.core.models import (
     SpeakerProfile,
     TranscriptSegment,
 )
-from sidear.core.session import SessionContext, SessionManager, SpeakerRegistry
+from sidear.core.session import (
+    SPEAKER_PALETTE,
+    SessionContext,
+    SessionManager,
+    SpeakerRegistry,
+    coerce_session_manager,
+)
 
 __all__ = [
     "AudioRef",
@@ -26,7 +33,6 @@ __all__ = [
     "BYTES_PER_SECOND",
     "CHANNELS",
     "Card",
-    "EmitAudio",
     "Event",
     "EventBus",
     "EventType",
@@ -35,6 +41,7 @@ __all__ = [
     "Processor",
     "SAMPLE_RATE",
     "SAMPLE_WIDTH",
+    "SPEAKER_PALETTE",
     "SessionContext",
     "SessionManager",
     "SidearRuntime",
@@ -44,4 +51,6 @@ __all__ = [
     "SpeakerRegistry",
     "Subscription",
     "TranscriptSegment",
+    "coerce_session_manager",
+    "pcm16_to_wav_bytes",
 ]

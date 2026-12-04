@@ -15,8 +15,9 @@ import uvicorn
 from fastapi import FastAPI
 
 from sidear import __version__
-from sidear.core import Event, Processor, SessionContext, SessionManager, SidearRuntime
-from sidear.processors import DeepSeekASRProcessor, McpBridgeProcessor, MockASRProcessor
+from sidear.core import Processor, SessionContext, SessionManager, SidearRuntime, Source
+from sidear.mcp_bridge import McpBridge
+from sidear.processors import DeepSeekASRProcessor, MockASRProcessor
 from sidear.server import create_app
 from sidear.sinks import CliSubtitleSink
 from sidear.sources import FileReplaySource
@@ -100,6 +101,33 @@ def _build_asr_processor(mode: str | None, *, emit_deltas: bool = True) -> Proce
     raise ValueError(f"Unsupported ASR mode: {resolved!r}")
 
 
+def _build_runtime(
+    *,
+    session_id: str,
+    asr_mode: str | None,
+    record_dir: Path | None = None,
+    flat_record_dir: bool = False,
+    emit_deltas: bool = True,
+    enable_cli_sink: bool = False,
+    context_docs: Sequence[str] | None = None,
+    sources: Sequence[Source] = (),
+) -> tuple[SessionManager, SidearRuntime]:
+    """Create a SessionManager + single-path SidearRuntime with shared plugin wiring."""
+    sessions = SessionManager(record_dir=None if flat_record_dir else record_dir)
+    ctx = sessions.create(session_id, record_dir=record_dir if flat_record_dir else None)
+    _load_context_docs(ctx, context_docs)
+
+    runtime = SidearRuntime(ctx)
+    for source in sources:
+        runtime.add_source(source)
+    asr = _build_asr_processor(asr_mode, emit_deltas=emit_deltas)
+    if asr is not None:
+        runtime.add_processor(asr)
+    if enable_cli_sink:
+        runtime.add_sink(CliSubtitleSink(show_deltas=emit_deltas))
+    return sessions, runtime
+
+
 def build_serve_app(
     *,
     session_id: str = "default",
@@ -112,21 +140,14 @@ def build_serve_app(
     context_docs: Sequence[str] | None = None,
 ) -> tuple[FastAPI, SidearRuntime]:
     """Build a fully wired FastAPI + SidearRuntime (+ optional Streamable HTTP `/mcp`) app."""
-    sessions = SessionManager(record_dir=record_dir)
-    ctx = sessions.get_or_create(session_id)
-    _load_context_docs(ctx, context_docs)
-
-    runtime = SidearRuntime(ctx)
-    asr = _build_asr_processor(asr_mode, emit_deltas=emit_deltas)
-    if asr is not None:
-        runtime.add_processor(asr)
-
-    bridge = McpBridgeProcessor(sessions, default_session_id=session_id)
-    if enable_mcp:
-        runtime.add_processor(bridge)
-
-    if enable_cli_sink:
-        runtime.add_sink(CliSubtitleSink())
+    sessions, runtime = _build_runtime(
+        session_id=session_id,
+        asr_mode=asr_mode,
+        record_dir=record_dir,
+        emit_deltas=emit_deltas,
+        enable_cli_sink=enable_cli_sink,
+        context_docs=context_docs,
+    )
 
     app = create_app(sessions)
 
@@ -145,66 +166,17 @@ def build_serve_app(
     app.router.lifespan_context = _runtime_lifespan
 
     if enable_mcp:
-        bridge.mount_on(app, path="/mcp", host=host)
+        McpBridge(sessions, default_session_id=session_id).mount_on(app, path="/mcp", host=host)
 
     app.state.runtime = runtime
     return app, runtime
 
 
-async def _run_replay_only(args: argparse.Namespace) -> int:
+async def _run_replay(args: argparse.Namespace) -> int:
     wav_path = Path(args.wav)
     if not wav_path.is_file():
         print(f"Error: WAV file not found: {wav_path}", file=sys.stderr)
         return 2
-
-    ctx = SessionContext(session_id=args.session, record_dir=args.record)
-    _load_context_docs(ctx, args.context)
-
-    asr = _build_asr_processor(args.asr, emit_deltas=not args.no_deltas)
-    runtime = SidearRuntime(ctx)
-    runtime.add_source(
-        FileReplaySource(
-            wav_path,
-            track=args.track,
-            chunk_ms=args.chunk_ms,
-            realtime=not args.fast,
-        )
-    )
-    if asr is not None:
-        runtime.add_processor(asr)
-    runtime.add_sink(CliSubtitleSink(show_deltas=not args.no_deltas))
-
-    await runtime.run_until_complete()
-    return 0
-
-
-async def _run_replay_with_serve(args: argparse.Namespace) -> int:
-    wav_path = Path(args.wav)
-    if not wav_path.is_file():
-        print(f"Error: WAV file not found: {wav_path}", file=sys.stderr)
-        return 2
-
-    sessions = SessionManager(record_dir=args.record)
-    ctx = sessions.get_or_create(args.session)
-    _load_context_docs(ctx, args.context)
-
-    asr = _build_asr_processor(args.asr, emit_deltas=not args.no_deltas)
-    bridge = McpBridgeProcessor(sessions, default_session_id=args.session)
-
-    runtime = SidearRuntime(ctx)
-    if asr is not None:
-        runtime.add_processor(asr)
-    if not args.no_mcp:
-        runtime.add_processor(bridge)
-    runtime.add_sink(CliSubtitleSink(show_deltas=not args.no_deltas))
-
-    app = create_app(sessions)
-    if not args.no_mcp:
-        bridge.mount_on(app, path="/mcp", host=args.host)
-
-    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
-    server = uvicorn.Server(config)
-    server_task = asyncio.create_task(server.serve(), name="sidear-replay-server")
 
     source = FileReplaySource(
         wav_path,
@@ -212,6 +184,32 @@ async def _run_replay_with_serve(args: argparse.Namespace) -> int:
         chunk_ms=args.chunk_ms,
         realtime=not args.fast,
     )
+    sessions, runtime = _build_runtime(
+        session_id=args.session,
+        asr_mode=args.asr,
+        record_dir=args.record,
+        flat_record_dir=not args.serve,
+        emit_deltas=not args.no_deltas,
+        enable_cli_sink=True,
+        context_docs=args.context,
+        sources=(source,),
+    )
+
+    if not args.serve:
+        try:
+            await runtime.run_until_complete()
+        finally:
+            await sessions.close_all()
+        return 0
+
+    app = create_app(sessions)
+    if not args.no_mcp:
+        McpBridge(sessions, default_session_id=args.session).mount_on(
+            app, path="/mcp", host=args.host
+        )
+
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    server = uvicorn.Server(config)
 
     print(
         f"Sidear replay server listening on http://{args.host}:{args.port} "
@@ -220,16 +218,9 @@ async def _run_replay_with_serve(args: argparse.Namespace) -> int:
     )
 
     await runtime.start()
+    server_task = asyncio.create_task(server.serve(), name="sidear-replay-server")
     try:
-        async def _emit(track: str, pcm: bytes) -> Event:
-            return await ctx.push_audio(track, pcm, source=source.id)
-
-        await source.run(_emit)
-        await ctx.bus.drain(timeout=30.0)
-        if asr is not None:
-            await asr.flush(ctx)
-        await ctx.bus.drain(timeout=30.0)
-
+        await runtime.wait_sources_and_flush(drain_timeout=30.0)
         if args.hold and not server_task.done():
             print("Replay finished. Server staying live (Ctrl+C to stop).", file=sys.stderr)
             await server_task
@@ -248,40 +239,33 @@ async def _run_replay_with_serve(args: argparse.Namespace) -> int:
 
 
 async def _run_mcp(args: argparse.Namespace) -> int:
-    sessions = SessionManager()
-    ctx = sessions.get_or_create(args.session)
-    _load_context_docs(ctx, args.context)
-    bridge = McpBridgeProcessor(sessions, default_session_id=args.session)
-
-    runtime: SidearRuntime | None = None
-    replay_task: asyncio.Task[None] | None = None
-
+    sources: tuple[Source, ...] = ()
+    asr_mode: str | None = "none"
     if args.replay:
         wav_path = Path(args.replay)
         if not wav_path.is_file():
             print(f"Error: WAV file not found: {wav_path}", file=sys.stderr)
             return 2
-        asr = _build_asr_processor(args.asr, emit_deltas=False)
-        source = FileReplaySource(wav_path, realtime=not args.fast)
-        runtime = SidearRuntime(ctx)
-        if asr is not None:
-            runtime.add_processor(asr)
-        runtime.add_processor(bridge)
+        sources = (FileReplaySource(wav_path, realtime=not args.fast),)
+        asr_mode = args.asr
 
-        async def _bg_replay() -> None:
-            assert runtime is not None
-            await runtime.start()
+    sessions, runtime = _build_runtime(
+        session_id=args.session,
+        asr_mode=asr_mode,
+        emit_deltas=False,
+        enable_cli_sink=False,
+        context_docs=args.context,
+        sources=sources,
+    )
+    bridge = McpBridge(sessions, default_session_id=args.session)
+    replay_task: asyncio.Task[None] | None = None
 
-            async def _emit(track: str, pcm: bytes) -> Event:
-                return await ctx.push_audio(track, pcm, source=source.id)
-
-            await source.run(_emit)
-            await ctx.bus.drain(timeout=30.0)
-            if asr is not None:
-                await asr.flush(ctx)
-            await ctx.bus.drain(timeout=30.0)
-
-        replay_task = asyncio.create_task(_bg_replay(), name="sidear-mcp-replay")
+    await runtime.start()
+    if sources:
+        replay_task = asyncio.create_task(
+            runtime.wait_sources_and_flush(drain_timeout=30.0),
+            name="sidear-mcp-replay",
+        )
 
     try:
         if args.transport == "stdio":
@@ -296,8 +280,7 @@ async def _run_mcp(args: argparse.Namespace) -> int:
             replay_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await replay_task
-        if runtime is not None:
-            await runtime.stop()
+        await runtime.stop()
         await sessions.close_all()
     return 0
 
@@ -440,9 +423,7 @@ def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
             return 0
 
         if args.command == "replay":
-            if args.serve:
-                return asyncio.run(_run_replay_with_serve(args))
-            return asyncio.run(_run_replay_only(args))
+            return asyncio.run(_run_replay(args))
 
         if args.command == "mcp":
             return asyncio.run(_run_mcp(args))

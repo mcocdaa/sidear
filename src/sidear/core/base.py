@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
 from typing import Self
 
 from sidear.core.bus import Subscription
@@ -14,8 +13,6 @@ from sidear.core.session import SessionContext
 
 logger = logging.getLogger(__name__)
 
-EmitAudio = Callable[[str, bytes], Awaitable[Event]]
-
 
 class Source(ABC):
     """Input source pushing 16 kHz mono PCM16LE chunks into Sidear Core."""
@@ -23,8 +20,8 @@ class Source(ABC):
     id: str = "source"
 
     @abstractmethod
-    async def run(self, emit_audio: EmitAudio) -> None:
-        """Stream audio by calling ``await emit_audio(track, pcm_bytes)``."""
+    async def run(self, ctx: SessionContext) -> None:
+        """Stream audio via ``await ctx.push_audio(...)`` and finish with ``ctx.end_track(...)``."""
 
     async def stop(self) -> None:
         """Optional cooperative stop hook."""
@@ -85,23 +82,24 @@ class SidearRuntime:
         self._subscriptions: list[Subscription] = []
         self._source_tasks: list[asyncio.Task[None]] = []
         self._started = False
+        self._flushed_seq: int | None = None
 
     def add_source(self, source: Source) -> Self:
-        self._sources.append(source)
         if self._started:
-            self._spawn_source(source)
+            raise RuntimeError("Cannot add source after SidearRuntime.start()")
+        self._sources.append(source)
         return self
 
     def add_processor(self, processor: Processor) -> Self:
-        self._processors.append(processor)
         if self._started:
-            self._wire_processor(processor)
+            raise RuntimeError("Cannot add processor after SidearRuntime.start()")
+        self._processors.append(processor)
         return self
 
     def add_sink(self, sink: Sink) -> Self:
-        self._sinks.append(sink)
         if self._started:
-            self._wire_sink(sink)
+            raise RuntimeError("Cannot add sink after SidearRuntime.start()")
+        self._sinks.append(sink)
         return self
 
     def _wire_processor(self, processor: Processor) -> None:
@@ -129,16 +127,14 @@ class SidearRuntime:
         self._subscriptions.append(sub)
 
     def _spawn_source(self, source: Source) -> None:
-        async def _emit_audio(track: str, pcm: bytes) -> Event:
-            return await self.ctx.push_audio(track, pcm, source=source.id)
-
-        task = asyncio.create_task(source.run(_emit_audio), name=f"sidear-src-{source.id}")
+        task = asyncio.create_task(source.run(self.ctx), name=f"sidear-src-{source.id}")
         self._source_tasks.append(task)
 
     async def start(self) -> None:
         if self._started:
             return
         self._started = True
+        self._flushed_seq = None
 
         for processor in self._processors:
             self._wire_processor(processor)
@@ -155,12 +151,36 @@ class SidearRuntime:
         for source in self._sources:
             self._spawn_source(source)
 
-    async def stop(self) -> None:
+    async def flush_all(self) -> None:
+        """Flush all processors while the EventBus and sinks are still live."""
+        for processor in self._processors:
+            try:
+                await processor.flush(self.ctx)
+            except Exception:
+                logger.exception("Error flushing processor %s", processor.id)
+
+    async def wait_sources_and_flush(self, *, drain_timeout: float = 30.0) -> None:
+        """Await source tasks, drain pending events, flush processors, and drain again.
+
+        Leaves the runtime running so callers (e.g. ``sidear replay --serve --hold``)
+        can continue serving live HTTP/WS/MCP traffic after replay finishes.
+        """
+        if self._source_tasks:
+            tasks = list(self._source_tasks)
+            self._source_tasks.clear()
+            await asyncio.gather(*tasks)
+        await self.ctx.bus.drain(timeout=drain_timeout)
+        await self.flush_all()
+        await self.ctx.bus.drain(timeout=drain_timeout)
+        self._flushed_seq = self.ctx.bus.last_seq
+
+    async def stop(self, *, drain_timeout: float = 30.0) -> None:
         if not self._started:
             await self.ctx.close()
             return
         self._started = False
 
+        # (1) Stop sources and cancel/await source tasks.
         for source in self._sources:
             try:
                 await source.stop()
@@ -174,6 +194,24 @@ class SidearRuntime:
             await asyncio.gather(*self._source_tasks, return_exceptions=True)
         self._source_tasks.clear()
 
+        # (2) Flush processors while EventBus and sinks are still live.
+        if self._flushed_seq != self.ctx.bus.last_seq:
+            try:
+                await self.ctx.bus.drain(timeout=drain_timeout)
+            except TimeoutError:
+                logger.warning("EventBus.drain() timed out before flush during stop()")
+            await self.flush_all()
+
+        # (3) Drain events emitted during flush before stopping the bus.
+        try:
+            await self.ctx.bus.drain(timeout=drain_timeout)
+        except TimeoutError:
+            logger.warning("EventBus.drain() timed out after flush during stop()")
+
+        # (4) Stop EventBus so no GateRunner can invoke stopped processors/sinks.
+        await self.ctx.bus.stop()
+
+        # (5) Stop processors and sinks after all event delivery has ceased.
         for processor in reversed(self._processors):
             try:
                 await processor.stop(self.ctx)
@@ -187,17 +225,14 @@ class SidearRuntime:
                 logger.exception("Error stopping sink %s", sink.id)
 
         self._subscriptions.clear()
-        await self.ctx.close()
+
+        # (6) Clear/close AudioRingBuffer and opt-in WAV writers.
+        self.ctx.audio.close()
 
     async def run_until_complete(self, *, drain_timeout: float = 30.0) -> None:
         """Start runtime, wait for all sources to finish, flush, drain bus, and shut down."""
         await self.start()
         try:
-            if self._source_tasks:
-                await asyncio.gather(*self._source_tasks)
-            await self.ctx.bus.drain(timeout=drain_timeout)
-            for processor in self._processors:
-                await processor.flush(self.ctx)
-            await self.ctx.bus.drain(timeout=drain_timeout)
+            await self.wait_sources_and_flush(drain_timeout=drain_timeout)
         finally:
-            await self.stop()
+            await self.stop(drain_timeout=drain_timeout)

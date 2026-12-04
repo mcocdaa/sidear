@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -23,7 +24,7 @@ SPEAKER_PALETTE: tuple[str, ...] = (
     "#ec4899",  # pink
     "#8b5cf6",  # violet
     "#06b6d4",  # cyan
-    "#ef4444",  # red
+    "#f97316",  # orange
     "#84cc16",  # lime
 )
 
@@ -101,20 +102,31 @@ class SpeakerRegistry:
         color: str | None = None,
         merge_into: str | None = None,
     ) -> SpeakerProfile:
-        """Apply mutable profile changes and/or merge ``speaker_id`` into ``merge_into``."""
-        src = self._create_raw(speaker_id)
-        target = src
+        """Apply mutable profile changes and/or merge or unmerge ``speaker_id``.
 
-        if merge_into:
-            dst_id = self.resolve(merge_into)
-            dst = self._create_raw(dst_id)
-            if dst_id != src.speaker_id:
-                src.merged_into = dst_id
-                # Path-compress any aliases that previously pointed at src.
-                for prof in self._profiles.values():
-                    if prof.merged_into == src.speaker_id:
-                        prof.merged_into = dst_id
-                target = dst
+        - ``role=""`` (or whitespace) clears ``role`` to ``None``; ``role=None`` leaves unchanged.
+        - ``merge_into=""`` unmerges ``speaker_id`` (``merged_into = None``);
+          ``merge_into=None`` leaves merge state unchanged.
+        """
+        src = self._create_raw(speaker_id)
+
+        if merge_into is not None:
+            cleaned_merge = merge_into.strip()
+            if not cleaned_merge:
+                src.merged_into = None
+                target = src
+            else:
+                dst_id = self.resolve(cleaned_merge)
+                dst = self._create_raw(dst_id)
+                if dst_id != src.speaker_id:
+                    src.merged_into = dst_id
+                    # Path-compress any aliases that previously pointed at src.
+                    for prof in self._profiles.values():
+                        if prof.merged_into == src.speaker_id:
+                            prof.merged_into = dst_id
+                    target = dst
+                else:
+                    target = src
         else:
             canonical_id = self.resolve(src.speaker_id)
             target = self._create_raw(canonical_id)
@@ -122,7 +134,7 @@ class SpeakerRegistry:
         if name is not None:
             target.name = name
         if role is not None:
-            target.role = role
+            target.role = role.strip() or None
         if color is not None:
             target.color = color
         return target
@@ -140,7 +152,7 @@ class SessionContext:
         *,
         audio_max_seconds: float = 300.0,
         record_dir: Path | None = None,
-        max_cards: int = 200,
+        max_cards: int = 100,
     ) -> None:
         self.session_id = session_id
         self.audio = AudioRingBuffer(max_seconds=audio_max_seconds, record_dir=record_dir)
@@ -155,6 +167,28 @@ class SessionContext:
     @property
     def segments(self) -> list[TranscriptSegment]:
         return list(self._segments.values())
+
+    def _prune_expired_cards(self, *, now: float | None = None) -> None:
+        if not self.cards:
+            return
+        ts_now = time.time() if now is None else now
+        self.cards[:] = [
+            card
+            for card in self.cards
+            if card.ttl_sec is None or (card.ts + card.ttl_sec) > ts_now
+        ]
+
+    def get_cards(self, *, now: float | None = None) -> list[Card]:
+        """Prune expired TTL cards and return active companion cards."""
+        self._prune_expired_cards(now=now)
+        return list(self.cards)
+
+    def get_card(self, card_id: str) -> Card | None:
+        """Look up a card by ``card_id`` (avoids fragile ``cards[-1]`` indexing)."""
+        for card in reversed(self.cards):
+            if card.card_id == card_id:
+                return card
+        return None
 
     def get_segments(
         self,
@@ -176,31 +210,42 @@ class SessionContext:
         return result
 
     def _apply_event(self, event: Event) -> None:
-        """Synchronously project published events into SessionContext state before dispatch."""
+        """Synchronously validate and project published events into SessionContext state."""
         payload = event.payload
 
         if event.type in (EventType.TRANSCRIPT_DELTA, EventType.TRANSCRIPT_FINAL):
             track = str(payload.get("track", ""))
             raw_spk = str(payload.get("speaker_id", "spk_1"))
+            seg_id = str(payload.get("seg_id") or f"seg_{event.seq}")
+            existing = self._segments.get(seg_id)
+            if (
+                event.type == EventType.TRANSCRIPT_DELTA
+                and existing is not None
+                and existing.is_final
+            ):
+                payload["seg_id"] = seg_id
+                payload["speaker_id"] = self.speakers.resolve(existing.speaker_id)
+                return
+
+            t_start = float(payload.get("t_start", existing.t_start if existing else 0.0))
+            t_end = float(payload.get("t_end", existing.t_end if existing else 0.0))
             canonical = self.speakers.ensure(raw_spk, track=track).speaker_id
             payload["speaker_id"] = canonical
-
-            seg_id = str(payload.get("seg_id") or f"seg_{event.seq}")
             payload["seg_id"] = seg_id
-            existing = self._segments.get(seg_id)
-            seg = TranscriptSegment(
+            self._segments[seg_id] = TranscriptSegment(
                 seg_id=seg_id,
                 track=track,
                 speaker_id=canonical,
                 text=str(payload.get("text", "")),
-                t_start=float(payload.get("t_start", existing.t_start if existing else 0.0)),
-                t_end=float(payload.get("t_end", existing.t_end if existing else 0.0)),
+                t_start=t_start,
+                t_end=t_end,
                 is_final=(event.type == EventType.TRANSCRIPT_FINAL),
             )
-            self._segments[seg_id] = seg
 
         elif event.type == EventType.SPEAKER_UPDATED:
             speaker_id = str(payload["speaker_id"])
+            if not speaker_id:
+                raise ValueError("speaker_id must be non-empty")
             merge_into = payload.get("merge_into")
             self.speakers.update(
                 speaker_id,
@@ -209,7 +254,7 @@ class SessionContext:
                 color=payload.get("color"),
                 merge_into=merge_into,
             )
-            if merge_into:
+            if isinstance(merge_into, str) and merge_into.strip():
                 for seg in self._segments.values():
                     resolved = self.speakers.resolve(seg.speaker_id)
                     if resolved != seg.speaker_id:
@@ -217,6 +262,8 @@ class SessionContext:
 
         elif event.type == EventType.STATE_PATCH:
             namespace = str(payload["namespace"])
+            if not namespace:
+                raise ValueError("namespace must be non-empty")
             op = str(payload.get("op", "replace"))
             data = payload.get("data")
             if op == "merge" and isinstance(self.states.get(namespace), dict) and isinstance(
@@ -228,7 +275,6 @@ class SessionContext:
 
         elif event.type == EventType.CARD_EMIT:
             card_id = str(payload.get("card_id") or uuid4().hex[:12])
-            payload["card_id"] = card_id
             card = Card(
                 card_id=card_id,
                 plugin=str(payload.get("plugin", event.source)),
@@ -238,6 +284,8 @@ class SessionContext:
                 ts=event.ts,
                 ttl_sec=payload.get("ttl_sec"),
             )
+            payload["card_id"] = card_id
+            self._prune_expired_cards(now=event.ts)
             self.cards.append(card)
             if len(self.cards) > self._max_cards:
                 del self.cards[: len(self.cards) - self._max_cards]
@@ -269,6 +317,16 @@ class SessionContext:
                 "t_end": t_end,
                 "audio_ref": audio_ref,
             },
+        )
+
+    async def end_track(self, track: str, *, source: str = "source") -> Event:
+        """Emit ``audio.eos`` signaling track end-of-stream so ASR flushes trailing speech."""
+        if not track:
+            raise ValueError("track must be non-empty")
+        return await self.emit(
+            EventType.AUDIO_EOS,
+            source=source,
+            payload={"track": track},
         )
 
     async def update_speaker(
@@ -354,6 +412,7 @@ class SessionContext:
 
     def snapshot(self) -> dict[str, Any]:
         """Return the frozen wire-contract session snapshot."""
+        cards = self.get_cards()
         return {
             "session_id": self.session_id,
             "last_seq": self.bus.last_seq,
@@ -363,8 +422,7 @@ class SessionContext:
             },
             "segments": [seg.model_dump() for seg in self._segments.values()],
             "states": dict(self.states),
-            "cards": [card.model_dump() for card in self.cards],
-            "events_count": self.bus.events_count,
+            "cards": [card.model_dump() for card in cards],
         }
 
     async def close(self) -> None:
@@ -379,6 +437,9 @@ class SessionManager:
         self._sessions: dict[str, SessionContext] = {}
         self._record_dir = record_dir
 
+    def has(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
     def register(self, ctx: SessionContext) -> SessionContext:
         self._sessions[ctx.session_id] = ctx
         return ctx
@@ -386,14 +447,34 @@ class SessionManager:
     def get(self, session_id: str) -> SessionContext | None:
         return self._sessions.get(session_id)
 
+    def create(
+        self,
+        session_id: str = "default",
+        *,
+        audio_max_seconds: float = 300.0,
+        record_dir: Path | None = None,
+        max_cards: int = 100,
+    ) -> SessionContext:
+        if session_id in self._sessions:
+            raise ValueError(f"Session already exists: {session_id!r}")
+        session_record_dir = (
+            record_dir
+            if record_dir is not None
+            else (self._record_dir / session_id if self._record_dir is not None else None)
+        )
+        ctx = SessionContext(
+            session_id=session_id,
+            audio_max_seconds=audio_max_seconds,
+            record_dir=session_record_dir,
+            max_cards=max_cards,
+        )
+        self._sessions[session_id] = ctx
+        return ctx
+
     def get_or_create(self, session_id: str = "default") -> SessionContext:
         ctx = self._sessions.get(session_id)
         if ctx is None:
-            session_record_dir = (
-                self._record_dir / session_id if self._record_dir is not None else None
-            )
-            ctx = SessionContext(session_id=session_id, record_dir=session_record_dir)
-            self._sessions[session_id] = ctx
+            ctx = self.create(session_id)
         return ctx
 
     def list_ids(self) -> list[str]:
@@ -403,3 +484,23 @@ class SessionManager:
         for ctx in list(self._sessions.values()):
             await ctx.close()
         self._sessions.clear()
+
+
+def coerce_session_manager(
+    sessions: SessionManager | SessionContext | None,
+    *,
+    default_session_id: str | None = None,
+) -> SessionManager:
+    """Normalize a SessionManager, single SessionContext, or None into a SessionManager.
+
+    When ``sessions`` is ``None`` and ``default_session_id`` is given, creates that
+    session explicitly. Passing an existing ``SessionManager`` returns it untouched.
+    """
+    if isinstance(sessions, SessionManager):
+        return sessions
+    manager = SessionManager()
+    if isinstance(sessions, SessionContext):
+        manager.register(sessions)
+    elif default_session_id is not None:
+        manager.create(default_session_id)
+    return manager
