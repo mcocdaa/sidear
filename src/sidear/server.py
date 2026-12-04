@@ -159,9 +159,14 @@ def create_app(
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            # Cancel/await individually: asyncio.gather wraps a _GatheringFuture
+            # that strips AnyIO CancelScope messages on WebSocket disconnect.
             for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                if not task.done():
+                    task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     @app.websocket("/ws/sessions/{session_id}/audio/{track}")
     async def audio_ingest_ws(websocket: WebSocket, session_id: str, track: str) -> None:
