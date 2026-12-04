@@ -462,117 +462,116 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
     manager = SessionManager()
     ctx = manager.get_or_create("s1")
     app = create_app(manager, web_dist_dir=tmp_path / "nonexistent_dist")
-    client = TestClient(app)
+    with TestClient(app) as client:
+        # Health & fallback index
+        assert client.get("/api/health").json() == {"status": "ok", "version": "0.1.0"}
+        assert client.get("/").json()["ui"] == "not built"
 
-    # Health & fallback index
-    assert client.get("/api/health").json() == {"status": "ok", "version": "0.1.0"}
-    assert client.get("/").json()["ui"] == "not built"
-
-    # CORS preflight for Vite dev server
-    cors_resp = client.options(
-        "/api/health",
-        headers={
-            "Origin": "http://localhost:5173",
-            "Access-Control-Request-Method": "GET",
-        },
-    )
-    assert cors_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
-
-    # Initial snapshot schema matches frozen contract
-    snap = client.get("/api/sessions/s1/snapshot").json()
-    assert set(snap.keys()) == {
-        "session_id",
-        "last_seq",
-        "speakers",
-        "segments",
-        "states",
-        "cards",
-        "events_count",
-    }
-    assert snap["session_id"] == "s1"
-    assert snap["last_seq"] == 0
-
-    # WS audio ingest with intentionally odd-byte split across frames
-    pcm = _make_sine_pcm16(0.1)  # 3200 bytes
-    with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio:
-        ws_audio.send_bytes(pcm[:1001])  # odd length -> 1000 emitted, 1 carried
-        ws_audio.send_bytes(pcm[1001:])  # 2200 emitted -> total 3200
-
-    assert ctx.audio.track_bytes("mic") == len(pcm)
-    assert ctx.audio.read_track_pcm("mic") == pcm
-
-    # POST card
-    card_res = client.post(
-        "/api/sessions/s1/cards",
-        json={
-            "plugin": "jargon",
-            "kind": "glossary",
-            "title": "KV Cache",
-            "body": "Caches transformer attention keys and values.",
-            "ttl_sec": 30.0,
-        },
-    )
-    assert card_res.status_code == 200
-    card_data = card_res.json()["card"]
-    assert card_data["title"] == "KV Cache"
-    assert card_data["card_id"]
-
-    # Seed two transcript segments, then POST speaker rename & merge
-    asyncio.run(
-        ctx.emit(
-            EventType.TRANSCRIPT_FINAL,
-            source="asr",
-            payload={"seg_id": "g1", "track": "mic", "speaker_id": "spk_1", "text": "hello"},
+        # CORS preflight for Vite dev server
+        cors_resp = client.options(
+            "/api/health",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
         )
-    )
-    asyncio.run(
-        ctx.emit(
-            EventType.TRANSCRIPT_FINAL,
-            source="asr",
-            payload={"seg_id": "g2", "track": "sys", "speaker_id": "spk_1", "text": "world"},
-        )
-    )
+        assert cors_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
 
-    spk_res = client.post(
-        "/api/sessions/s1/speakers/mic:spk_1",
-        json={"name": "Host", "role": "host"},
-    )
-    assert spk_res.status_code == 200
-    assert spk_res.json()["speaker"]["name"] == "Host"
+        # Initial snapshot schema matches frozen contract
+        snap = client.get("/api/sessions/s1/snapshot").json()
+        assert set(snap.keys()) == {
+            "session_id",
+            "last_seq",
+            "speakers",
+            "segments",
+            "states",
+            "cards",
+            "events_count",
+        }
+        assert snap["session_id"] == "s1"
+        assert snap["last_seq"] == 0
 
-    merge_res = client.post(
-        "/api/sessions/s1/speakers/sys%3Aspk_1",
-        json={"merge_into": "mic:spk_1"},
-    )
-    assert merge_res.status_code == 200
+        # WS audio ingest with intentionally odd-byte split across frames
+        pcm = _make_sine_pcm16(0.1)  # 3200 bytes
+        with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio:
+            ws_audio.send_bytes(pcm[:1001])  # odd length -> 1000 emitted, 1 carried
+            ws_audio.send_bytes(pcm[1001:])  # 2200 emitted -> total 3200
 
-    snap2 = client.get("/api/sessions/s1/snapshot").json()
-    assert len(snap2["cards"]) == 1
-    assert all(seg["speaker_id"] == "mic:spk_1" for seg in snap2["segments"])
-    assert snap2["speakers"]["sys:spk_1"]["merged_into"] == "mic:spk_1"
+        assert ctx.audio.track_bytes("mic") == len(pcm)
+        assert ctx.audio.read_track_pcm("mic") == pcm
 
-    # WS event stream: replay since_seq=0 + live event push
-    with client.websocket_connect("/ws/sessions/s1/events?since_seq=0") as ws_ev:
-        first_ev = json.loads(ws_ev.receive_text())
-        assert first_ev["seq"] == 1
-        assert first_ev["type"] == "audio.chunk"
-
-        # Drain remaining historical events up to last_seq
-        last_seen = first_ev["seq"]
-        while last_seen < snap2["last_seq"]:
-            ev = json.loads(ws_ev.receive_text())
-            assert ev["seq"] == last_seen + 1
-            last_seen = ev["seq"]
-
-        # Trigger a live card while WS is connected and verify instant delivery
-        live_res = client.post(
+        # POST card
+        card_res = client.post(
             "/api/sessions/s1/cards",
-            json={"plugin": "live", "kind": "tip", "title": "Live", "body": "Pushed"},
+            json={
+                "plugin": "jargon",
+                "kind": "glossary",
+                "title": "KV Cache",
+                "body": "Caches transformer attention keys and values.",
+                "ttl_sec": 30.0,
+            },
         )
-        assert live_res.status_code == 200
-        live_ev = json.loads(ws_ev.receive_text())
-        assert live_ev["type"] == "card.emit"
-        assert live_ev["payload"]["title"] == "Live"
+        assert card_res.status_code == 200
+        card_data = card_res.json()["card"]
+        assert card_data["title"] == "KV Cache"
+        assert card_data["card_id"]
+
+        # Seed two transcript segments, then POST speaker rename & merge
+        asyncio.run(
+            ctx.emit(
+                EventType.TRANSCRIPT_FINAL,
+                source="asr",
+                payload={"seg_id": "g1", "track": "mic", "speaker_id": "spk_1", "text": "hello"},
+            )
+        )
+        asyncio.run(
+            ctx.emit(
+                EventType.TRANSCRIPT_FINAL,
+                source="asr",
+                payload={"seg_id": "g2", "track": "sys", "speaker_id": "spk_1", "text": "world"},
+            )
+        )
+
+        spk_res = client.post(
+            "/api/sessions/s1/speakers/mic:spk_1",
+            json={"name": "Host", "role": "host"},
+        )
+        assert spk_res.status_code == 200
+        assert spk_res.json()["speaker"]["name"] == "Host"
+
+        merge_res = client.post(
+            "/api/sessions/s1/speakers/sys%3Aspk_1",
+            json={"merge_into": "mic:spk_1"},
+        )
+        assert merge_res.status_code == 200
+
+        snap2 = client.get("/api/sessions/s1/snapshot").json()
+        assert len(snap2["cards"]) == 1
+        assert all(seg["speaker_id"] == "mic:spk_1" for seg in snap2["segments"])
+        assert snap2["speakers"]["sys:spk_1"]["merged_into"] == "mic:spk_1"
+
+        # WS event stream: replay since_seq=0 + live event push
+        with client.websocket_connect("/ws/sessions/s1/events?since_seq=0") as ws_ev:
+            first_ev = json.loads(ws_ev.receive_text())
+            assert first_ev["seq"] == 1
+            assert first_ev["type"] == "audio.chunk"
+
+            # Drain remaining historical events up to last_seq
+            last_seen = first_ev["seq"]
+            while last_seen < snap2["last_seq"]:
+                ev = json.loads(ws_ev.receive_text())
+                assert ev["seq"] == last_seen + 1
+                last_seen = ev["seq"]
+
+            # Trigger a live card while WS is connected and verify instant delivery
+            live_res = client.post(
+                "/api/sessions/s1/cards",
+                json={"plugin": "live", "kind": "tip", "title": "Live", "body": "Pushed"},
+            )
+            assert live_res.status_code == 200
+            live_ev = json.loads(ws_ev.receive_text())
+            assert live_ev["type"] == "card.emit"
+            assert live_ev["payload"]["title"] == "Live"
 
 
 async def test_server_sse_stream_and_static_serving(tmp_path: Path) -> None:

@@ -146,8 +146,11 @@ def create_app(
         await websocket.accept()
 
         async def _writer() -> None:
-            async for event in ctx.bus.subscribe_stream(since_seq=since_seq):
-                await websocket.send_text(event.model_dump_json())
+            try:
+                async for event in ctx.bus.subscribe_stream(since_seq=since_seq):
+                    await websocket.send_text(event.model_dump_json())
+            except WebSocketDisconnect:
+                pass
 
         async def _reader() -> None:
             try:
@@ -161,17 +164,17 @@ def create_app(
         writer_task = asyncio.create_task(_writer())
         reader_task = asyncio.create_task(_reader())
         try:
-            _, pending = await asyncio.wait(
+            await asyncio.wait(
                 {writer_task, reader_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
         finally:
             for task in (writer_task, reader_task):
                 if not task.done():
                     task.cancel()
+            for task in (writer_task, reader_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     @app.websocket("/ws/sessions/{session_id}/audio/{track}")
     async def audio_ingest_ws(
