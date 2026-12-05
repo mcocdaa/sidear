@@ -30,12 +30,18 @@ from sidear.core import (
     EventBus,
     EventType,
     GatePolicy,
+    MediaMeta,
+    MediaOut,
+    MediaStore,
+    MediaStreamWriter,
     Processor,
     SessionContext,
     SessionManager,
     SidearRuntime,
     Sink,
     Source,
+    TrackRole,
+    UserInput,
     coerce_session_manager,
     pcm16_to_wav_bytes,
 )
@@ -212,7 +218,7 @@ async def test_file_replay_realtime_can_be_stopped_early_and_emits_eos(tmp_path:
 
     assert len(chunks) == 1
     assert len(eos_events) == 1
-    assert eos_events[0].payload == {"track": "file"}
+    assert eos_events[0].payload == {"track": "file", "role": "ambient"}
 
 
 async def test_runtime_forbids_mutation_after_start_and_enforces_stop_order() -> None:
@@ -868,9 +874,11 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
             "segments",
             "states",
             "cards",
+            "inputs",
         }
         assert snap["session_id"] == "s1"
         assert snap["last_seq"] == 0
+        assert snap["inputs"] == []
 
         # WS audio ingest with intentionally odd-byte split across frames + audio.eos on disconnect
         pcm = _make_sine_pcm16(0.1)  # 3200 bytes
@@ -882,7 +890,7 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         eos_hist = [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS]
         assert len(eos_hist) == 1
         assert eos_hist[0].source == "ws-ingest"
-        assert eos_hist[0].payload == {"track": "mic"}
+        assert eos_hist[0].payload == {"track": "mic", "role": "ambient"}
 
         # POST card
         card_res = client.post(
@@ -1374,8 +1382,9 @@ def test_ws_ingest_rejects_text_frame_with_1003_and_handles_closed_bus(tmp_path:
                 ws_audio.receive_text()
             assert exc_info.value.code == 1003
 
+        # 0 bytes pushed before 1003 rejection -> no spurious empty audio.eos
         eos_events = [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS]
-        assert len(eos_events) == 1
+        assert len(eos_events) == 0
 
         # Closed bus mid-stream closes cleanly with 1001 instead of crashing ASGI handler
         with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio2:
@@ -1735,7 +1744,8 @@ async def test_kernel_drops_late_delta_and_prevents_phantom_speakers_and_negativ
         )
         assert ev_late.seq == 0
         assert ctx.bus.last_seq == 2
-        assert [ev.seq for ev in ctx.bus.history()] == [1, 2]
+        # transcript.delta (seq=1) is ephemeral and excluded from _log; final (seq=2) is retained
+        assert [ev.seq for ev in ctx.bus.history()] == [2]
 
         # Invalid transcript payload rolls back BEFORE speakers.ensure() -> zero phantom speakers
         with pytest.raises(ValueError):
@@ -1837,3 +1847,522 @@ def test_server_cards_endpoint_idempotent_card_id_upsert(tmp_path: Path) -> None
             ("glossary-kv", "KV Cache v2"),
             (r3.json()["card"]["card_id"], "Auto ID"),
         ]
+
+
+# ---------------------------------------------------------------------------
+# 7. L0 Kernel Minimal Primitives
+# ---------------------------------------------------------------------------
+
+
+def test_l0_models_and_canonical_enums() -> None:
+    assert len(EventType) == 9
+    assert EventType.USER_INPUT == "user.input"
+    assert list(TrackRole) == [TrackRole.AMBIENT, TrackRole.QUERY]
+
+    inp = UserInput(
+        input_id="in-1",
+        text="Explain KV cache",
+        modality="voice",
+        target="qa",
+        reply_to="seg_3",
+        audio_ref="ptt:0:3200",
+        ts=123.4,
+    )
+    assert inp.modality == "voice"
+    assert inp.audio_ref == "ptt:0:3200"
+
+    media = MediaOut(
+        media_id="m-1",
+        action="play",
+        channel="secretary",
+        priority=10,
+        replace_key="recap",
+        interrupt=True,
+        mime="audio/pcm",
+        sample_rate=24_000,
+        text="Brief recap.",
+        reply_to="in-1",
+        ttl_sec=15.0,
+        ts=456.7,
+    )
+    assert media.sample_rate == 24_000
+    assert media.interrupt is True
+
+    with pytest.raises(ValidationError):
+        MediaOut(media_id="bad", ttl_sec=float("nan"))
+    with pytest.raises(ValidationError):
+        MediaOut(media_id="bad", sample_rate=0)
+
+
+async def test_media_store_put_progressive_streaming_barge_in_lru_and_close() -> None:
+    store = MediaStore(max_items=2)
+
+    # One-shot put + stream + metadata
+    meta = store.put("oneshot", b"hello-audio", mime="audio/wav", sample_rate=24_000, channel="sec")
+    assert meta == MediaMeta(
+        media_id="oneshot",
+        mime="audio/wav",
+        sample_rate=24_000,
+        channel="sec",
+        complete=True,
+        cancelled=False,
+    )
+    assert store.has("oneshot") is True
+    assert store.get_meta("oneshot") == meta
+    got_oneshot = [c async for c in store.stream("oneshot")]
+    assert got_oneshot == [b"hello-audio"]
+
+    # Progressive streaming with concurrent readers starting before & after chunk 1
+    writer = store.open_stream("live-1", mime="audio/pcm", sample_rate=24_000, channel="reply")
+    assert isinstance(writer, MediaStreamWriter)
+    assert store.get_meta("live-1") == MediaMeta(
+        media_id="live-1",
+        mime="audio/pcm",
+        sample_rate=24_000,
+        channel="reply",
+        complete=False,
+        cancelled=False,
+    )
+
+    early_chunks: list[bytes] = []
+    late_chunks: list[bytes] = []
+
+    async def _read_into(media_id: str, dest: list[bytes]) -> None:
+        async for chunk in store.stream(media_id):
+            dest.append(chunk)
+
+    t_early = asyncio.create_task(_read_into("live-1", early_chunks))
+    await asyncio.sleep(0)
+
+    writer.write(b"chunk-1:")
+    await asyncio.sleep(0)
+    assert early_chunks == [b"chunk-1:"]
+
+    # Second concurrent reader joins after chunk 1 and still gets chunk 1 onward
+    t_late = asyncio.create_task(_read_into("live-1", late_chunks))
+    await asyncio.sleep(0)
+    writer.write(b"chunk-2")
+    writer.finish()
+    writer.finish()  # idempotent
+    await asyncio.wait_for(asyncio.gather(t_early, t_late), timeout=2.0)
+
+    assert early_chunks == [b"chunk-1:", b"chunk-2"]
+    assert late_chunks == [b"chunk-1:", b"chunk-2"]
+    assert store.get_meta("live-1").complete is True  # type: ignore[union-attr]
+    with pytest.raises(RuntimeError):
+        writer.write(b"after-finish")
+
+    # LRU eviction: touch "oneshot" so "live-1" is evicted when a 3rd item is added
+    assert store.get_meta("oneshot") is not None
+    w2 = store.open_stream("live-2", mime="audio/pcm", channel="sec")
+    assert store.has("oneshot") is True
+    assert store.has("live-2") is True
+    assert store.has("live-1") is False
+
+    # Instant barge-in via cancel_channel wakes blocked reader and marks writer cancelled
+    cancelled_chunks: list[bytes] = []
+    t_barge = asyncio.create_task(_read_into("live-2", cancelled_chunks))
+    await asyncio.sleep(0)
+    w2.write(b"part-1")
+    await asyncio.sleep(0)
+    assert cancelled_chunks == [b"part-1"]
+
+    count = store.cancel_channel("sec")
+    assert count == 2  # cancels both "oneshot" and "live-2" on channel "sec"
+    await asyncio.wait_for(t_barge, timeout=2.0)
+    assert w2.cancelled is True
+    assert store.has("live-2") is False
+    assert store.has("oneshot") is False
+    with pytest.raises(RuntimeError):
+        w2.write(b"too-late")
+
+    # close() cancels active stream & clears store
+    w3 = store.open_stream("live-3", mime="audio/pcm", channel="reply")
+    close_chunks: list[bytes] = []
+    t_close = asyncio.create_task(_read_into("live-3", close_chunks))
+    await asyncio.sleep(0)
+    store.close()
+    await asyncio.wait_for(t_close, timeout=2.0)
+    assert w3.cancelled is True
+    assert store.has("live-3") is False
+    with pytest.raises(RuntimeError):
+        store.put("after-close", b"x", mime="audio/wav")
+
+
+def test_audio_ring_buffer_track_roles_privacy_and_per_track_sample_rate(tmp_path: Path) -> None:
+    rec_dir = tmp_path / "rec"
+    buf = AudioRingBuffer(max_seconds=1.0, record_dir=rec_dir)
+
+    # Defaults for unseen tracks
+    assert buf.track_role("unseen") == TrackRole.AMBIENT
+    assert buf.track_sample_rate("unseen") == SAMPLE_RATE
+
+    # Private QUERY track never leaks to disk WAV even when record_dir is set
+    pcm_query = _make_sine_pcm16(0.25, rate=16_000)
+    ref_q, t0_q, t1_q = buf.append("ptt", pcm_query, role=TrackRole.QUERY)
+    assert (t0_q, t1_q) == (0.0, 0.25)
+    assert buf.track_role("ptt") == TrackRole.QUERY
+    assert buf.read_pcm(ref_q) == pcm_query
+    assert buf.recording_path("ptt") is None
+    assert not (rec_dir / "ptt.wav").exists()
+
+    # Ambient 24 kHz track records with accurate 24 kHz timestamps and WAV header
+    pcm_24k = _make_sine_pcm16(0.5, rate=24_000)  # 24,000 bytes
+    ref_24, t0_24, t1_24 = buf.append("out24", pcm_24k, role=TrackRole.AMBIENT, sample_rate=24_000)
+    assert (t0_24, t1_24) == (0.0, 0.5)
+    assert buf.track_sample_rate("out24") == 24_000
+    wav_mem = buf.read_wav_bytes(ref_24)
+    with wave.open(io.BytesIO(wav_mem), "rb") as wf:
+        assert wf.getframerate() == 24_000
+        assert wf.readframes(wf.getnframes()) == pcm_24k
+
+    # Role / sample_rate mismatch on existing track is rejected
+    with pytest.raises(ValueError, match="role mismatch"):
+        buf.append("ptt", pcm_query, role=TrackRole.AMBIENT)
+    with pytest.raises(ValueError, match="sample_rate mismatch"):
+        buf.append("out24", pcm_24k, sample_rate=16_000)
+
+    rec_path = buf.recording_path("out24")
+    assert rec_path == rec_dir / "out24.wav"
+    buf.close()
+
+    with wave.open(str(rec_path), "rb") as wf:
+        assert wf.getframerate() == 24_000
+        assert wf.readframes(wf.getnframes()) == pcm_24k
+
+
+async def test_bus_excludes_transcript_delta_from_log_and_scopes_min_chars() -> None:
+    ctx = SessionContext("bus-l0")
+    ctx.bus._max_log = 3
+
+    ev_keep = await ctx.emit_card(plugin="p", kind="k", title="Keep me", body="stay")
+    live_stream_types: list[EventType] = []
+
+    async def _watch() -> None:
+        async for ev in ctx.bus.subscribe_stream(since_seq=ev_keep.seq):
+            live_stream_types.append(ev.type)
+
+    watcher = asyncio.create_task(_watch())
+    await asyncio.sleep(0)
+
+    # Multi-type subscriber with min_chars=10 must still receive audio.eos and short user.input
+    multi_seen: list[tuple[EventType, str]] = []
+
+    async def _on_multi(ev: Event) -> None:
+        multi_seen.append((ev.type, str(ev.payload.get("text", ev.payload.get("track", "")))))
+
+    ctx.bus.subscribe(
+        (
+            EventType.TRANSCRIPT_DELTA,
+            EventType.TRANSCRIPT_FINAL,
+            EventType.AUDIO_EOS,
+            EventType.USER_INPUT,
+        ),
+        _on_multi,
+        gate=GatePolicy(min_chars=10),
+        name="multi",
+    )
+
+    # Flood 10 deltas (far above max_log=3): never evicts ev_keep, stays in snapshot & live stream
+    for i in range(10):
+        await ctx.emit_transcript(
+            seg_id="live_seg",
+            track="mic",
+            speaker_id="spk_1",
+            text=f"hi {i}",  # < 10 chars -> filtered by min_chars on multi subscriber
+            final=False,
+        )
+
+    await ctx.emit_transcript(
+        seg_id="long_seg", track="mic", speaker_id="spk_1", text="short", final=True
+    )
+    await ctx.emit_transcript(
+        seg_id="long_seg_2",
+        track="mic",
+        speaker_id="spk_1",
+        text="This sentence passes min_chars",
+        final=True,
+    )
+    await ctx.end_track("mic")
+    await ctx.emit_user_input(text="why?")  # only 4 chars, must NOT be dropped by min_chars!
+
+    await ctx.bus.drain(timeout=2.0)
+
+    # Active non-final segment still visible in snapshot()
+    snap_segs = {s["seg_id"]: s for s in ctx.snapshot()["segments"]}
+    assert snap_segs["live_seg"]["is_final"] is False
+    assert snap_segs["live_seg"]["text"] == "hi 9"
+
+    # EventBus._log never contains transcript.delta
+    hist_types = [ev.type for ev in ctx.bus.history()]
+    assert EventType.TRANSCRIPT_DELTA not in hist_types
+
+    # Subscriber dropped short transcripts, kept long final + audio.eos + short user.input
+    assert multi_seen == [
+        (EventType.TRANSCRIPT_FINAL, "This sentence passes min_chars"),
+        (EventType.AUDIO_EOS, "mic"),
+        (EventType.USER_INPUT, "why?"),
+    ]
+
+    await ctx.close()
+    await asyncio.wait_for(watcher, timeout=2.0)
+    # Live stream STILL received all 10 transcript.delta events
+    assert live_stream_types.count(EventType.TRANSCRIPT_DELTA) == 10
+
+
+async def test_session_context_l0_inputs_media_segments_and_manager_runtime() -> None:
+    manager = SessionManager()
+    ctx = manager.create("l0-sess", max_inputs=3)
+
+    # Duplicate register() of same instance is idempotent; different instance raises ValueError
+    assert manager.register(ctx) is ctx
+    with pytest.raises(ValueError, match="Session already exists"):
+        manager.register(SessionContext("l0-sess"))
+
+    # push_audio / end_track propagate TrackRole cleanly
+    ev_chunk = await ctx.push_audio("ptt", _make_sine_pcm16(0.1), role=TrackRole.QUERY)
+    assert ev_chunk.payload["role"] == "query"
+    ev_eos = await ctx.end_track("ptt")  # inferred from AudioRingBuffer
+    assert ev_eos.payload == {"track": "ptt", "role": "query"}
+
+    # TranscriptSegment.seq, t_session, since_seq, and case-insensitive query
+    ev_s1 = await ctx.emit_transcript(
+        seg_id="s1", track="sys", speaker_id="spk_1", text="Kubernetes rollout plan", final=True
+    )
+    ev_s2 = await ctx.emit_transcript(
+        seg_id="s2",
+        track="sys",
+        speaker_id="spk_1",
+        text="Envoy mesh config",
+        t_session=42.5,
+        final=True,
+    )
+    segs = ctx.get_segments()
+    assert [s.seq for s in segs] == [ev_s1.seq, ev_s2.seq]
+    assert segs[0].t_session is not None and segs[0].t_session >= 0.0
+    assert segs[1].t_session == 42.5
+    assert [s.seg_id for s in ctx.get_segments(since_seq=ev_s1.seq)] == ["s2"]
+    assert [s.seg_id for s in ctx.get_segments(query="KUBE")] == ["s1"]
+    assert [s.seg_id for s in ctx.get_segments(since_seq=ev_s1.seq, query="envoy")] == ["s2"]
+
+    # Bounded user.input + get_inputs() + snapshot()["inputs"] + Card.reply_to
+    for i in range(4):
+        await ctx.emit_user_input(
+            input_id=f"in-{i}",
+            text=f"question {i}",
+            modality="voice" if i == 3 else "text",
+            target="qa",
+            reply_to="s1",
+            audio_ref="ptt:0:3200" if i == 3 else None,
+        )
+    assert [u.input_id for u in ctx.inputs] == ["in-1", "in-2", "in-3"]
+    assert [u.input_id for u in ctx.get_inputs(limit=2)] == ["in-2", "in-3"]
+    assert ctx.get_inputs(0) == []
+    assert [u["input_id"] for u in ctx.snapshot()["inputs"]] == ["in-1", "in-2", "in-3"]
+
+    ev_card = await ctx.emit_card(
+        plugin="qa", kind="answer", title="Answer", body="Details", reply_to="in-3"
+    )
+    assert ev_card.payload["reply_to"] == "in-3"
+    assert ctx.get_card(ev_card.payload["card_id"]).reply_to == "in-3"  # type: ignore[union-attr]
+
+    # emit_media (auto-fills mime/sample_rate from MediaStore) + stop_media barge-in
+    w_sec = ctx.media.open_stream("m-sec", mime="audio/pcm", sample_rate=24_000, channel="sec")
+    w_rep = ctx.media.open_stream("m-rep", mime="audio/pcm", sample_rate=24_000, channel="reply")
+    ev_play = await ctx.emit_media(
+        media_id="m-sec", channel="sec", priority=0, replace_key="recap", text="Summary"
+    )
+    assert ev_play.payload["mime"] == "audio/pcm"
+    assert ev_play.payload["sample_rate"] == 24_000
+    assert ev_play.payload["action"] == "play"
+
+    # stop_media(media_id=...) cancels only that item and preserves sibling channel
+    ev_stop_one = await ctx.stop_media(media_id="m-rep")
+    assert w_rep.cancelled is True
+    assert w_sec.cancelled is False
+    assert ev_stop_one.payload["action"] == "stop"
+    assert ev_stop_one.payload["media_id"] == "m-rep"
+    assert ev_stop_one.payload["channel"] == "reply"
+
+    # stop_media(channel="sec") cancels channel and leaves media_id=""
+    ev_stop_ch = await ctx.stop_media(channel="sec")
+    assert w_sec.cancelled is True
+    assert ev_stop_ch.payload["action"] == "stop"
+    assert ev_stop_ch.payload["channel"] == "sec"
+    assert ev_stop_ch.payload["media_id"] == ""
+
+    # SessionManager runtime ownership & close_session()
+    stopped = False
+
+    class _FlagSink(Sink):
+        id = "flag"
+        subscribes = (EventType.CARD_EMIT,)
+
+        async def on_event(self, _ctx: SessionContext, _ev: Event) -> None:
+            return None
+
+        async def stop(self, _ctx: SessionContext) -> None:
+            nonlocal stopped
+            stopped = True
+
+    rt = SidearRuntime(ctx).add_sink(_FlagSink())
+    assert manager.attach_runtime("l0-sess", rt) is rt
+    assert manager.get_runtime("l0-sess") is rt
+    await rt.start()
+
+    assert await manager.close_session("l0-sess") is True
+    assert await manager.close_session("l0-sess") is False
+    assert stopped is True
+    assert manager.has("l0-sess") is False
+    assert manager.get_runtime("l0-sess") is None
+
+    # Plain session without attached runtime also closes cleanly via close_session()
+    ctx_plain = manager.create("plain")
+    assert await manager.close_session("plain") is True
+    assert ctx_plain.bus._closed is True
+
+
+async def test_runtime_start_order_live_attach_detach_cooperative_stop_and_no_restart() -> None:
+    lifecycle: list[str] = []
+    ctx = SessionContext("rt-l0")
+
+    class _EarlyStartProc(Processor):
+        id = "early-proc"
+        subscribes = (EventType.USER_INPUT,)
+
+        async def start(self, _ctx: SessionContext) -> None:
+            lifecycle.append("proc.start")
+
+        async def on_event(self, p_ctx: SessionContext, event: Event) -> None:
+            lifecycle.append(f"proc.event:{event.payload['text']}")
+            await p_ctx.emit_card(
+                plugin=self.id,
+                kind="reply",
+                title="Re",
+                body=event.payload["text"],
+                reply_to=event.payload["input_id"],
+            )
+
+        async def flush(self, _ctx: SessionContext) -> None:
+            lifecycle.append("proc.flush")
+
+        async def stop(self, _ctx: SessionContext) -> None:
+            lifecycle.append("proc.stop")
+
+    class _LiveSink(Sink):
+        def __init__(self, sink_id: str) -> None:
+            self.id = sink_id
+            self.subscribes = (EventType.CARD_EMIT,)
+            self.cards: list[str] = []
+
+        async def start(self, _ctx: SessionContext) -> None:
+            lifecycle.append(f"sink:{self.id}.start")
+
+        async def on_event(self, _ctx: SessionContext, event: Event) -> None:
+            self.cards.append(str(event.payload["body"]))
+
+        async def stop(self, _ctx: SessionContext) -> None:
+            lifecycle.append(f"sink:{self.id}.stop")
+
+    class _CoopSource(Source):
+        id = "coop-src"
+
+        def __init__(self) -> None:
+            self._stop = asyncio.Event()
+            self.cancelled = False
+
+        async def run(self, s_ctx: SessionContext) -> None:
+            try:
+                await self._stop.wait()
+                await s_ctx.end_track("coop", source=self.id)
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+        async def stop(self) -> None:
+            lifecycle.append("src.stop")
+            self._stop.set()
+
+    # Track whether bus.start() runs strictly AFTER processor/sink start()
+    orig_bus_start = ctx.bus.start
+
+    def _traced_bus_start() -> None:
+        lifecycle.append("bus.start")
+        orig_bus_start()
+
+    ctx.bus.start = _traced_bus_start  # type: ignore[method-assign]
+
+    p1 = _EarlyStartProc()
+    s1 = _LiveSink("s1")
+    rt = SidearRuntime(ctx).add_processor(p1).add_sink(s1)
+    await rt.start()
+    assert lifecycle[:3] == ["proc.start", "sink:s1.start", "bus.start"]
+
+    # Live attach source + sink while running
+    coop = _CoopSource()
+    s2 = _LiveSink("s2")
+    await rt.attach_source(coop)
+    await rt.attach_sink(s2)
+    assert rt.list_plugins() == {
+        "sources": ["coop-src"],
+        "processors": ["early-proc"],
+        "sinks": ["s1", "s2"],
+    }
+
+    await ctx.emit_user_input(text="first")
+    await ctx.bus.drain(timeout=2.0)
+    assert s1.cards == ["first"]
+    assert s2.cards == ["first"]
+
+    # Live detach s2 and p1 by id -> stopped symmetrically and stop receiving new events
+    assert await rt.detach_sink("s2") is True
+    assert await rt.detach_sink("s2") is False
+    assert await rt.detach_processor("early-proc") is True
+    assert rt.list_plugins() == {"sources": ["coop-src"], "processors": [], "sinks": ["s1"]}
+    assert "sink:s2.stop" in lifecycle
+    assert "proc.flush" in lifecycle
+    assert "proc.stop" in lifecycle
+
+    # Post-detach user input does NOT trigger detached processor or detached sink
+    await ctx.emit_user_input(text="ignored")
+    await ctx.emit_card(plugin="direct", kind="k", title="T", body="only-s1")
+    await ctx.bus.drain(timeout=2.0)
+    assert s1.cards == ["first", "only-s1"]
+    assert s2.cards == ["first"]
+
+    # Live attach a fresh processor & second source, then detach_source while running
+    p2 = _EarlyStartProc()
+    p2.id = "live-proc"
+    extra_src = _CoopSource()
+    extra_src.id = "extra-src"
+    await rt.attach_processor(p2)
+    await rt.attach_source(extra_src)
+    assert rt.list_plugins() == {
+        "sources": ["coop-src", "extra-src"],
+        "processors": ["live-proc"],
+        "sinks": ["s1"],
+    }
+    await ctx.emit_user_input(text="live-attached")
+    await ctx.bus.drain(timeout=2.0)
+    assert s1.cards == ["first", "only-s1", "live-attached"]
+    assert await rt.detach_source("extra-src") is True
+    assert extra_src.cancelled is False
+    assert rt.list_plugins()["sources"] == ["coop-src"]
+
+    # Active media stream closed on rt.stop(); cooperative source exits cleanly without cancellation
+    w_media = ctx.media.open_stream("m-rt", mime="audio/pcm")
+    await rt.stop()
+    assert coop.cancelled is False
+    assert w_media.cancelled is True
+    assert any(
+        ev.type == EventType.AUDIO_EOS and ev.payload["track"] == "coop"
+        for ev in ctx.bus.history()
+    )
+    # Detached plugins were NOT double-stopped during rt.stop() (p1 + p2 = 2 stops total)
+    assert lifecycle.count("proc.stop") == 2
+    assert lifecycle.count("sink:s2.stop") == 1
+    assert lifecycle.count("sink:s1.stop") == 1
+
+    # Restarting a closed runtime is forbidden
+    with pytest.raises(RuntimeError, match="closed"):
+        await rt.start()

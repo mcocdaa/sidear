@@ -3,7 +3,24 @@ export const SPEAKER_PALETTE = [
   '#8b5cf6', '#06b6d4', '#f97316', '#84cc16',
 ] as const;
 
-const MAX_CARDS = 100, MAX_SEGMENTS = 1200, MAX_TIMEOUT_MS = 2_147_483_647;
+export const LIVE_EVENT_TYPES = [
+  'transcript.delta',
+  'transcript.final',
+  'speaker.updated',
+  'state.patch',
+  'card.emit',
+  'media.out',
+  'user.input',
+] as const;
+
+export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
+
+const MAX_CARDS = 100;
+const MAX_SEGMENTS = 1200;
+const MAX_INPUTS = 200;
+const MAX_MEDIA_QUEUE = 32;
+const MAX_RECENT_MEDIA = 20;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface SpeakerProfile {
   speaker_id: string;
@@ -12,6 +29,7 @@ export interface SpeakerProfile {
   color: string;
   merged_into?: string | null;
 }
+
 export interface TranscriptSegment {
   seg_id: string;
   track: string;
@@ -21,15 +39,43 @@ export interface TranscriptSegment {
   t_end: number;
   is_final: boolean;
 }
+
 export interface CardItem {
   card_id: string;
   plugin: string;
   kind: string;
   title: string;
   body: string;
+  reply_to?: string | null;
   ts: number;
   ttl_sec?: number | null;
 }
+
+export interface UserInput {
+  input_id: string;
+  text: string;
+  modality: 'text' | 'voice';
+  target?: string | null;
+  reply_to?: string | null;
+  audio_ref?: string | null;
+  ts: number;
+}
+
+export interface MediaOut {
+  media_id: string;
+  action: 'play' | 'stop';
+  channel: string;
+  priority: number;
+  replace_key?: string | null;
+  interrupt: boolean;
+  mime?: string | null;
+  sample_rate?: number | null;
+  text?: string | null;
+  reply_to?: string | null;
+  ttl_sec?: number | null;
+  ts: number;
+}
+
 export interface SessionSnapshot {
   session_id: string;
   last_seq: number;
@@ -37,7 +83,9 @@ export interface SessionSnapshot {
   segments: TranscriptSegment[];
   states: Record<string, unknown>;
   cards: CardItem[];
+  inputs?: UserInput[];
 }
+
 export interface SidearEvent {
   seq: number;
   ts: number;
@@ -46,9 +94,23 @@ export interface SidearEvent {
   source: string;
   payload: Record<string, unknown>;
 }
+
 export type SpeakerUpdateRequest = Partial<Pick<SpeakerProfile, 'name' | 'role' | 'color'>> & {
   merge_into?: string | null;
 };
+
+export interface UserInputRequest {
+  text: string;
+  modality?: 'text';
+  target?: string;
+  reply_to?: string;
+}
+
+export interface MediaStopRequest {
+  channel?: string | null;
+  media_id?: string | null;
+}
+
 export type TransportKind = 'connecting' | 'ws' | 'sse' | 'reconnecting' | 'error' | 'not_found';
 export type TransportState = { kind: TransportKind; detail: string };
 
@@ -62,9 +124,12 @@ export const sanitizeColor = (raw: unknown, fallback: string = SPEAKER_PALETTE[0
   const s = typeof raw === 'string' ? raw.trim() : '';
   return SAFE_COLOR.test(s) ? s : fallback;
 };
-const isCardExpired = (c: CardItem, now: number): boolean =>
-  c.ttl_sec != null && (!Number.isFinite(c.ttl_sec) || c.ttl_sec <= 0 || c.ts + c.ttl_sec * 1000 <= now);
-const optTrimmed = (v: unknown): string | null | undefined => v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
+const parseTtl = (raw: unknown): number | null =>
+  typeof raw === 'number' ? (Number.isFinite(raw) ? raw : 0) : null;
+export const isItemExpired = (item: { ts: number; ttl_sec?: number | null }, now: number): boolean =>
+  item.ttl_sec != null && (!Number.isFinite(item.ttl_sec) || item.ttl_sec <= 0 || item.ts + item.ttl_sec * 1000 <= now);
+const optTrimmed = (v: unknown): string | null | undefined =>
+  v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
 
 function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...a };
@@ -74,10 +139,49 @@ function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Reco
 
 const toCard = (raw: Partial<CardItem>, fallbackTs: number): CardItem => ({
   card_id: raw.card_id || `card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-  plugin: raw.plugin || 'plugin', kind: raw.kind || 'info', title: raw.title || 'Note', body: raw.body ?? '',
+  plugin: raw.plugin || 'plugin',
+  kind: raw.kind || 'info',
+  title: raw.title || 'Note',
+  body: raw.body ?? '',
+  reply_to: optTrimmed(raw.reply_to) ?? null,
   ts: toMs(raw.ts ?? fallbackTs),
-  ttl_sec: typeof raw.ttl_sec === 'number' ? (Number.isFinite(raw.ttl_sec) ? raw.ttl_sec : 0) : null,
+  ttl_sec: parseTtl(raw.ttl_sec),
 });
+
+function toUserInput(raw: Partial<UserInput>, fallbackTs: number): UserInput | null {
+  const text = typeof raw.text === 'string' ? raw.text.trim() : '';
+  if (!text) return null;
+  return {
+    input_id: optTrimmed(raw.input_id) ?? `inp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    text,
+    modality: raw.modality === 'voice' ? 'voice' : 'text',
+    target: optTrimmed(raw.target) ?? null,
+    reply_to: optTrimmed(raw.reply_to) ?? null,
+    audio_ref: optTrimmed(raw.audio_ref) ?? null,
+    ts: toMs(raw.ts ?? fallbackTs),
+  };
+}
+
+function toMediaPlay(raw: Partial<MediaOut>, fallbackTs: number): MediaOut {
+  const priority = typeof raw.priority === 'number' && Number.isFinite(raw.priority) ? raw.priority : 0;
+  const sr = typeof raw.sample_rate === 'number' && Number.isFinite(raw.sample_rate) && raw.sample_rate > 0
+    ? raw.sample_rate
+    : null;
+  return {
+    media_id: optTrimmed(raw.media_id) ?? `media_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    action: 'play',
+    channel: optTrimmed(raw.channel) ?? 'default',
+    priority,
+    replace_key: optTrimmed(raw.replace_key) ?? null,
+    interrupt: Boolean(raw.interrupt),
+    mime: optTrimmed(raw.mime) ?? null,
+    sample_rate: sr,
+    text: optTrimmed(raw.text) ?? null,
+    reply_to: optTrimmed(raw.reply_to) ?? null,
+    ttl_sec: parseTtl(raw.ttl_sec),
+    ts: toMs(raw.ts ?? fallbackTs),
+  };
+}
 
 export class SidearStore {
   sessionId: string;
@@ -86,6 +190,10 @@ export class SidearStore {
   speakers: Record<string, SpeakerProfile> = Object.create(null) as Record<string, SpeakerProfile>;
   states: Record<string, unknown> = {};
   cards: CardItem[] = [];
+  inputs: UserInput[] = [];
+  activeMedia: MediaOut | null = null;
+  mediaQueue: MediaOut[] = [];
+  recentMedia: MediaOut[] = [];
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
 
   private segs = new Map<string, TranscriptSegment>();
@@ -118,7 +226,13 @@ export class SidearStore {
   }
 
   private ensureSpeaker(id: string): SpeakerProfile {
-    return this.ownSpeaker(id) ?? (this.speakers[id] = { speaker_id: id, name: id, role: null, color: SPEAKER_PALETTE[Object.keys(this.speakers).length % SPEAKER_PALETTE.length] ?? SPEAKER_PALETTE[0], merged_into: null });
+    return this.ownSpeaker(id) ?? (this.speakers[id] = {
+      speaker_id: id,
+      name: id,
+      role: null,
+      color: SPEAKER_PALETTE[Object.keys(this.speakers).length % SPEAKER_PALETTE.length] ?? SPEAKER_PALETTE[0],
+      merged_into: null,
+    });
   }
   getResolvedSpeaker(rawId: string): SpeakerProfile {
     const id = this.resolveSpeakerId(rawId);
@@ -149,8 +263,20 @@ export class SidearStore {
     return true;
   }
 
+  private upsertInput(item: UserInput): void {
+    const next = this.inputs.filter((u) => u.input_id !== item.input_id);
+    next.push(item);
+    this.inputs = next.length > MAX_INPUTS ? next.slice(-MAX_INPUTS) : next;
+  }
+
   applySnapshot(snap: SessionSnapshot): void {
-    this.sessionId = snap.session_id || this.sessionId;
+    const nextSessionId = snap.session_id || this.sessionId;
+    if (nextSessionId !== this.sessionId) {
+      this.activeMedia = null;
+      this.mediaQueue = [];
+      this.recentMedia = [];
+    }
+    this.sessionId = nextSessionId;
     this.lastSeq = snap.last_seq ?? 0;
     this.speakers = Object.create(null) as Record<string, SpeakerProfile>;
     for (const [id, p] of Object.entries(snap.speakers ?? {})) {
@@ -164,18 +290,25 @@ export class SidearStore {
     this.segs.clear();
     for (const s of (snap.segments ?? []).slice(-MAX_SEGMENTS)) this.upsertSegment(s, Boolean(s?.is_final));
     this.states = isObj(snap.states) ? { ...snap.states } : {};
+
     const now = Date.now();
+    this.inputs = [];
+    for (const raw of (snap.inputs ?? []).slice(-MAX_INPUTS)) {
+      const input = raw ? toUserInput(raw, now) : null;
+      if (input) this.upsertInput(input);
+    }
+
     const byId = new Map<string, CardItem>();
     for (const raw of snap.cards ?? []) {
       if (!raw?.card_id || this.dismissed.has(raw.card_id)) continue;
       const c = toCard(raw, now);
-      if (isCardExpired(c, now)) byId.delete(c.card_id);
+      if (isItemExpired(c, now)) byId.delete(c.card_id);
       else byId.set(c.card_id, c);
     }
     this.setCards([...byId.values()].sort((a, b) => b.ts - a.ts).slice(0, MAX_CARDS), true);
   }
 
-  applyEvent(ev: SidearEvent): void {
+  applyEvent(ev: SidearEvent, now = Date.now()): void {
     if (typeof ev.seq === 'number' && ev.seq > 0) {
       if (ev.seq <= this.lastSeq) return;
       this.lastSeq = ev.seq;
@@ -193,15 +326,99 @@ export class SidearStore {
       this.states = { ...this.states, [ns]: p['op'] === 'merge' && isObj(prev) && isObj(data) ? deepMerge(prev, data) : data };
       this.notify();
     } else if (ev.type === 'card.emit') {
-      const now = Date.now();
       const card = toCard(p as Partial<CardItem>, ev.ts);
-      const rest = this.cards.filter((c) => c.card_id !== card.card_id && !isCardExpired(c, now));
-      if (isCardExpired(card, now)) return this.setCards(rest);
+      const rest = this.cards.filter((c) => c.card_id !== card.card_id && !isItemExpired(c, now));
+      if (isItemExpired(card, now)) return this.setCards(rest);
       this.dismissed.delete(card.card_id);
       this.setCards([card, ...rest].slice(0, MAX_CARDS), true);
-    } else if (ev.type === 'media.out') {
+    } else if (ev.type === 'user.input') {
+      const input = toUserInput(p as Partial<UserInput>, ev.ts);
+      if (!input) return;
+      this.upsertInput(input);
       this.notify();
+    } else if (ev.type === 'media.out') {
+      this.applyMediaOut(p, ev.ts, now);
     }
+  }
+
+  private applyMediaOut(p: Record<string, unknown>, fallbackTs: number, now: number): void {
+    const action = optTrimmed(p['action']) ?? 'play';
+    if (action === 'stop') {
+      this.stopMedia({
+        channel: optTrimmed(p['channel']) ?? null,
+        media_id: optTrimmed(p['media_id']) ?? null,
+      }, now);
+      return;
+    }
+    if (action !== 'play') return;
+
+    const prevQueueLen = this.mediaQueue.length;
+    this.mediaQueue = this.mediaQueue.filter((q) => !isItemExpired(q, now));
+    const item = toMediaPlay(p as Partial<MediaOut>, fallbackTs);
+    if (isItemExpired(item, now)) {
+      if (this.mediaQueue.length !== prevQueueLen) this.notify();
+      return;
+    }
+
+    this.mediaQueue = this.mediaQueue.filter(
+      (q) => q.media_id !== item.media_id && (item.replace_key == null || q.replace_key !== item.replace_key),
+    );
+
+    if (this.activeMedia === null || item.interrupt || this.activeMedia.media_id === item.media_id) {
+      this.activeMedia = item;
+      this.recordRecentMedia(item);
+    } else {
+      const idx = this.mediaQueue.findIndex((q) => q.priority < item.priority);
+      if (idx === -1) this.mediaQueue.push(item);
+      else this.mediaQueue.splice(idx, 0, item);
+      if (this.mediaQueue.length > MAX_MEDIA_QUEUE) this.mediaQueue.length = MAX_MEDIA_QUEUE;
+    }
+    this.notify();
+  }
+
+  private recordRecentMedia(item: MediaOut): void {
+    const rest = this.recentMedia.filter((m) => m.media_id !== item.media_id);
+    this.recentMedia = [item, ...rest].slice(0, MAX_RECENT_MEDIA);
+  }
+
+  private promoteNextMedia(now: number): void {
+    this.activeMedia = null;
+    while (this.mediaQueue.length > 0) {
+      const next = this.mediaQueue.shift()!;
+      if (!isItemExpired(next, now)) {
+        this.activeMedia = next;
+        this.recordRecentMedia(next);
+        return;
+      }
+    }
+  }
+
+  completeMedia(mediaId?: string, now = Date.now()): void {
+    if (!this.activeMedia) return;
+    if (mediaId != null && this.activeMedia.media_id !== mediaId) return;
+    this.promoteNextMedia(now);
+    this.notify();
+  }
+
+  stopMedia(opts?: MediaStopRequest, now = Date.now()): void {
+    const channel = optTrimmed(opts?.channel) ?? null;
+    const mediaId = optTrimmed(opts?.media_id) ?? null;
+    const matches = (m: MediaOut): boolean => {
+      if (mediaId != null) return m.media_id === mediaId;
+      if (channel != null && channel !== '*') return m.channel === channel;
+      return true;
+    };
+
+    const prevActive = this.activeMedia;
+    const prevQueueLen = this.mediaQueue.length;
+    this.mediaQueue = this.mediaQueue.filter((q) => !matches(q) && !isItemExpired(q, now));
+
+    let changed = this.mediaQueue.length !== prevQueueLen;
+    if (prevActive && matches(prevActive)) {
+      this.promoteNextMedia(now);
+      changed = true;
+    }
+    if (changed) this.notify();
   }
 
   private applySpeakerUpdated(p: Record<string, unknown>): void {
@@ -230,7 +447,7 @@ export class SidearStore {
 
   dismissCard(cardId: string): void { this.dismissed.add(cardId); this.setCards(this.cards.filter((c) => c.card_id !== cardId)); }
   clearCards(): void { for (const c of this.cards) this.dismissed.add(c.card_id); this.setCards([]); }
-  pruneExpiredCards(now = Date.now()): void { this.setCards(this.cards.filter((c) => !isCardExpired(c, now))); }
+  pruneExpiredCards(now = Date.now()): void { this.setCards(this.cards.filter((c) => !isItemExpired(c, now))); }
   private setCards(next: CardItem[], force = false): void {
     const changed = force || next.length !== this.cards.length;
     this.cards = next;

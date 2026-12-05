@@ -5,9 +5,14 @@ import faviconUrl from './favicon.svg';
 import { SidearClient, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
 import { SpeakerDialog } from './SpeakerDialog.tsx';
-import { SidearStore } from './store.ts';
+import { SidearStore, isItemExpired } from './store.ts';
 
 const FONT_STEPS = [0.85, 1, 1.15, 1.35, 1.6, 1.9] as const;
+const AUDIO_STORAGE_KEY = 'sidear:web-audio';
+
+function readWebAudioPref(): boolean {
+  try { return localStorage.getItem(AUDIO_STORAGE_KEY) === 'on'; } catch { return false; }
+}
 
 const fmtTime = (sec: number): string => {
   const t = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
@@ -27,6 +32,9 @@ export function App() {
   const [fontIdx, setFontIdx] = useState(1);
   const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
   const [pausedScroll, setPausedScroll] = useState(false);
+  const [webAudio, setWebAudio] = useState(readWebAudioPref);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  const [audioRetry, setAudioRetry] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -54,10 +62,80 @@ export function App() {
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem('sidear:theme', next); } catch { /* ignore */ }
   };
+  const toggleWebAudio = () => {
+    setAudioNotice(null);
+    setWebAudio((prev) => {
+      const next = !prev;
+      try { localStorage.setItem(AUDIO_STORAGE_KEY, next ? 'on' : 'off'); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const stopPlayback = (channel?: string) => {
+    const opts = channel ? { channel } : undefined;
+    store.stopMedia(opts);
+    void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
+  };
   const jumpLive = () => {
     setPausedScroll(false);
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   };
+
+  const activeMedia = store.activeMedia;
+  const activeMediaId = activeMedia?.media_id ?? null;
+  const activeMediaMime = activeMedia?.mime ?? null;
+  const mediaQueueLen = store.mediaQueue.length;
+
+  useEffect(() => {
+    if (!activeMediaId || !webAudio || !activeMediaMime) return;
+    const cur = store.activeMedia;
+    if (!cur || cur.media_id !== activeMediaId) return;
+    if (isItemExpired(cur, Date.now())) {
+      store.completeMedia(activeMediaId);
+      return;
+    }
+
+    let url: string;
+    try { url = client.mediaUrl(activeMediaId); } catch { return; }
+
+    const audio = new Audio(url);
+    let cancelled = false;
+    const finish = () => {
+      if (cancelled) return;
+      cancelled = true;
+      store.completeMedia(activeMediaId);
+    };
+
+    audio.addEventListener('ended', finish);
+    audio.addEventListener('error', finish);
+    void audio.play().then(
+      () => { if (!cancelled) setAudioNotice(null); },
+      (err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          setAudioNotice('Browser blocked autoplay — click Play now to unlock Web Audio.');
+          return;
+        }
+        finish();
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      audio.removeEventListener('ended', finish);
+      audio.removeEventListener('error', finish);
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    };
+  }, [activeMediaId, activeMediaMime, webAudio, audioRetry, client, store]);
+
+  useEffect(() => {
+    if (!activeMediaId || (webAudio && activeMediaMime) || mediaQueueLen === 0) return;
+    const delay = store.activeMedia?.text ? 2500 : 0;
+    const timer = setTimeout(() => store.completeMedia(activeMediaId), delay);
+    return () => clearTimeout(timer);
+  }, [activeMediaId, activeMediaMime, webAudio, mediaQueueLen, store]);
 
   useEffect(() => {
     if (!pausedScroll && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -108,6 +186,28 @@ export function App() {
             <span class="tabular font-readout">{Math.round(scale * 100)}%</span>
             <button type="button" class="icon-btn" aria-label="Larger text" title="Larger text (+)" disabled={fontIdx === FONT_STEPS.length - 1} onClick={() => stepFont(1)}>+</button>
           </div>
+          <button
+            type="button"
+            class={`btn${webAudio ? ' btn-primary' : ''}`}
+            aria-pressed={webAudio}
+            title={webAudio
+              ? 'Web Audio ON — mute if a host loopback sidecar is active'
+              : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
+            onClick={toggleWebAudio}
+          >
+            <span aria-hidden="true">{webAudio ? '🔊' : '🔇'}</span>
+            <span>Web Audio</span>
+          </button>
+          {activeMedia && (
+            <button
+              type="button"
+              class="btn btn-stop"
+              title={`Stop ${activeMedia.channel} playback`}
+              onClick={() => stopPlayback(activeMedia.channel)}
+            >
+              ⏹ Stop
+            </button>
+          )}
           <button type="button" class={`btn${focusMode ? ' btn-primary' : ''}`} aria-pressed={focusMode} title="CC Focus Mode (F)" onClick={() => setFocusMode((v) => !v)}>CC Focus</button>
           <button type="button" class="icon-btn" aria-label="Toggle companion rail" aria-expanded={showRail} title="Companion Rail (R)" onClick={toggleRail}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -126,6 +226,12 @@ export function App() {
         <div class={`banner${isError ? ' banner-error' : ''}`} role={isError ? 'alert' : 'status'}>
           <span>{store.transport.detail}</span>
           <button type="button" class="chip-btn" onClick={() => client.start()}>Retry</button>
+        </div>
+      )}
+      {audioNotice && webAudio && activeMedia && (
+        <div class="banner" role="status">
+          <span>{audioNotice}</span>
+          <button type="button" class="chip-btn" onClick={() => { setAudioNotice(null); setAudioRetry((n) => n + 1); }}>Play now</button>
         </div>
       )}
 
@@ -173,7 +279,14 @@ export function App() {
           {pausedScroll && <button type="button" class="jump-live" onClick={jumpLive}>↓ Back to live</button>}
           <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
         </main>
-        {showRail && <CompanionRail store={store} />}
+        {showRail && (
+          <CompanionRail
+            store={store}
+            client={client}
+            webAudio={webAudio}
+            onStopMedia={stopPlayback}
+          />
+        )}
       </div>
 
       {editingSpeaker && (

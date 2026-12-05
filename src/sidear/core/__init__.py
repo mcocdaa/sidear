@@ -10,14 +10,18 @@ from sidear.core.audio_buffer import (
 )
 from sidear.core.base import Processor, SidearRuntime, Sink, Source
 from sidear.core.bus import EventBus, GateRunner, Subscription
+from sidear.core.media_store import MediaMeta, MediaStore, MediaStreamWriter
 from sidear.core.models import (
     AudioRef,
     Card,
     Event,
     EventType,
     GatePolicy,
+    MediaOut,
     SpeakerProfile,
+    TrackRole,
     TranscriptSegment,
+    UserInput,
 )
 from sidear.core.session import (
     SPEAKER_PALETTE,
@@ -38,6 +42,10 @@ __all__ = [
     "EventType",
     "GatePolicy",
     "GateRunner",
+    "MediaMeta",
+    "MediaOut",
+    "MediaStore",
+    "MediaStreamWriter",
     "Processor",
     "SAMPLE_RATE",
     "SAMPLE_WIDTH",
@@ -50,7 +58,9 @@ __all__ = [
     "SpeakerProfile",
     "SpeakerRegistry",
     "Subscription",
+    "TrackRole",
     "TranscriptSegment",
+    "UserInput",
     "coerce_session_manager",
     "pcm16_to_wav_bytes",
 ]

@@ -19,34 +19,35 @@ Sidear is a local-first, remote-capable Python stream kernel and lean Preact Web
 
 ## Architecture: Single-Path Kernel + External Transports
 
-Sidear separates **Core** (`AudioRingBuffer` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`), **External Transports** (`server.py` HTTP/SSE/WS and `mcp_bridge.py` Live MCP over `SessionManager`), and **3 pure plugin ABCs** (`Source`, `Processor`, `Sink`).
+Sidear separates **Core** (`AudioRingBuffer` + `MediaStore` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`), **External Transports** (`server.py` HTTP/SSE/WS and `mcp_bridge.py` Live MCP over `SessionManager`), and **3 pure plugin ABCs** (`Source`, `Processor`, `Sink`).
 
 ```mermaid
 flowchart LR
-    SRC["Source Plugins (FileReplay / WS PCM / Live Capture)"] -->|"PCM16LE 16kHz + audio.eos"| CORE
+    SRC["Source Plugins (FileReplay / WS PCM / Live Capture)"] -->|"PCM16LE + role + audio.eos"| CORE
 
     subgraph CORE["Sidear Core (Python)"]
-        BUF["AudioRingBuffer (in-memory, audio_ref)"]
-        BUS["EventBus (6 event groups + GatePolicy)"]
-        STATE["SessionContext / SessionManager (Speakers + State + Cards)"]
+        BUF["AudioRingBuffer & MediaStore (in-memory, audio_ref / media_id)"]
+        BUS["EventBus (7 groups / 9 events + GatePolicy)"]
+        STATE["SessionContext / SessionManager (Speakers + State + Cards + Inputs)"]
     end
 
     CORE <-->|"subscribe + Gate + emit"| PROC["Processor Plugins (ASR / LLM / Agent / TTS / Audio-LLM)"]
     CORE -->|"in-process subscribe"| SINK["Sink Plugins (CLI Subtitles / Audio Out / Archive)"]
     CORE <-->|"SessionManager RPC / stream"| TRANS["External Transports (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
-    TRANS -->|"read-only WS / SSE"| WEB["Web Sink (Preact + TS, <1k LOC)"]
+    TRANS -->|"WS / SSE (no audio.chunk)"| WEB["Web Sink (Preact + TS, ~1.5k LOC)"]
     TRANS <-->|"stdio / Streamable HTTP /mcp"| MCP["External MCP Clients (agy / codex)"]
 ```
 
 ### Core Invariants
 
-- **Honest layering, zero dual paths**: Core + External Transports (`server.py`, `McpBridge` in `src/sidear/mcp_bridge.py` — not a fake `Processor`) + 3 symmetric plugin ABCs (`Source.run(ctx)`, `Processor.on_event(ctx, event)`, `Sink.on_event(ctx, event)`) over 6 event groups (`audio.chunk` / `audio.eos`, `transcript.delta` / `transcript.final`, `speaker.updated`, `state.patch`, `card.emit`, `media.out`).
-- **Ephemeral `audio.chunk` + clean `audio.eos` flushing**: Raw 16 kHz mono PCM16LE stays in `AudioRingBuffer` as `audio_ref` pointers (`{track}:{start_byte}:{end_byte}`). High-frequency `audio.chunk` events are ephemeral live dispatches — excluded from semantic log history and default UI WS/SSE streams so transcripts/cards are never evicted or flooded. `FileReplaySource` and `ws_ingest` disconnect emit `audio.eos` so ASR immediately flushes trailing speech.
-- **Explicit subscriptions & uniform gating (`GatePolicy`)**: `subscribes = ()` matches nothing; wildcard requires explicit `("*",)`. Every `Processor` runs through built-in `cooldown_ms`, `min_chars`, `predicate`, and `single_flight` coalescing so slow LLM/agent plugins never pile up queues.
-- **Local = C/S + strict v0 session lookup**: Defaults to `127.0.0.1:8765` (switch to a remote Sidear host with zero core forks). Unknown `session_id` strictly returns HTTP `404` / WS close `4404` (and `ValueError` in `McpBridge`) instead of silently spawning dead sessions.
-- **Track-isolated speakers with retroactive merge/unmerge**: Speakers start track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`) with a unified 8-color palette and can be renamed, merged, or unmerged (`merge_into: ""`) via `speaker.updated`, retroactively updating all subtitle history.
+- **Honest layering, zero dual paths**: Core + External Transports (`server.py`, `McpBridge` in `src/sidear/mcp_bridge.py` — not a fake `Processor`) + 3 symmetric plugin ABCs (`Source.run(ctx)`, `Processor.on_event(ctx, event)`, `Sink.on_event(ctx, event)`) over 7 event groups / 9 canonical `EventType`s (`audio.chunk` / `audio.eos`, `transcript.delta` / `transcript.final`, `speaker.updated`, `state.patch`, `card.emit`, `media.out`, `user.input`).
+- **Audio boundary, `TrackRole` & clean `audio.eos` flushing**: Raw PCM16LE inputs (default 16 kHz mono, per-track `sample_rate`) stay in `AudioRingBuffer` as `audio_ref` pointers (`{track}:{start_byte}:{end_byte}`); outbound spoken audio streams from memory-only `MediaStore`. High-frequency `audio.chunk` and `transcript.delta` events are excluded from `EventBus._log` (while still dispatched live; `audio.chunk` stays excluded from default UI WS/SSE streams and active deltas stay in `snapshot()`). `TrackRole` (`ambient` | `query`) keeps private PTT queries out of disk WAVs, transcripts, and `SpeakerRegistry`, flushing on `audio.eos` (including persistent WS JSON `{"type":"eos"}`) directly into `user.input(modality="voice")`.
+- **Preemptible `media.out` & Single Playback Authority**: Utterance-level `media.out` control events (`action="play"|"stop"`, `channel`, `priority`, `replace_key`, `interrupt`, `ttl_sec`, `reply_to`) prevent TTS backlog structurally; Web UI audio playback defaults **OFF (muted)** so host loopback capture cannot feed back into ASR.
+- **Explicit subscriptions & uniform gating (`GatePolicy`)**: `subscribes = ()` matches nothing; wildcard requires explicit `("*",)`. Every `Processor` runs through built-in `cooldown_ms`, `min_chars` (scoped strictly to `transcript.*`), `predicate`, and `single_flight` coalescing so slow LLM/agent plugins never pile up queues.
+- **Local = C/S, strict session lookup & live composition**: Defaults to `127.0.0.1:8765` (switch to a remote Sidear host with zero core forks). Unknown `session_id` strictly returns HTTP `404` / WS close `4404` (`ValueError` in `McpBridge`); `SessionManager` owns attached `SidearRuntime` lifecycles and `SidearRuntime` supports live `attach_*` / `detach_*` plugin composition.
+- **Track-isolated speakers with retroactive merge/unmerge**: Speakers on `ambient` tracks start track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`) with a unified 8-color palette and can be renamed, merged, or unmerged (`merge_into: ""`) via `speaker.updated`, retroactively updating all subtitle history.
 
-See [design/architecture.md](design/architecture.md) for the full specification and sequence diagram.
+See [design/architecture.md](design/architecture.md) for the single-path kernel specification and [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, and verified platform constraints.
 
 ---
 
@@ -60,17 +61,17 @@ See [design/architecture.md](design/architecture.md) for the full specification 
 
 ---
 
-## v0 Scope vs. Roadmap Plugins
+## Current Scope (v0 + L0) vs. Roadmap (L1–L3)
 
-Sidear intentionally keeps **v0** focused on a clean, frozen single-path spine before adding domain-heavy plugins.
+Sidear builds strictly bottom-up: **v0 + L0** locks the minimal single-path kernel, interactive `user.input`, `TrackRole` privacy boundary, progressive `MediaStore`, and HTTP/MCP parity before layering OS audio I/O (L1), universal cognition + TTS (L2), and thin scenario presets (L3).
 
-| Layer | Implemented in v0 | Roadmap (Post-v0 Plugins — zero core changes) |
+| Layer | Implemented Now (v0 + L0) | Roadmap (L1–L3 — zero core forks) |
 |---|---|---|
-| **Core** | `AudioRingBuffer` (memory-only default + opt-in WAV), `EventBus` (ephemeral `audio.chunk`, explicit `("*",)` wildcard, bounded UI streams, atomic `seq`) + `GatePolicy`, `SessionContext` + `SpeakerRegistry` + `SessionManager`, symmetric `Source` / `Processor` / `Sink` ABCs, `SidearRuntime` | Multi-session persistence & plugin manifest loader |
-| **External Transports** | `server.py` (FastAPI HTTP/SSE/WS, strict `404`/`4404` session lookup), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 6 session tools) | Authenticated multi-tenant remote gateway |
-| **Sources** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}` + `audio.eos` on disconnect) | `LiveCaptureSource` (macOS ScreenCaptureKit / CoreAudio Tap, Windows WASAPI Loopback, Linux PipeWire) |
-| **Processors** | `DeepSeekASRProcessor` (BYO DeepSeek ASR API, per-track RMS VAD & concurrent per-track flush on `audio.eos`), `MockASRProcessor` (offline deterministic ASR) | Diarization-native `ASRProcessor` (Soniox, Paraformer, Deepgram), `LLMProcessor` packs (jargon cards, notes, rubric), `AgentProcessor` (managed read-only sandbox), `TTSProcessor`, `AudioLLMProcessor` |
-| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC) + lean **Preact + TypeScript + Vite Web Sink** (`web/`, <1,000 LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, collapsible Companion Rail) | `AudioOutSink` (independent commentary channel), `ArchiveSink` (Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)), optional desktop floating overlay |
+| **Core** | `AudioRingBuffer` (memory-only default, per-track `TrackRole` & `sample_rate`, private `query` skips WAV), progressive memory-only `MediaStore`, `EventBus` (9 canonical events, `_log` excludes `audio.chunk`/`transcript.delta`, explicit `("*",)` wildcard, bounded UI streams, atomic `seq`) + `GatePolicy`, `SessionContext` (`inputs`, `t_session`, `Card.reply_to`, `MediaOut`) + `SpeakerRegistry` + `SessionManager` (runtime ownership), live attach/detach `SidearRuntime` | Thin declarative preset loader outside `core/` |
+| **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, persistent `?role=` WS; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools) | Authenticated remote gateway (external proxy) |
+| **Sources** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`) | Native host thin sidecar `sidear-io` (L1: Windows WASAPI process-excluded loopback + `WH_KEYBOARD_LL` global PTT + interruptible playback; later macOS `CATapDescription` & Linux PipeWire) |
+| **Processors** | `DeepSeekASRProcessor` (BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` (offline deterministic ASR + `query` support) | L1: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); L2: 1 composable streaming `LLMProcessor`, managed read-only `AgentProcessor` (`codex`/`agy`), streaming `TTSBackend`; L3: specialist `AudioLLMProcessor` |
+| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC) + lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, preemptible `media.out` ticker with Web Audio muted by default) | `AudioOutSink` (in-process/sidecar interruptible audio), opt-in `JsonlArchiveSink` + `/export?format=md\|json` (Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
 
 ---
 
@@ -134,32 +135,39 @@ cd web && npm run dev
 ```bash
 uv run --frozen ruff check .
 uv run --frozen pytest
-cd web && npm run typecheck && npm run build
+cd web && npm run typecheck && npm test && npm run build
 ```
 
 ---
 
 ## Wire Contract (HTTP / SSE / WebSocket / MCP)
 
-Default local endpoint: `http://127.0.0.1:8765`. In v0, unknown `session_id` returns **HTTP `404`** on REST/SSE endpoints and closes WebSockets with code **`4404`**.
+Default local endpoint: `http://127.0.0.1:8765`. Unknown `session_id` returns **HTTP `404`** on REST/SSE endpoints and closes WebSockets with code **`4404`**.
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/health` | Health & version check |
-| `GET /api/sessions/{session_id}/snapshot` | Frozen snapshot: `{session_id, last_seq, speakers, segments, states, cards}` (expired TTL cards pruned) |
+| `GET / POST /api/sessions`, `DELETE /api/sessions/{session_id}` | List, create (`201`, `409` on duplicate), or close & remove a managed session (stopping its attached runtime) |
+| `GET /api/sessions/{session_id}/snapshot` | Frozen snapshot: `{session_id, last_seq, speakers, segments, states, cards, inputs}` (expired TTL cards pruned) |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | Real-time semantic JSON event stream (`audio.chunk` excluded by default) |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE fallback event stream (`text/event-stream`, `audio.chunk` excluded by default) |
-| `WS /ws/sessions/{session_id}/audio/{track}` | Binary PCM16LE 16 kHz mono audio ingest (`mic`, `sys`, `file`, etc.; emits `audio.eos` on disconnect) |
+| `WS /ws/sessions/{session_id}/audio/{track}?role=ambient\|query` | Persistent binary PCM16LE audio ingest (`1008` invalid role, `1003` invalid text; JSON `{"type":"eos"}` flushes without closing WS; disconnect emits `audio.eos` when unread bytes exist) |
+| `POST /api/sessions/{session_id}/inputs` | Submit interactive operator text/voice prompt `{text, modality?, target?, reply_to?}` -> emits `user.input` |
+| `POST /api/sessions/{session_id}/state/{namespace}` | Patch or replace rolling state `{patch, mode?, source?}` -> emits `state.patch` |
+| `PUT / DELETE /api/sessions/{session_id}/context/{name}` | Attach/update (`{content}`) or remove a session context document (resume, JD, slides, playbook) |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | Rename, set/clear `role`, set `color`, or merge/unmerge (`merge_into`) -> emits `speaker.updated` |
-| `POST /api/sessions/{session_id}/cards` | Push or upsert (with optional `card_id`) a transient companion card -> emits `card.emit` |
-| `POST /mcp` (Streamable HTTP via `sidear serve`, or `sidear mcp` stdio) | `McpBridge` Live MCP tools: `session_get_transcript`, `session_get_speakers`, `session_get_state`, `session_get_context`, `session_patch_state`, `session_emit_card` |
+| `POST /api/sessions/{session_id}/cards` | Push or upsert (optional `card_id`, `reply_to`) a transient companion card -> emits `card.emit` |
+| `GET /api/sessions/{session_id}/media/{media_id}` | Progressive audio stream from memory-only `MediaStore` (`Cache-Control: no-store`, `X-Sidear-Channel`, optional `X-Sidear-Sample-Rate`) |
+| `POST /api/sessions/{session_id}/media/stop` | Cancel active `MediaStore` streams & emit barge-in `media.out(action="stop")` (`{channel?, media_id?}`) |
+| `POST /mcp` (Streamable HTTP via `sidear serve`, or `sidear mcp` stdio) | `McpBridge` 9 Live MCP tools: `session_get_transcript` (`since_seq`, `query`), `session_get_speakers`, `session_get_state`, `session_get_context`, `session_get_inputs`, `session_patch_state`, `session_emit_card` (`reply_to`), `session_update_speaker`, `session_emit_media` |
 
 ---
 
 ## Privacy & Security Defaults
 
-- **Memory-only raw audio by default**: `AudioRingBuffer` discards audio on session close; raw WAV recording to disk is strictly opt-in (`--record`).
-- **Read-only agent sandbox**: Live spoken audio is untrusted input. External CLI agents (`agy`, `codex`) bridged via `McpBridge` must run in a read-only sandbox to prevent prompt injection from modifying local files or running destructive commands.
+- **Memory-only audio & private `query` tracks by default**: `AudioRingBuffer` and `MediaStore` discard all audio on session close; `--record` disk WAV recording is strictly opt-in and skips `TrackRole.QUERY` (private PTT) tracks by default.
+- **Single Playback Authority**: Web UI `media.out` audio playback defaults **OFF (muted)** to prevent accidental `TTS -> system loopback -> ASR` feedback loops when a host loopback capture sidecar is active.
+- **Read-only agent sandbox**: Live spoken audio is untrusted input. External CLI agents (`agy`, `codex`) bridged via `McpBridge` must run in a read-only sandbox with a strict tool allowlist to prevent prompt injection from modifying local files or running destructive commands.
 - **Localhost binding by default**: Binds to `127.0.0.1` unless explicitly configured otherwise.
 
 Read [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting process.
@@ -169,6 +177,7 @@ Read [SECURITY.md](SECURITY.md) for the full threat model and vulnerability repo
 ## Documentation & License
 
 - [design/architecture.md](design/architecture.md) — Root single-path architecture design and event schemas
+- [design/v1-foundation.md](design/v1-foundation.md) — v1 foundation blueprint: 8×7 building blocks, L0→L3 roadmap, invariants & verified platform constraints
 - [AGENTS.md](AGENTS.md) — Core invariants and repository map for developers & coding agents
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines and verification gates
 - [SECURITY.md](SECURITY.md) — Audio privacy, read-only agent sandbox policy, and vulnerability reporting

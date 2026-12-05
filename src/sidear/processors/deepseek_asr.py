@@ -15,9 +15,9 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from sidear.core.audio_buffer import SAMPLE_RATE, pcm16_to_wav_bytes
+from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_to_wav_bytes
 from sidear.core.base import Processor
-from sidear.core.models import Event, EventType, GatePolicy
+from sidear.core.models import AudioRef, Event, EventType, GatePolicy, TrackRole
 from sidear.core.session import SessionContext
 
 logger = logging.getLogger(__name__)
@@ -47,10 +47,13 @@ class _TrackUtteranceState:
     """Per-track speech accumulation, delta task, and serialized finalization tail."""
 
     track: str
+    role: TrackRole = TrackRole.AMBIENT
     buf: bytearray = field(default_factory=bytearray)
     seg_id: str = ""
     t_start: float = 0.0
     t_end: float = 0.0
+    start_byte: int | None = None
+    end_byte: int | None = None
     speech_ms: float = 0.0
     trailing_silence_ms: float = 0.0
     last_delta_ms: float = 0.0
@@ -61,6 +64,8 @@ class _TrackUtteranceState:
         self.buf.clear()
         self.seg_id = ""
         self.t_start = self.t_end = self.speech_ms = self.trailing_silence_ms = 0.0
+        self.start_byte = None
+        self.end_byte = None
         self.last_delta_ms = 0.0
 
 
@@ -145,12 +150,22 @@ class DeepSeekASRProcessor(Processor):
             self._cancel_delta(state)
             state.reset()
 
+    @staticmethod
+    def _resolve_role(ctx: SessionContext, track: str, event: Event) -> TrackRole:
+        raw = event.payload.get("role")
+        if raw is not None:
+            with contextlib.suppress(ValueError):
+                return TrackRole(raw)
+        return ctx.audio.track_role(track)
+
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
         if not track:
             return
+        role = self._resolve_role(ctx, track, event)
         if event.type == EventType.AUDIO_EOS:
             if (state := self._tracks.get(track)) is not None:
+                state.role = role
                 self._flush_or_drop(ctx, state)
             return
 
@@ -165,14 +180,22 @@ class DeepSeekASRProcessor(Processor):
         if not pcm:
             return
 
-        bps = ctx.audio.bytes_per_second
+        parsed_ref: AudioRef | None = None
+        with contextlib.suppress(ValueError):
+            parsed_ref = AudioRef.parse(audio_ref)
+
+        sample_rate = ctx.audio.track_sample_rate(track)
+        bps = sample_rate * SAMPLE_WIDTH
         chunk_ms = (len(pcm) / bps) * 1000.0
         t_start = float(event.payload.get("t_start", 0.0))
         t_end = float(event.payload.get("t_end", t_start + chunk_ms / 1000.0))
         is_speech = pcm16_rms(pcm) >= self.vad_rms_threshold
+        is_query = role == TrackRole.QUERY
         state = self._tracks.get(track)
         if state is None:
-            state = self._tracks[track] = _TrackUtteranceState(track=track)
+            state = self._tracks[track] = _TrackUtteranceState(track=track, role=role)
+        else:
+            state.role = role
 
         if not state.buf:
             if not is_speech:
@@ -184,12 +207,26 @@ class DeepSeekASRProcessor(Processor):
             state.buf.extend(pcm)
             state.speech_ms += chunk_ms
             state.trailing_silence_ms = 0.0
+            if parsed_ref is not None:
+                if state.start_byte is None:
+                    state.start_byte = parsed_ref.start_byte
+                state.end_byte = parsed_ref.end_byte
         else:
             state.trailing_silence_ms += chunk_ms
-            if state.trailing_silence_ms <= self.silence_ms + chunk_ms:
+            if is_query or state.trailing_silence_ms <= self.silence_ms + chunk_ms:
                 state.buf.extend(pcm)
+                if parsed_ref is not None:
+                    if state.start_byte is None:
+                        state.start_byte = parsed_ref.start_byte
+                    state.end_byte = parsed_ref.end_byte
 
         total_ms = (len(state.buf) / bps) * 1000.0
+        if is_query:
+            # Query (PTT) tracks never silence-split or emit deltas; keep safety cap only.
+            if total_ms >= self.max_utterance_ms:
+                self._flush_or_drop(ctx, state)
+            return
+
         if state.trailing_silence_ms >= self.silence_ms:
             self._flush_or_drop(ctx, state)
             return
@@ -214,6 +251,8 @@ class DeepSeekASRProcessor(Processor):
                 bytes(state.buf),
                 state.t_start,
                 state.t_end,
+                role=role,
+                sample_rate=sample_rate,
                 wait_for=state.last_finalize_task,
                 stale_check=lambda: state.seg_id != seg_id,
             )
@@ -246,11 +285,21 @@ class DeepSeekASRProcessor(Processor):
     ) -> None:
         """Snapshot track audio and chain per-track serialized finalization off ``on_event``."""
         self._cancel_delta(state)
-        pcm, track, seg_id = bytes(state.buf), state.track, state.seg_id
-        t_start, t_end, bps = state.t_start, state.t_end, ctx.audio.bytes_per_second
+        pcm, track, seg_id, role = bytes(state.buf), state.track, state.seg_id, state.role
+        t_start, t_end = state.t_start, state.t_end
+        sample_rate = ctx.audio.track_sample_rate(track)
+        bps = sample_rate * SAMPLE_WIDTH
+        uttr_audio_ref = (
+            AudioRef(track=track, start_byte=state.start_byte, end_byte=state.end_byte).format()
+            if state.start_byte is not None and state.end_byte is not None
+            else None
+        )
 
+        is_query = role == TrackRole.QUERY
         overlap_ms = min(max(0, self.overlap_ms), self.max_utterance_ms // 2)
-        overlap_bytes = int((overlap_ms / 1000.0) * bps) & ~1 if carry_overlap else 0
+        overlap_bytes = (
+            int((overlap_ms / 1000.0) * bps) & ~1 if (carry_overlap and not is_query) else 0
+        )
         overlap_pcm = pcm[-overlap_bytes:] if 0 < overlap_bytes < len(pcm) else b""
 
         state.reset()
@@ -262,8 +311,17 @@ class DeepSeekASRProcessor(Processor):
             state.speech_ms = overlap_sec * 1000.0
 
         task = self._spawn_asr(
-            ctx, EventType.TRANSCRIPT_FINAL, track, seg_id, pcm,
-            t_start, t_end, wait_for=state.last_finalize_task,
+            ctx,
+            EventType.USER_INPUT if is_query else EventType.TRANSCRIPT_FINAL,
+            track,
+            seg_id,
+            pcm,
+            t_start,
+            t_end,
+            role=role,
+            audio_ref=uttr_audio_ref,
+            sample_rate=sample_rate,
+            wait_for=state.last_finalize_task,
         )
         state.last_finalize_task = task
 
@@ -283,6 +341,9 @@ class DeepSeekASRProcessor(Processor):
         t_start: float,
         t_end: float,
         *,
+        role: TrackRole = TrackRole.AMBIENT,
+        audio_ref: str | None = None,
+        sample_rate: int = SAMPLE_RATE,
         wait_for: asyncio.Task[None] | None = None,
         stale_check: Callable[[], bool] | None = None,
     ) -> asyncio.Task[None]:
@@ -292,8 +353,16 @@ class DeepSeekASRProcessor(Processor):
             if stale_check is not None and stale_check():
                 return
             try:
-                text = await self._transcribe_pcm(pcm, track, sample_rate=ctx.audio.sample_rate)
+                text = await self._transcribe_pcm(pcm, track, sample_rate=sample_rate)
                 if not text or (stale_check is not None and stale_check()):
+                    return
+                if role == TrackRole.QUERY:
+                    await ctx.emit_user_input(
+                        text=text,
+                        modality="voice",
+                        audio_ref=audio_ref,
+                        source=self.id,
+                    )
                     return
                 speaker_id = (
                     self.speaker_resolver(pcm, track)

@@ -16,6 +16,9 @@ logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[Event], Awaitable[None]]
 
+_TRANSCRIPT_EVENTS = frozenset({EventType.TRANSCRIPT_DELTA, EventType.TRANSCRIPT_FINAL})
+_EPHEMERAL_EVENTS = frozenset({EventType.AUDIO_CHUNK, EventType.TRANSCRIPT_DELTA})
+
 
 class GateRunner:
     """Executes an async event handler under a GatePolicy.
@@ -82,6 +85,7 @@ class GateRunner:
     def _passes_filters(self, event: Event) -> bool:
         if (
             self.policy.min_chars > 0
+            and event.type in _TRANSCRIPT_EVENTS
             and len(str(event.payload.get("text", "")).strip()) < self.policy.min_chars
         ):
             return False
@@ -268,7 +272,7 @@ class EventBus:
                 return event
 
         self._seq = next_seq
-        if event.type != EventType.AUDIO_CHUNK:
+        if event.type not in _EPHEMERAL_EVENTS:
             self._log.append(event)
             if len(self._log) > self._max_log:
                 del self._log[: len(self._log) - self._max_log]

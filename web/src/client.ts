@@ -1,6 +1,13 @@
-import type { SessionSnapshot, SidearEvent, SidearStore, SpeakerUpdateRequest } from './store.ts';
+import {
+  LIVE_EVENT_TYPES,
+  type MediaStopRequest,
+  type SessionSnapshot,
+  type SidearEvent,
+  type SidearStore,
+  type SpeakerUpdateRequest,
+  type UserInputRequest,
+} from './store.ts';
 
-const SSE_EVENTS = ['transcript.delta', 'transcript.final', 'speaker.updated', 'state.patch', 'card.emit', 'media.out'];
 export type SinkConfig = { apiBase: string; sessionId: string; apiError?: string };
 
 const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
@@ -79,17 +86,44 @@ export class SidearClient {
     this.timer = this.abort = this.ws = this.sse = undefined;
   }
 
-  // Returns void intentionally: ordered WS/SSE delivers speaker.updated so lastSeq never skips ahead.
-  async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
+  mediaUrl(mediaId: string): string {
     if (this.config.apiError) throw new Error(this.config.apiError);
-    const res = await fetch(this.url(`/speakers/${encodeURIComponent(speakerId)}`), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    return this.url(`/media/${encodeURIComponent(mediaId)}`);
+  }
+
+  private async postJson(path: string, body: unknown, action: string): Promise<void> {
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    const res = await fetch(this.url(path), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => null)) as { detail?: unknown; message?: unknown } | null;
       const reason = formatErrorDetail(err?.detail) ?? formatErrorDetail(err?.message) ?? `HTTP ${res.status}`;
-      throw new Error(`Could not update speaker (${reason})`);
+      throw new Error(`Could not ${action} (${reason})`);
     }
+  }
+
+  // Mutations return void intentionally: ordered WS/SSE delivers state updates so lastSeq never skips ahead.
+  async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
+    await this.postJson(`/speakers/${encodeURIComponent(speakerId)}`, payload, 'update speaker');
+  }
+
+  async sendUserInput(text: string, opts?: Omit<UserInputRequest, 'text'>): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error('Input text is required.');
+    const body: UserInputRequest = { text: trimmed, modality: opts?.modality ?? 'text' };
+    if (opts?.target) body.target = opts.target;
+    if (opts?.reply_to) body.reply_to = opts.reply_to;
+    await this.postJson('/inputs', body, 'send input');
+  }
+
+  async stopMedia(opts?: MediaStopRequest): Promise<void> {
+    const body: { channel?: string; media_id?: string } = {};
+    if (opts?.channel) body.channel = opts.channel;
+    if (opts?.media_id) body.media_id = opts.media_id;
+    await this.postJson('/media/stop', body, 'stop media');
   }
 
   private async connect(): Promise<void> {
@@ -157,7 +191,7 @@ export class SidearClient {
       this.store.setTransport('sse', 'Live via SSE fallback');
     };
     src.onmessage = onMsg;
-    for (const t of SSE_EVENTS) src.addEventListener(t, onMsg as EventListener);
+    for (const t of LIVE_EVENT_TYPES) src.addEventListener(t, onMsg as EventListener);
     src.onerror = () => gen === this.gen && this.retry('Event stream interrupted');
   }
 

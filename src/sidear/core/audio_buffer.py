@@ -9,7 +9,7 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sidear.core.models import AudioRef
+from sidear.core.models import AudioRef, TrackRole
 
 SAMPLE_RATE = 16_000
 CHANNELS = 1
@@ -45,15 +45,20 @@ class _TrackState:
     buf: bytearray = field(default_factory=bytearray)
     base_offset: int = 0
     total_bytes: int = 0
+    role: TrackRole = TrackRole.AMBIENT
+    sample_rate: int = SAMPLE_RATE
+    bytes_per_second: int = BYTES_PER_SECOND
+    max_bytes: int = SAMPLE_WIDTH
     wav_writer: wave.Wave_write | None = None
     record_path: Path | None = None
 
 
 class AudioRingBuffer:
-    """In-memory ring buffer for 16 kHz mono PCM16LE frames addressed by AudioRef.
+    """In-memory ring buffer for mono PCM16LE frames addressed by AudioRef.
 
     Privacy-first default: keeps audio strictly in memory and clears buffers on
-    ``close()``. Pass ``record_dir`` to opt into persisting per-track raw WAV files.
+    ``close()``. Pass ``record_dir`` to opt into persisting per-track raw WAV files
+    (tracks with ``TrackRole.QUERY`` skip disk recording by default).
     """
 
     def __init__(
@@ -62,20 +67,30 @@ class AudioRingBuffer:
         max_seconds: float = 300.0,
         record_dir: Path | None = None,
         sample_rate: int = SAMPLE_RATE,
+        record_query_tracks: bool = False,
     ) -> None:
         if max_seconds <= 0:
             raise ValueError("max_seconds must be positive")
         if sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
+        self.max_seconds = max_seconds
         self.sample_rate = sample_rate
         self.bytes_per_second = sample_rate * CHANNELS * SAMPLE_WIDTH
         self.max_bytes = max(SAMPLE_WIDTH, int(max_seconds * self.bytes_per_second) & ~1)
         self.record_dir = Path(record_dir) if record_dir is not None else None
+        self.record_query_tracks = record_query_tracks
         self._tracks: dict[str, _TrackState] = {}
         self._exit_stack = contextlib.ExitStack()
         self._closed = False
 
-    def append(self, track: str, pcm: bytes) -> tuple[str, float, float]:
+    def append(
+        self,
+        track: str,
+        pcm: bytes,
+        *,
+        role: TrackRole | str = TrackRole.AMBIENT,
+        sample_rate: int | None = None,
+    ) -> tuple[str, float, float]:
         """Append PCM16LE mono frames to ``track`` and return ``(audio_ref, t_start, t_end)``."""
         if self._closed:
             raise RuntimeError("AudioRingBuffer is closed")
@@ -83,20 +98,42 @@ class AudioRingBuffer:
             raise ValueError("track must be non-empty")
         if len(pcm) % SAMPLE_WIDTH != 0:
             raise ValueError(f"PCM16LE chunk length must be even, got {len(pcm)} bytes")
+        if sample_rate is not None and sample_rate <= 0:
+            raise ValueError("sample_rate must be positive")
 
+        resolved_role = TrackRole(role)
         state = self._tracks.get(track)
         if state is None:
-            state = _TrackState()
+            track_sr = self.sample_rate if sample_rate is None else sample_rate
+            track_bps = track_sr * CHANNELS * SAMPLE_WIDTH
+            track_max_bytes = max(SAMPLE_WIDTH, int(self.max_seconds * track_bps) & ~1)
+            state = _TrackState(
+                role=resolved_role,
+                sample_rate=track_sr,
+                bytes_per_second=track_bps,
+                max_bytes=track_max_bytes,
+            )
             self._tracks[track] = state
+        else:
+            if resolved_role != state.role:
+                raise ValueError(
+                    f"Track {track!r} role mismatch: expected {state.role.value!r}, "
+                    f"got {resolved_role.value!r}"
+                )
+            if sample_rate is not None and sample_rate != state.sample_rate:
+                raise ValueError(
+                    f"Track {track!r} sample_rate mismatch: expected {state.sample_rate}, "
+                    f"got {sample_rate}"
+                )
 
         start_byte = state.total_bytes
         end_byte = start_byte + len(pcm)
-        t_start = start_byte / self.bytes_per_second
-        t_end = end_byte / self.bytes_per_second
+        t_start = start_byte / state.bytes_per_second
+        t_end = end_byte / state.bytes_per_second
 
         if pcm:
             state.buf.extend(pcm)
-            overflow = len(state.buf) - self.max_bytes
+            overflow = len(state.buf) - state.max_bytes
             if overflow > 0:
                 # Keep sample alignment when evicting oldest bytes.
                 overflow += overflow % SAMPLE_WIDTH
@@ -104,7 +141,9 @@ class AudioRingBuffer:
                 state.base_offset += overflow
             state.total_bytes = end_byte
 
-            if self.record_dir is not None:
+            if self.record_dir is not None and (
+                state.role != TrackRole.QUERY or self.record_query_tracks
+            ):
                 self._write_record(track, state, pcm)
 
         ref = AudioRef(track=track, start_byte=start_byte, end_byte=end_byte).format()
@@ -118,7 +157,7 @@ class AudioRingBuffer:
             writer = self._exit_stack.enter_context(wave.open(str(path), "wb"))  # noqa: SIM115
             writer.setnchannels(CHANNELS)
             writer.setsampwidth(SAMPLE_WIDTH)
-            writer.setframerate(self.sample_rate)
+            writer.setframerate(state.sample_rate)
             state.wav_writer = writer
             state.record_path = path
         state.wav_writer.writeframes(pcm)
@@ -142,8 +181,20 @@ class AudioRingBuffer:
         return bytes(state.buf[rel_start:rel_end])
 
     def read_wav_bytes(self, audio_ref: str | AudioRef) -> bytes:
-        """Return ``audio_ref`` wrapped in an in-memory 16 kHz mono WAV container."""
-        return pcm16_to_wav_bytes(self.read_pcm(audio_ref), sample_rate=self.sample_rate)
+        """Return ``audio_ref`` wrapped in an in-memory mono WAV container."""
+        ref = AudioRef.parse(audio_ref)
+        pcm = self.read_pcm(ref)
+        return pcm16_to_wav_bytes(pcm, sample_rate=self._tracks[ref.track].sample_rate)
+
+    def track_role(self, track: str) -> TrackRole:
+        """Return the ``TrackRole`` for ``track`` (defaults to ``TrackRole.AMBIENT``)."""
+        state = self._tracks.get(track)
+        return state.role if state is not None else TrackRole.AMBIENT
+
+    def track_sample_rate(self, track: str) -> int:
+        """Return the sample rate in Hz for ``track`` (defaults to buffer ``sample_rate``)."""
+        state = self._tracks.get(track)
+        return state.sample_rate if state is not None else self.sample_rate
 
     def tracks(self) -> list[str]:
         return list(self._tracks)

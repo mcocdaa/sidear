@@ -19,6 +19,8 @@ from typing import Any
 import httpx
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from sidear.cli import (
     _managed_runtime,
@@ -38,6 +40,7 @@ from sidear.core import (
     SessionContext,
     SessionManager,
     SidearRuntime,
+    TrackRole,
 )
 from sidear.mcp_bridge import McpBridge
 from sidear.processors import (
@@ -747,8 +750,11 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
         "session_get_speakers",
         "session_get_state",
         "session_get_context",
+        "session_get_inputs",
         "session_patch_state",
         "session_emit_card",
+        "session_update_speaker",
+        "session_emit_media",
     }
 
     # Strict session lookup: unknown session raises ValueError listing active sessions
@@ -1524,9 +1530,9 @@ async def test_cli_uvicorn_replay_no_hold_delivers_all_trailing_events_to_sse(
             server.should_exit = True
             await asyncio.wait_for(serve_task, timeout=3.0)
 
-    expected_types = [ev.type.value for ev in runtime.ctx.bus.history()]
-    assert expected_types == ["transcript.delta", "audio.eos", "transcript.final"]
-    assert received_types == expected_types
+    history_types = [ev.type.value for ev in runtime.ctx.bus.history()]
+    assert history_types == ["audio.eos", "transcript.final"]
+    assert received_types == ["transcript.delta", "audio.eos", "transcript.final"]
 
 
 async def test_cli_uvicorn_idle_sse_shutdown_fast_without_warnings(
@@ -1708,3 +1714,430 @@ async def test_cli_subtitle_sink_never_renders_late_delta_after_final() -> None:
     assert "Finalized sentence." in out
     assert "Late ghost delta" not in out
     assert "..." not in out
+
+
+# ---------------------------------------------------------------------------
+# 5. L0 Edge / Transport / Plugin Wiring Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ws_persistent_ptt_query_role_privacy_eos_and_1003(tmp_path: Path) -> None:
+    rec_dir = tmp_path / "rec"
+    manager = SessionManager(record_dir=rec_dir)
+    ctx = manager.create("ptt-sess")
+    asr = MockASRProcessor(
+        phrases=("What is KV cache?", "Summarize the last decision."),
+        chunks_per_utterance=2,
+        emit_deltas=True,
+    )
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    # Test invalid role rejected pre-upgrade with 1008 + unrecognized text closes 1003 with 0 EOS
+    with TestClient(app) as client:
+        with (
+            pytest.raises(WebSocketDisconnect) as bad_role,
+            client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=bogus"),
+        ):
+            pass
+        assert bad_role.value.code == 1008
+
+        for bad_text in ('{"type": "ping"}', "not json"):
+            with client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=query") as ws:
+                ws.send_text(bad_text)
+                with pytest.raises(WebSocketDisconnect) as exc_1003:
+                    ws.receive_text()
+                assert exc_1003.value.code == 1003
+        assert [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS] == []
+
+    # Full persistent PTT multi-utterance session over a single open WebSocket
+    pcm_chunk = _tone_pcm(0.25)  # 8,000 bytes
+    with TestClient(app) as client:
+        # Wire MockASRProcessor inside the TestClient's active event loop
+        rt = SidearRuntime(ctx).add_processor(asr)
+        client.portal.call(rt.start)
+        try:
+            with client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=query") as ws:
+                # Utterance 1: 3 chunks (> chunks_per_utterance=2) + stray odd byte before EOS
+                ws.send_bytes(pcm_chunk)
+                ws.send_bytes(pcm_chunk)
+                ws.send_bytes(pcm_chunk + b"\xaa")
+                client.portal.call(ctx.bus.drain)
+                # Still held: zero transcripts, zero speakers, zero user.input yet
+                assert ctx.segments == []
+                assert ctx.speakers.all_profiles() == {}
+                assert ctx.inputs == []
+
+                ws.send_text('{"type": "eos"}')
+                client.portal.call(ctx.bus.drain)
+                assert len(ctx.inputs) == 1
+                assert ctx.inputs[0].text == "What is KV cache?"
+                assert ctx.inputs[0].modality == "voice"
+                assert ctx.inputs[0].audio_ref == f"ptt:0:{len(pcm_chunk) * 3}"
+
+                # Utterance 2 on the SAME open WS (carry was cleared cleanly at EOS)
+                ws.send_bytes(pcm_chunk)
+                ws.send_text('{"type": "eos"}')
+                client.portal.call(ctx.bus.drain)
+                assert len(ctx.inputs) == 2
+                assert ctx.inputs[1].text == "Summarize the last decision."
+                assert ctx.inputs[1].audio_ref == f"ptt:{len(pcm_chunk) * 3}:{len(pcm_chunk) * 4}"
+
+            # Clean close after {"type":"eos"} must NOT emit a spurious 3rd audio.eos
+            eos_events = [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS]
+            assert len(eos_events) == 2
+            assert all(ev.payload == {"track": "ptt", "role": "query"} for ev in eos_events)
+
+            # Privacy invariant: query track never wrote a WAV, transcript, or speaker
+            assert ctx.segments == []
+            assert ctx.speakers.all_profiles() == {}
+            assert ctx.audio.recording_path("ptt") is None
+            assert not (rec_dir / "ptt-sess" / "ptt.wav").exists()
+
+            # Role mismatch on existing query track closes cleanly with 1008
+            with client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=ambient") as ws_bad:
+                ws_bad.send_bytes(pcm_chunk)
+                with pytest.raises(WebSocketDisconnect) as mismatch_exc:
+                    ws_bad.receive_text()
+                assert mismatch_exc.value.code == 1008
+        finally:
+            client.portal.call(rt.stop)
+
+
+async def test_deepseek_asr_query_role_pause_tolerant_eos_only_and_private() -> None:
+    asr_calls: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asr_calls.append(_extract_wav_from_multipart(request.content))
+        idx = len(asr_calls)
+        return httpx.Response(200, json={"request_id": f"q-{idx}", "text": f"query {idx}"})
+
+    def _forbidden_resolver(_pcm: bytes, _track: str) -> str:
+        raise AssertionError("speaker_resolver must never run on TrackRole.QUERY")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = SessionContext("ds-query")
+        asr = DeepSeekASRProcessor(
+            api_key="test-key",
+            vad_rms_threshold=350.0,
+            silence_ms=400,
+            min_speech_ms=300,
+            max_utterance_ms=2_500,
+            emit_deltas=True,
+            speaker_resolver=_forbidden_resolver,
+            http_client=client,
+        )
+        asr.delta_interval_ms = 300
+        rt = SidearRuntime(ctx).add_processor(asr)
+        await rt.start()
+        try:
+            # Speech (0.4s) + pause (0.8s > silence_ms=0.4s) + speech (0.4s) while PTT held
+            await ctx.push_audio("ptt", _tone_pcm(0.4), role=TrackRole.QUERY)
+            await ctx.push_audio("ptt", _silence_pcm(0.8), role=TrackRole.QUERY)
+            await ctx.push_audio("ptt", _tone_pcm(0.4), role=TrackRole.QUERY)
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            # No silence-split and no delta calls while PTT is still held
+            assert len(asr_calls) == 0
+            assert ctx.segments == []
+            assert ctx.speakers.all_profiles() == {}
+            assert ctx.inputs == []
+
+            # Releasing PTT emits audio.eos -> single ASR call -> user.input(modality="voice")
+            await ctx.end_track("ptt")
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+            assert len(asr_calls) == 1
+            assert len(ctx.inputs) == 1
+            assert ctx.inputs[0].text == "query 1"
+            assert ctx.inputs[0].modality == "voice"
+            assert ctx.inputs[0].audio_ref == f"ptt:0:{len(_tone_pcm(1.6))}"
+            assert ctx.segments == []
+            assert ctx.speakers.all_profiles() == {}
+
+            # Exceeding max_utterance_ms (2.5s) safety cap flushes as user.input, never transcript
+            await ctx.push_audio("ptt", _tone_pcm(1.5), role=TrackRole.QUERY)
+            await ctx.push_audio("ptt", _tone_pcm(1.2), role=TrackRole.QUERY)
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+            assert len(asr_calls) == 2
+            assert [u.text for u in ctx.inputs] == ["query 1", "query 2"]
+            assert ctx.segments == []
+            assert ctx.speakers.all_profiles() == {}
+        finally:
+            await rt.stop()
+
+
+async def test_http_l0_endpoints_media_streaming_and_cli_runtime_ownership() -> None:
+    app, runtime = build_serve_app(
+        session_id="demo",
+        asr_mode="none",
+        enable_mcp=False,
+        enable_cli_sink=False,
+    )
+    sessions: SessionManager = app.state.sessions
+    assert sessions.get_runtime("demo") is runtime
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            # 1. Sessions CRUD
+            assert (await client.get("/api/sessions")).json() == {"sessions": ["demo"]}
+
+            c_auto = await client.post("/api/sessions", json={})
+            assert c_auto.status_code == 201
+            auto_id = c_auto.json()["session_id"]
+            assert auto_id and sessions.has(auto_id)
+
+            c_named = await client.post("/api/sessions", json={"session_id": "s2"})
+            assert c_named.status_code == 201
+            assert c_named.json() == {"session_id": "s2"}
+            dup_res = await client.post("/api/sessions", json={"session_id": "s2"})
+            assert dup_res.status_code == 409
+            blank_res = await client.post("/api/sessions", json={"session_id": "   "})
+            assert blank_res.status_code == 422
+
+            # 2. User inputs + Card reply_to
+            bad_inp = await client.post("/api/sessions/s2/inputs", json={"text": "   "})
+            assert bad_inp.status_code == 422
+            ghost_inp = await client.post("/api/sessions/ghost/inputs", json={"text": "hi"})
+            assert ghost_inp.status_code == 404
+
+            inp_res = await client.post(
+                "/api/sessions/s2/inputs",
+                json={
+                    "text": "Explain RAG",
+                    "modality": "text",
+                    "target": "qa",
+                    "reply_to": "seg_1",
+                },
+            )
+            assert inp_res.status_code == 200
+            inp_data = inp_res.json()
+            assert inp_data["seq"] == 1
+            assert inp_data["input"]["text"] == "Explain RAG"
+            assert inp_data["input"]["target"] == "qa"
+            assert inp_data["input"]["reply_to"] == "seg_1"
+            input_id = inp_data["input"]["input_id"]
+
+            card_res = await client.post(
+                "/api/sessions/s2/cards",
+                json={
+                    "plugin": "qa",
+                    "kind": "answer",
+                    "title": "RAG",
+                    "body": "Retrieval-Augmented Generation",
+                    "reply_to": input_id,
+                },
+            )
+            assert card_res.status_code == 200
+            assert card_res.json()["card"]["reply_to"] == input_id
+
+            # 3. State patch (merge & replace)
+            st1 = await client.post(
+                "/api/sessions/s2/state/notes",
+                json={"patch": {"topic": "RAG", "scores": {"a": 1}}, "mode": "merge"},
+            )
+            assert st1.status_code == 200
+            assert st1.json()["namespace"] == "notes"
+            assert st1.json()["state"] == {"topic": "RAG", "scores": {"a": 1}}
+
+            st2 = await client.post(
+                "/api/sessions/s2/state/notes",
+                json={"patch": {"scores": {"b": 2}}, "mode": "merge", "source": "client"},
+            )
+            assert st2.status_code == 200
+            assert st2.json()["state"] == {"topic": "RAG", "scores": {"a": 1, "b": 2}}
+
+            st3 = await client.post(
+                "/api/sessions/s2/state/notes",
+                json={"patch": {"fresh": True}, "mode": "replace"},
+            )
+            assert st3.status_code == 200
+            assert st3.json()["state"] == {"fresh": True}
+
+            # 4. Context docs PUT / DELETE
+            assert (
+                await client.put("/api/sessions/s2/context/%20%20", json={"content": "x"})
+            ).status_code == 422
+            put_res = await client.put(
+                "/api/sessions/s2/context/rubric",
+                json={"content": "Check systems design."},
+            )
+            assert put_res.status_code == 200
+            assert put_res.json() == {"name": "rubric", "chars": 21}
+
+            del_doc = await client.delete("/api/sessions/s2/context/rubric")
+            assert del_doc.status_code == 200
+            assert del_doc.json() == {"ok": True, "name": "rubric"}
+            assert (await client.delete("/api/sessions/s2/context/rubric")).status_code == 404
+
+            # 5. Progressive GET /media/{media_id} + POST /media/stop
+            assert (await client.get("/api/sessions/s2/media/missing")).status_code == 404
+
+            ctx_s2 = sessions.get("s2")
+            assert ctx_s2 is not None
+            writer = ctx_s2.media.open_stream(
+                "m-live", mime="audio/pcm", sample_rate=24_000, channel="reply"
+            )
+
+            async def _produce() -> None:
+                await asyncio.sleep(0.01)
+                writer.write(b"chunk-1-")
+                await asyncio.sleep(0.01)
+                writer.write(b"chunk-2")
+                writer.finish()
+
+            prod_task = asyncio.create_task(_produce())
+            media_resp = await client.get("/api/sessions/s2/media/m-live")
+            await prod_task
+            assert media_resp.status_code == 200
+            assert media_resp.headers["content-type"].startswith("audio/pcm")
+            assert media_resp.headers["cache-control"] == "no-store"
+            assert media_resp.headers["x-sidear-sample-rate"] == "24000"
+            assert media_resp.headers["x-sidear-channel"] == "reply"
+            assert media_resp.content == b"chunk-1-chunk-2"
+
+            w_sec = ctx_s2.media.open_stream("m-sec", mime="audio/wav", channel="secretary")
+            w_rep = ctx_s2.media.open_stream("m-rep", mime="audio/wav", channel="reply")
+            stop_sec = await client.post(
+                "/api/sessions/s2/media/stop", json={"channel": "secretary"}
+            )
+            assert stop_sec.status_code == 200
+            assert stop_sec.json()["ok"] is True
+            assert stop_sec.json()["media"]["action"] == "stop"
+            assert stop_sec.json()["media"]["channel"] == "secretary"
+            assert w_sec.cancelled is True
+            assert w_rep.cancelled is False
+
+            stop_all = await client.post("/api/sessions/s2/media/stop", json={})
+            assert stop_all.status_code == 200
+            assert stop_all.json()["media"]["channel"] == ""
+            assert w_rep.cancelled is True
+
+            # 6. DELETE /api/sessions/{session_id} stops attached runtime cleanly
+            del_demo = await client.delete("/api/sessions/demo")
+            assert del_demo.status_code == 200
+            assert del_demo.json() == {"ok": True, "session_id": "demo"}
+            assert runtime._closed is True
+            assert sessions.get_runtime("demo") is None
+            assert (await client.delete("/api/sessions/demo")).status_code == 404
+
+
+async def test_mcp_bridge_l0_tools_and_filters() -> None:
+    sessions = SessionManager()
+    ctx = sessions.create("l0-mcp")
+    bridge = McpBridge(sessions, default_session_id="l0-mcp")
+
+    ev1 = await ctx.emit_transcript(
+        seg_id="s1", track="sys", speaker_id="spk_1", text="Kubernetes pod scheduling", final=True
+    )
+    ev2 = await ctx.emit_transcript(
+        seg_id="s2", track="mic", speaker_id="spk_1", text="Envoy proxy latency", final=True
+    )
+    assert ev2.seq > ev1.seq
+
+    # session_get_transcript: since_seq & case-insensitive query
+    tr_since = _decode_tool_json(
+        await bridge.mcp.call_tool("session_get_transcript", {"since_seq": ev1.seq})
+    )
+    assert [s["seg_id"] for s in tr_since["segments"]] == ["s2"]
+
+    tr_query = _decode_tool_json(
+        await bridge.mcp.call_tool("session_get_transcript", {"query": "KUBERNETES"})
+    )
+    assert [s["seg_id"] for s in tr_query["segments"]] == ["s1"]
+
+    # session_get_inputs + session_emit_card(reply_to=...)
+    await ctx.emit_user_input(input_id="in-1", text="First question", modality="text")
+    await ctx.emit_user_input(input_id="in-2", text="Second voice ask", modality="voice")
+    inps = _decode_tool_json(await bridge.mcp.call_tool("session_get_inputs", {"limit": 1}))
+    assert inps["session_id"] == "l0-mcp"
+    assert inps["last_seq"] == ctx.bus.last_seq
+    assert inps["count"] == 1
+    assert [i["input_id"] for i in inps["inputs"]] == ["in-2"]
+
+    card = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_emit_card",
+            {"title": "Reply", "body": "Answer body", "reply_to": "in-2"},
+        )
+    )
+    assert card["card"]["reply_to"] == "in-2"
+
+    # session_update_speaker: rename, role, color, merge, unmerge
+    upd = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_update_speaker",
+            {
+                "speaker_id": "sys:spk_1",
+                "display_name": "Candidate",
+                "role": "Guest",
+                "color": "#10b981",
+            },
+        )
+    )
+    assert upd["ok"] is True
+    assert upd["speaker"]["name"] == "Candidate"
+    assert upd["speaker"]["role"] == "Guest"
+    assert upd["speaker"]["color"] == "#10b981"
+
+    merged = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_update_speaker",
+            {"speaker_id": "mic:spk_1", "merge_into": "sys:spk_1"},
+        )
+    )
+    assert merged["speaker"]["speaker_id"] == "sys:spk_1"
+    assert ctx.speakers.resolve("mic:spk_1") == "sys:spk_1"
+
+    unmerged = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_update_speaker",
+            {"speaker_id": "mic:spk_1", "merge_into": ""},
+        )
+    )
+    assert unmerged["speaker"]["speaker_id"] == "mic:spk_1"
+    assert unmerged["speaker"]["merged_into"] is None
+
+    # session_emit_media: play (with MediaStore auto-fill) & stop
+    w1 = ctx.media.open_stream("m1", mime="audio/pcm", sample_rate=24_000, channel="reply")
+    w2 = ctx.media.open_stream("m2", mime="audio/pcm", sample_rate=24_000, channel="secretary")
+    played = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_emit_media",
+            {
+                "media_id": "m1",
+                "text": "Spoken answer",
+                "channel": "reply",
+                "priority": 10,
+                "replace_key": "ans",
+                "interrupt": True,
+                "reply_to": "in-2",
+                "ttl_sec": 15.0,
+            },
+        )
+    )
+    assert played["ok"] is True
+    assert played["media"]["action"] == "play"
+    assert played["media"]["mime"] == "audio/pcm"
+    assert played["media"]["sample_rate"] == 24_000
+    assert played["media"]["reply_to"] == "in-2"
+    assert played["media"]["interrupt"] is True
+
+    stopped_one = _decode_tool_json(
+        await bridge.mcp.call_tool("session_emit_media", {"action": "stop", "media_id": "m1"})
+    )
+    assert stopped_one["media"]["action"] == "stop"
+    assert stopped_one["media"]["media_id"] == "m1"
+    assert w1.cancelled is True
+    assert w2.cancelled is False
+
+    stopped_all = _decode_tool_json(
+        await bridge.mcp.call_tool("session_emit_media", {"action": "stop", "channel": "*"})
+    )
+    assert stopped_all["media"]["action"] == "stop"
+    assert stopped_all["media"]["channel"] == ""
+    assert w2.cancelled is True
+    await sessions.close_all()

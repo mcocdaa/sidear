@@ -19,34 +19,35 @@ Sidear 是一个本地优先、可平滑切换远端 C/S 模式的 Python **实�
 
 ## 架构：单路径内核 + 外部传输层
 
-Sidear 清晰划分为三层：**Core 流内核**（`AudioRingBuffer` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`）、**外部传输层**（`server.py` HTTP/SSE/WS 与 `mcp_bridge.py` Live MCP，基于 `SessionManager`），以及 **3 个纯插件基类**（`Source` / `Processor` / `Sink`）。
+Sidear 清晰划分为三层：**Core 流内核**（`AudioRingBuffer` + `MediaStore` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`）、**外部传输层**（`server.py` HTTP/SSE/WS 与 `mcp_bridge.py` Live MCP，基于 `SessionManager`），以及 **3 个纯插件基类**（`Source` / `Processor` / `Sink`）。
 
 ```mermaid
 flowchart LR
-    SRC["Source 插件群 (WAV 回放 / WS 音频 / 实时采集)"] -->|"PCM16LE 16kHz + audio.eos"| CORE
+    SRC["Source 插件群 (WAV 回放 / WS 音频 / 实时采集)"] -->|"PCM16LE + role + audio.eos"| CORE
 
     subgraph CORE["Sidear Core 单路径内核 (Python)"]
-        BUF["AudioRingBuffer (默认纯内存, audio_ref 寻址)"]
-        BUS["EventBus (6 组核心事件 + 统一 GatePolicy)"]
-        STATE["SessionContext / SessionManager (说话人映射 + 持久状态 + 卡片)"]
+        BUF["AudioRingBuffer & MediaStore (默认纯内存, audio_ref / media_id)"]
+        BUS["EventBus (7 组 / 9 规范事件 + 统一 GatePolicy)"]
+        STATE["SessionContext / SessionManager (说话人 + 持久状态 + 卡片 + 提问)"]
     end
 
     CORE <-->|"显式订阅 + Gate + 回写"| PROC["Processor 插件群 (ASR / LLM / Agent / TTS / Audio-LLM)"]
     CORE -->|"进程内只读订阅"| SINK["Sink 插件群 (CLI 字幕 / 音频解说 / 归档)"]
     CORE <-->|"SessionManager 读写 / 只读推流"| TRANS["外部传输层 (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
-    TRANS -->|"只读推流 WS / SSE"| WEB["Web Sink (Preact + TS 瘦前端, <1k LOC)"]
+    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 瘦前端, ~1.5k LOC)"]
     TRANS <-->|"stdio / Streamable HTTP /mcp"| MCP["外部 MCP 客户端 (agy / codex)"]
 ```
 
 ### 核心设计铁律
 
-- **诚实分层、内核零双路径**：由 Core、外部传输层（`server.py` 与 `src/sidear/mcp_bridge.py` 中的 `McpBridge`，不做伪 `Processor` 继承）及 3 个对称插件基类（`Source.run(ctx)`、`Processor.on_event(ctx, event)`、`Sink.on_event(ctx, event)`）组成，流转 6 组核心事件（`audio.chunk` / `audio.eos`、`transcript.delta` / `transcript.final`、`speaker.updated`、`state.patch`、`card.emit`、`media.out`）。
-- **`audio.chunk` 瞬时派发 + `audio.eos` 干净冲刷**：16 kHz 单声道 PCM16LE 留在 `AudioRingBuffer` 中以 `audio_ref`（`{track}:{start_byte}:{end_byte}`）寻址。高频 `audio.chunk` 仅实时派发给订阅处理器，不进语义历史 `_log`、默认不推送至 UI WS/SSE 流，避免长会议驱逐字幕/卡片或洪泛前端；`FileReplaySource` 结束与 `ws_ingest` 断连均会发出 `audio.eos`，驱动 ASR 立即冲刷尾音。
-- **显式通配与统一门控（`GatePolicy`）**：`subscribes = ()` 默认不匹配任何事件，通配须显式声明 `("*",)`。所有 `Processor` 共享内置 `cooldown_ms`、`min_chars`、`predicate` 与 `single_flight` 单飞合并，防止慢速 LLM/Agent 积压队列。
-- **纯本地 = C/S 特例 + v0 严格会话查表**：默认连接 `127.0.0.1:8765`，替换远端地址即切换 C/S 模式；访问未注册的 `session_id` 严格返回 HTTP `404` / WS `4404`（`McpBridge` 抛 `ValueError`），绝不静默生成空死会话。
-- **多轨说话人默认隔离 + 回溯合并/解并**：默认按轨道加前缀（`mic:spk_1`、`sys:spk_1`、`file:spk_1`）并统一 8 色调色板，随时通过 `speaker.updated` 改名、跨轨合并或解并（`merge_into: ""`），历史字幕同步刷新。
+- **诚实分层、内核零双路径**：由 Core、外部传输层（`server.py` 与 `src/sidear/mcp_bridge.py` 中的 `McpBridge`，不做伪 `Processor` 继承）及 3 个对称插件基类（`Source.run(ctx)`、`Processor.on_event(ctx, event)`、`Sink.on_event(ctx, event)`）组成，流转 7 组 / 9 个规范事件（`audio.chunk` / `audio.eos`、`transcript.delta` / `transcript.final`、`speaker.updated`、`state.patch`、`card.emit`、`media.out`、`user.input`）。
+- **音频边界、`TrackRole` 与 `audio.eos` 干净冲刷**：输入 PCM16LE（默认 16 kHz 单声道，支持 per-track `sample_rate`）留在 `AudioRingBuffer` 中以 `audio_ref` 寻址，输出播报走纯内存流式 `MediaStore`。高频 `audio.chunk` 与 `transcript.delta` 均不进入语义历史 `_log`（仍实时派发；`audio.chunk` 默认不推 UI，活跃未定稿段留在 `snapshot()`）。`TrackRole`（`ambient` | `query`）隔离私有 PTT 提问：`query` 轨默认不落盘、不污染转录与说话人，收到 `audio.eos`（含持久 WS 的 JSON `{"type":"eos"}`）直接产出 `user.input(modality="voice")`。
+- **可抢占 `media.out` 与单一播报权**：每句播报只发 1 条 `media.out` 控制事件（`action="play"|"stop"`、`channel`、`priority`、`replace_key`、`interrupt`、`ttl_sec`、`reply_to`），从结构上消除 TTS 积压；Web UI 音频播报默认**关闭（静音）**，避免与宿主机回环侧车形成声音自激。
+- **显式通配与统一门控（`GatePolicy`）**：`subscribes = ()` 默认不匹配任何事件，通配须显式声明 `("*",)`。所有 `Processor` 共享内置 `cooldown_ms`、`min_chars`（严格仅作用于 `transcript.*`）、`predicate` 与 `single_flight` 单飞合并，防止慢速 LLM/Agent 积压队列。
+- **纯本地 = C/S 特例、严格会话查表与运行期组合**：默认连接 `127.0.0.1:8765`，替换远端地址即切换 C/S 模式；未知 `session_id` 严格返回 HTTP `404` / WS `4404`（`McpBridge` 抛 `ValueError`）；`SessionManager` 托管 `SidearRuntime` 生命周期，且 `SidearRuntime` 支持运行中 `attach_*` / `detach_*` 动态组合。
+- **多轨说话人默认隔离 + 回溯合并/解并**：`ambient` 轨道说话人默认加轨道前缀（`mic:spk_1`、`sys:spk_1`、`file:spk_1`）并统一 8 色调色板，随时通过 `speaker.updated` 改名、跨轨合并或解并（`merge_into: ""`），历史字幕同步刷新。
 
-完整设计稿与时序图请阅读 [design/architecture.md](design/architecture.md)。
+单路径核心契约见 [design/architecture.md](design/architecture.md)，v1 正交积木蓝图、L0→L3 路线与实测平台约束见 [design/v1-foundation.md](design/v1-foundation.md)。
 
 ---
 
@@ -60,17 +61,17 @@ flowchart LR
 
 ---
 
-## v0 已实现范围 vs. 后续插件路线图
+## 当前已实现范围（v0 + L0）vs. 路线图（L1–L3）
 
-v0 聚焦干净、可冻结的单路径端到端主干，避免在契约稳定前引入垂域膨胀。
+Sidear 严格自底向上推进：**v0 + L0** 先夯实单路径内核、`user.input`、`TrackRole` 隐私边界、流式 `MediaStore` 与 HTTP/MCP 对等契约，再依次叠加宿主机物理音频闭环（L1）、通用双轨认知与 TTS（L2）及薄场景组合（L3）。
 
-| 层级 | v0 已实现 | 后续路线图（独立插件，内核零改动） |
+| 层级 | 当前已实现（v0 + L0） | 后续路线图（L1–L3，内核零分叉） |
 |---|---|---|
-| **Core 内核** | `AudioRingBuffer`（默认纯内存 + 可选落盘 WAV）、`EventBus`（`audio.chunk` 瞬时派发、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext` + `SpeakerRegistry` + `SessionManager`、对称 `Source` / `Processor` / `Sink` 基类、`SidearRuntime` | 多会话持久化与插件清单加载器 |
-| **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS，未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 6 个实时会话工具） | 多租户鉴权远端网关 |
-| **Source 输入源** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}`，断连发 `audio.eos`） | `LiveCaptureSource`（macOS ScreenCaptureKit / CoreAudio Tap、Windows WASAPI Loopback、Linux PipeWire） |
-| **Processor 处理器** | `DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD 与 `audio.eos` 按轨并发冲刷）、`MockASRProcessor`（离线确定性 ASR） | 原生说话人分离 `ASRProcessor`（Soniox、Paraformer、Deepgram）、`LLMProcessor` 插件包（术语卡、纪要、Rubric）、`AgentProcessor`（受控只读沙箱）、`TTSProcessor`、`AudioLLMProcessor` |
-| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）+ 轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，<1,000 LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、可折叠伴侣卡片栏） | `AudioOutSink`（独立解说音轨）、`ArchiveSink`（Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow) 归档）、可选桌面悬浮壳 |
+| **Core 内核** | `AudioRingBuffer`（默认纯内存、per-track `TrackRole` 与 `sample_rate`、`query` 豁免 WAV）、纯内存流式 `MediaStore`、`EventBus`（9 规范事件、`_log` 排除 `audio.chunk`/`transcript.delta`、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext`（`inputs`、`t_session`、`Card.reply_to`、`MediaOut`）+ `SpeakerRegistry` + `SessionManager`（托管 runtime）、可热插拔 `SidearRuntime` | 内核外薄预设组合加载器 |
+| **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
+| **Source 输入源** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`） | 宿主机原生薄侧车 `sidear-io`（L1：Windows WASAPI 排己回环 + `WH_KEYBOARD_LL` 全局 PTT + 可打断播报；后续 macOS `CATapDescription` 与 Linux PipeWire） |
+| **Processor 处理器** | `DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor`（离线确定性 ASR + `query` 支持） | L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；L2：1 个通用流式 `LLMProcessor`、托管只读 `AgentProcessor`（`codex`/`agy`）、流式 `TTSBackend`；L3：特化 `AudioLLMProcessor` |
+| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）+ 轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | `AudioOutSink`（进程内/侧车可打断播报）、可选 `JsonlArchiveSink` + `/export?format=md\|json`（Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
 
@@ -134,32 +135,39 @@ cd web && npm run dev
 ```bash
 uv run --frozen ruff check .
 uv run --frozen pytest
-cd web && npm run typecheck && npm run build
+cd web && npm run typecheck && npm test && npm run build
 ```
 
 ---
 
 ## 接口契约（HTTP / SSE / WebSocket / MCP）
 
-默认本地地址：`http://127.0.0.1:8765`。v0 下未知 `session_id` 在 REST/SSE 端点返回 **HTTP `404`**，WebSocket 以状态码 **`4404`** 关闭。
+默认本地地址：`http://127.0.0.1:8765`。未知 `session_id` 在 REST/SSE 端点返回 **HTTP `404`**，WebSocket 以状态码 **`4404`** 关闭。
 
 | 接口 | 用途 |
 |---|---|
 | `GET /api/health` | 健康检查与版本信息 |
-| `GET /api/sessions/{session_id}/snapshot` | 冻结会话快照：`{session_id, last_seq, speakers, segments, states, cards}`（已清理过期 TTL 卡片） |
+| `GET / POST /api/sessions`、`DELETE /api/sessions/{session_id}` | 列出、创建（`201`，重复返回 `409`）或关闭并移除受管会话（同步停止关联 runtime） |
+| `GET /api/sessions/{session_id}/snapshot` | 冻结会话快照：`{session_id, last_seq, speakers, segments, states, cards, inputs}`（已清理过期 TTL 卡片） |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | 实时语义 JSON 事件流（默认不含 `audio.chunk`） |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE 回退事件流（`text/event-stream`，默认不含 `audio.chunk`） |
-| `WS /ws/sessions/{session_id}/audio/{track}` | 二进制 PCM16LE 16 kHz 单声道音频接入（`mic`、`sys`、`file` 等；断连自动发 `audio.eos`） |
+| `WS /ws/sessions/{session_id}/audio/{track}?role=ambient\|query` | 持久二进制 PCM16LE 音频接入（非法 role 关闭 `1008`、非法文本关闭 `1003`；JSON `{"type":"eos"}` 不关连接冲刷；断连且有未冲刷字节时发 `audio.eos`） |
+| `POST /api/sessions/{session_id}/inputs` | 提交交互文字/语音提问 `{text, modality?, target?, reply_to?}`，广播 `user.input` |
+| `POST /api/sessions/{session_id}/state/{namespace}` | 合并或替换持久滚动状态 `{patch, mode?, source?}`，广播 `state.patch` |
+| `PUT / DELETE /api/sessions/{session_id}/context/{name}` | 挂载/更新（`{content}`）或删除会话上下文文档（简历、JD、讲义、话术库） |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | 改名、设置/清空 `role`、改色或合并/解并（`merge_into`），广播 `speaker.updated` |
-| `POST /api/sessions/{session_id}/cards` | 推送（或按可选 `card_id` 幂等更新）瞬时伴侣卡片，广播 `card.emit` |
-| `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 6 个 Live MCP 工具：`session_get_transcript`、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_patch_state`、`session_emit_card` |
+| `POST /api/sessions/{session_id}/cards` | 推送（或按可选 `card_id` 幂等更新，支持 `reply_to`）瞬时伴侣卡片，广播 `card.emit` |
+| `GET /api/sessions/{session_id}/media/{media_id}` | 从纯内存 `MediaStore` 渐进式流式分发播报音频（`Cache-Control: no-store`、`X-Sidear-Channel`、可选 `X-Sidear-Sample-Rate`） |
+| `POST /api/sessions/{session_id}/media/stop` | 取消活跃 `MediaStore` 音频流并广播打断事件 `media.out(action="stop")`（`{channel?, media_id?}`） |
+| `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 9 个 Live MCP 工具：`session_get_transcript`（支持 `since_seq`/`query`）、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_get_inputs`、`session_patch_state`、`session_emit_card`（支持 `reply_to`）、`session_update_speaker`、`session_emit_media` |
 
 ---
 
 ## 隐私与安全默认策略
 
-- **原始音频默认纯内存（关会即焚）**：`AudioRingBuffer` 默认仅在内存中环形缓冲，会话关闭即销毁；仅在显式开启 `--record` 时才会将原始 WAV 落盘。
-- **外部 Agent 强制只读沙箱**：对方口述语音属于不可信输入。所有通过 `McpBridge` 接入 Sidear 的外部 CLI Agent（如 `agy` / `codex`）必须运行在严格只读沙箱中，防止语音提示词注入触发本地文件修改或危险命令。
+- **原始音频与私有 `query` 轨默认纯内存（关会即焚）**：`AudioRingBuffer` 与 `MediaStore` 默认仅驻留内存，会话关闭即销毁；`--record` 落盘 WAV 严格默认关闭，且即便开启也会默认跳过 `TrackRole.QUERY`（私有 PTT）轨道。
+- **单一播报权（Single Playback Authority）**：Web UI 的 `media.out` 音频播报默认**关闭（静音）**，避免启用宿主机回环侧车时触发 `TTS → 系统回环 → ASR` 死循环。
+- **外部 Agent 强制只读沙箱**：对方口述语音属于不可信输入。所有通过 `McpBridge` 接入 Sidear 的外部 CLI Agent（如 `agy` / `codex`）必须运行在严格只读沙箱加工具白名单中，防止语音提示词注入触发本地文件修改或危险命令。
 - **默认仅监听本机回环地址**：默认绑定 `127.0.0.1`，跨机部署时需前置 TLS 与鉴权代理。
 
 详见 [SECURITY.md](SECURITY.md)。
@@ -169,6 +177,7 @@ cd web && npm run typecheck && npm run build
 ## 文档与许可证
 
 - [design/architecture.md](design/architecture.md) — 根架构设计稿与事件契约
+- [design/v1-foundation.md](design/v1-foundation.md) — v1 基础架构蓝图：8 场景 × 7 积木、L0→L3 路线、不变量与已核实平台约束
 - [AGENTS.md](AGENTS.md) — 开发者与编程 Agent 速查手册与核心不变量
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 贡献流程与提交前门禁
 - [SECURITY.md](SECURITY.md) — 音频隐私、只读 Agent 沙箱策略与安全漏洞报告渠道

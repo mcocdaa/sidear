@@ -38,8 +38,9 @@ class McpBridge:
             version=__version__,
             instructions=(
                 "Live Sidear meeting/audio session bridge. Read transcripts, speakers, "
-                "rolling states, and context documents, and publish structured updates "
-                "via session_patch_state or session_emit_card."
+                "user inputs, rolling states, and context documents, and publish structured "
+                "updates via session_patch_state, session_emit_card, session_update_speaker, "
+                "or session_emit_media."
             ),
         )
         self._register_tools()
@@ -60,6 +61,8 @@ class McpBridge:
             final_only: bool = True,
             limit: int = 50,
             speaker_id: str | None = None,
+            since_seq: int | None = None,
+            query: str | None = None,
         ) -> dict[str, Any]:
             """Read recent transcript segments from a live Sidear session."""
             ctx = self._get_session(session_id)
@@ -68,6 +71,8 @@ class McpBridge:
                 limit=limit,
                 speaker_id=speaker_id,
                 resolve_speakers=True,
+                since_seq=since_seq,
+                query=query,
             )
             enriched: list[dict[str, Any]] = []
             for seg in segments:
@@ -135,6 +140,21 @@ class McpBridge:
             }
 
         @self.mcp.tool()
+        async def session_get_inputs(
+            session_id: str | None = None,
+            limit: int = 50,
+        ) -> dict[str, Any]:
+            """Read recent interactive user inputs (text or voice) from a live Sidear session."""
+            ctx = self._get_session(session_id)
+            inputs = [item.model_dump() for item in ctx.get_inputs(limit=limit)]
+            return {
+                "session_id": ctx.session_id,
+                "last_seq": ctx.bus.last_seq,
+                "count": len(inputs),
+                "inputs": inputs,
+            }
+
+        @self.mcp.tool()
         async def session_patch_state(
             namespace: str,
             data: Any,
@@ -162,6 +182,7 @@ class McpBridge:
             plugin: str = "mcp",
             ttl_sec: float | None = None,
             card_id: str | None = None,
+            reply_to: str | None = None,
             session_id: str | None = None,
         ) -> dict[str, Any]:
             """Emit or upsert (when ``card_id`` is set) a transient companion card (card.emit)."""
@@ -173,6 +194,7 @@ class McpBridge:
                 title=title,
                 body=body,
                 ttl_sec=ttl_sec,
+                reply_to=reply_to,
                 source=plugin,
             )
             card = ctx.get_card(str(event.payload["card_id"]))
@@ -181,6 +203,77 @@ class McpBridge:
                 "session_id": ctx.session_id,
                 "seq": event.seq,
                 "card": card.model_dump() if card is not None else None,
+            }
+
+        @self.mcp.tool()
+        async def session_update_speaker(
+            speaker_id: str,
+            display_name: str | None = None,
+            role: str | None = None,
+            color: str | None = None,
+            merge_into: str | None = None,
+            session_id: str | None = None,
+        ) -> dict[str, Any]:
+            """Update speaker metadata or merge/unmerge via ``speaker.updated``.
+
+            Pass ``role=""`` to clear role and ``merge_into=""`` to unmerge; omit to keep unchanged.
+            """
+            ctx = self._get_session(session_id)
+            event = await ctx.update_speaker(
+                speaker_id,
+                name=display_name,
+                role=role,
+                color=color,
+                merge_into=merge_into,
+                source="mcp",
+            )
+            profile = ctx.speakers.get(speaker_id, resolve_alias=True)
+            return {
+                "ok": True,
+                "session_id": ctx.session_id,
+                "seq": event.seq,
+                "speaker": profile.model_dump() if profile is not None else None,
+            }
+
+        @self.mcp.tool()
+        async def session_emit_media(
+            session_id: str | None = None,
+            text: str | None = None,
+            channel: str | None = "default",
+            priority: int = 0,
+            replace_key: str | None = None,
+            interrupt: bool = False,
+            reply_to: str | None = None,
+            ttl_sec: float | None = None,
+            action: Literal["play", "stop"] = "play",
+            media_id: str | None = None,
+        ) -> dict[str, Any]:
+            """Emit a preemptible ``media.out`` play event or stop/cancel active media."""
+            ctx = self._get_session(session_id)
+            if action == "stop":
+                event = await ctx.stop_media(
+                    channel=channel,
+                    media_id=media_id,
+                    source="mcp",
+                )
+            else:
+                event = await ctx.emit_media(
+                    media_id=media_id,
+                    action="play",
+                    channel=channel or "default",
+                    priority=priority,
+                    replace_key=replace_key,
+                    interrupt=interrupt,
+                    text=text,
+                    reply_to=reply_to,
+                    ttl_sec=ttl_sec,
+                    source="mcp",
+                )
+            return {
+                "ok": True,
+                "session_id": ctx.session_id,
+                "seq": event.seq,
+                "media": event.payload,
             }
 
     def mount_on(

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sidear.core.base import Processor
-from sidear.core.models import Event, EventType, GatePolicy
+from sidear.core.models import AudioRef, Event, EventType, GatePolicy, TrackRole
 from sidear.core.session import SessionContext
 
 DEFAULT_MOCK_PHRASES: tuple[str, ...] = (
@@ -25,6 +26,9 @@ class _MockTrackState:
     chunks_in_seg: int = 0
     t_start: float = 0.0
     t_end: float = 0.0
+    role: TrackRole = TrackRole.AMBIENT
+    start_byte: int | None = None
+    end_byte: int | None = None
 
 
 class MockASRProcessor(Processor):
@@ -55,6 +59,14 @@ class MockASRProcessor(Processor):
         self._tracks: dict[str, _MockTrackState] = {}
         self._seg_counter = 0
 
+    @staticmethod
+    def _resolve_role(ctx: SessionContext, track: str, event: Event) -> TrackRole:
+        raw = event.payload.get("role")
+        if raw is not None:
+            with contextlib.suppress(ValueError):
+                return TrackRole(raw)
+        return ctx.audio.track_role(track)
+
     def _track_state(self, track: str) -> _MockTrackState:
         state = self._tracks.get(track)
         if state is None:
@@ -62,7 +74,9 @@ class MockASRProcessor(Processor):
             self._tracks[track] = state
         return state
 
-    def _start_segment(self, track: str, t_start: float, t_end: float) -> _MockTrackState:
+    def _start_segment(
+        self, track: str, t_start: float, t_end: float, *, role: TrackRole
+    ) -> _MockTrackState:
         idx = self._seg_counter
         self._seg_counter += 1
         state = self._track_state(track)
@@ -72,6 +86,9 @@ class MockASRProcessor(Processor):
         state.chunks_in_seg = 1
         state.t_start = t_start
         state.t_end = t_end
+        state.role = role
+        state.start_byte = None
+        state.end_byte = None
         return state
 
     async def _emit_segment(
@@ -96,19 +113,37 @@ class MockASRProcessor(Processor):
         )
 
     async def _emit_final(self, ctx: SessionContext, track: str, state: _MockTrackState) -> None:
-        seg_id, phrase = state.seg_id, state.phrase
+        seg_id, phrase, role = state.seg_id, state.phrase, state.role
+        start_byte, end_byte = state.start_byte, state.end_byte
         state.seg_id = None
         state.chunks_in_seg = 0
+        state.start_byte = None
+        state.end_byte = None
+        if role == TrackRole.QUERY:
+            audio_ref = (
+                AudioRef(track=track, start_byte=start_byte, end_byte=end_byte).format()
+                if start_byte is not None and end_byte is not None
+                else None
+            )
+            await ctx.emit_user_input(
+                text=phrase,
+                modality="voice",
+                audio_ref=audio_ref,
+                source=self.id,
+            )
+            return
         await self._emit_segment(ctx, track, state, phrase, final=True, seg_id=seg_id)
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
         if not track:
             return
+        role = self._resolve_role(ctx, track, event)
 
         if event.type == EventType.AUDIO_EOS:
             state = self._tracks.get(track)
             if state is not None and state.seg_id is not None:
+                state.role = role
                 await self._emit_final(ctx, track, state)
             return
 
@@ -117,10 +152,23 @@ class MockASRProcessor(Processor):
         state = self._track_state(track)
 
         if state.seg_id is None:
-            state = self._start_segment(track, t_start, t_end)
+            state = self._start_segment(track, t_start, t_end, role=role)
         else:
             state.chunks_in_seg += 1
             state.t_end = t_end
+            state.role = role
+
+        raw_ref = event.payload.get("audio_ref")
+        if raw_ref:
+            with contextlib.suppress(ValueError):
+                parsed = AudioRef.parse(raw_ref)
+                if state.start_byte is None:
+                    state.start_byte = parsed.start_byte
+                state.end_byte = parsed.end_byte
+
+        if role == TrackRole.QUERY:
+            # Query (PTT) tracks never emit transcript deltas/finals; flush strictly on audio.eos.
+            return
 
         if state.chunks_in_seg >= self.chunks_per_utterance:
             await self._emit_final(ctx, track, state)

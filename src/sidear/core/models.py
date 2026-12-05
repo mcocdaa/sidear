@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -23,6 +23,14 @@ class EventType(StrEnum):
     STATE_PATCH = "state.patch"
     CARD_EMIT = "card.emit"
     MEDIA_OUT = "media.out"
+    USER_INPUT = "user.input"
+
+
+class TrackRole(StrEnum):
+    """Audio track semantic and privacy role."""
+
+    AMBIENT = "ambient"
+    QUERY = "query"
 
 
 class Event(BaseModel):
@@ -84,6 +92,8 @@ class TranscriptSegment(BaseModel):
     t_start: float = 0.0
     t_end: float = 0.0
     is_final: bool = False
+    seq: int = 0
+    t_session: float | None = None
 
 
 class Card(BaseModel):
@@ -94,8 +104,38 @@ class Card(BaseModel):
     kind: str
     title: str
     body: str
+    reply_to: str | None = None
     ts: float = Field(default_factory=time.time)
     ttl_sec: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class UserInput(BaseModel):
+    """Interactive operator text prompt or voice query submitted to the session."""
+
+    input_id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    text: str
+    modality: Literal["text", "voice"] = "text"
+    target: str | None = None
+    reply_to: str | None = None
+    audio_ref: str | None = None
+    ts: float = Field(default_factory=time.time)
+
+
+class MediaOut(BaseModel):
+    """Preemptible utterance-level media output control & metadata envelope."""
+
+    media_id: str = Field(default_factory=lambda: uuid4().hex[:12])
+    action: Literal["play", "stop"] = "play"
+    channel: str = "default"
+    priority: int = 0
+    replace_key: str | None = None
+    interrupt: bool = False
+    mime: str | None = None
+    sample_rate: int | None = Field(default=None, gt=0)
+    text: str | None = None
+    reply_to: str | None = None
+    ttl_sec: float | None = Field(default=None, allow_inf_nan=False)
+    ts: float = Field(default_factory=time.time)
 
 
 @dataclass(frozen=True, slots=True)

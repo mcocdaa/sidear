@@ -45,8 +45,10 @@ button, input, select { font: inherit; color: inherit; }
 .icon-sm { width: 22px; height: 22px; border-radius: 6px; font-size: 14px; }
 .chip-btn { height: 24px; padding: 0 8px; font-size: 12px; }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 500; }
+.btn-stop { background: var(--err-bg); border-color: var(--err-fg); color: var(--err-fg); font-weight: 500; }
 :is(.btn, .icon-btn, .chip-btn):hover:not(:disabled) { background: var(--elevated); }
 .btn-primary:hover:not(:disabled) { opacity: 0.92; background: var(--accent); }
+.btn-stop:hover:not(:disabled) { opacity: 0.9; background: var(--err-bg); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .dot { width: 8px; height: 8px; border-radius: 99px; background: var(--muted); }
@@ -122,6 +124,23 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .kv-row dt { color: var(--muted); font-weight: 500; }
 .kv-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .raw-json { margin: 0; padding: 8px; border-radius: 6px; background: var(--elevated); font-size: 12px; overflow-x: auto; max-height: 240px; }
+
+.ask-bar { display: flex; align-items: center; gap: 6px; }
+.ask-input {
+  flex: 1; min-width: 0; height: 32px; padding: 0 10px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
+}
+.media-active { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.media-history { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.media-hist-item {
+  padding: 6px 10px; border-radius: 8px; background: var(--elevated);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.input-card { border-left: 3px solid var(--accent); }
+.reply-badge {
+  margin: 0; padding: 2px 7px; border-radius: 6px; background: var(--elevated);
+  color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 
 .speaker-dialog { width: min(420px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); }
 .speaker-dialog::backdrop { background: rgb(0 0 0 / 0.45); }

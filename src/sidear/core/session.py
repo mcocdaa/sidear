@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from sidear.core.audio_buffer import AudioRingBuffer, _safe_filename
 from sidear.core.bus import EventBus
-from sidear.core.models import Card, Event, EventType, SpeakerProfile, TranscriptSegment
+from sidear.core.media_store import MediaStore
+from sidear.core.models import (
+    Card,
+    Event,
+    EventType,
+    MediaOut,
+    SpeakerProfile,
+    TrackRole,
+    TranscriptSegment,
+    UserInput,
+)
+
+if TYPE_CHECKING:
+    from sidear.core.base import SidearRuntime
 
 SPEAKER_PALETTE: tuple[str, ...] = (
     "#3b82f6",  # blue
@@ -131,23 +144,35 @@ class SessionContext:
         audio_max_seconds: float = 300.0,
         record_dir: Path | None = None,
         max_cards: int = 100,
+        max_inputs: int = 200,
+        media_max_items: int = 64,
     ) -> None:
         sid = session_id.strip()
         if not sid:
             raise ValueError("session_id must be non-empty")
+        if max_inputs < 1:
+            raise ValueError(f"max_inputs must be >= 1, got {max_inputs}")
         self.session_id = sid
+        self._created_at = time.time()
         self.audio = AudioRingBuffer(max_seconds=audio_max_seconds, record_dir=record_dir)
+        self.media = MediaStore(max_items=media_max_items)
         self.bus = EventBus(on_publish=self._apply_event)
         self.speakers = SpeakerRegistry()
         self._segments: dict[str, TranscriptSegment] = {}
         self.states: dict[str, Any] = {}
         self.cards: list[Card] = []
+        self._inputs: list[UserInput] = []
         self.context_docs: dict[str, str] = {}
         self._max_cards = max_cards
+        self._max_inputs = max_inputs
 
     @property
     def segments(self) -> list[TranscriptSegment]:
         return list(self._segments.values())
+
+    @property
+    def inputs(self) -> list[UserInput]:
+        return list(self._inputs)
 
     def _prune_expired_cards(self, *, now: float | None = None) -> None:
         if not self.cards:
@@ -165,6 +190,13 @@ class SessionContext:
         self._prune_expired_cards(now=now)
         return next((c for c in reversed(self.cards) if c.card_id == card_id), None)
 
+    def get_inputs(self, limit: int | None = None) -> list[UserInput]:
+        """Return recent user inputs (optional newest ``limit``)."""
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
+        items = self._inputs if limit is None else (self._inputs[-limit:] if limit > 0 else [])
+        return [item.model_copy() for item in items]
+
     def get_segments(
         self,
         *,
@@ -172,14 +204,23 @@ class SessionContext:
         limit: int | None = None,
         speaker_id: str | None = None,
         resolve_speakers: bool = True,
+        since_seq: int | None = None,
+        query: str | None = None,
     ) -> list[TranscriptSegment]:
-        """Query transcript segments with optional final-only, alias-aware speaker, and limit."""
+        """Query transcript segments with optional final-only, speaker, seq, query, and limit."""
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be >= 0, got {limit}")
+        if since_seq is not None and since_seq < 0:
+            raise ValueError(f"since_seq must be >= 0, got {since_seq}")
         target_spk = self.speakers.resolve(speaker_id) if speaker_id is not None else None
+        needle = query.casefold() if query else ""
         result: list[TranscriptSegment] = []
         for seg in self._segments.values():
             if final_only and not seg.is_final:
+                continue
+            if since_seq is not None and seg.seq <= since_seq:
+                continue
+            if needle and needle not in seg.text.casefold():
                 continue
             resolved_spk = self.speakers.resolve(seg.speaker_id)
             if target_spk is not None and resolved_spk != target_spk:
@@ -207,6 +248,13 @@ class SessionContext:
                 return False
 
             raw_speaker_id = self.speakers.qualify(track, str(payload.get("speaker_id") or "spk_1"))
+            raw_t_session = payload.get("t_session")
+            if raw_t_session is not None:
+                t_session = float(raw_t_session)
+            elif existing is not None and existing.t_session is not None:
+                t_session = existing.t_session
+            else:
+                t_session = max(0.0, event.ts - self._created_at)
             segment = TranscriptSegment(
                 seg_id=seg_id,
                 track=track,
@@ -215,10 +263,13 @@ class SessionContext:
                 t_start=float(payload.get("t_start", existing.t_start if existing else 0.0)),
                 t_end=float(payload.get("t_end", existing.t_end if existing else 0.0)),
                 is_final=(event.type == EventType.TRANSCRIPT_FINAL),
+                seq=event.seq,
+                t_session=t_session,
             )
             self.speakers.ensure(raw_speaker_id)
             payload["speaker_id"] = raw_speaker_id
             payload["seg_id"] = seg_id
+            payload["t_session"] = t_session
             self._segments[seg_id] = segment
 
         elif event.type == EventType.SPEAKER_UPDATED:
@@ -259,22 +310,68 @@ class SessionContext:
 
         elif event.type == EventType.CARD_EMIT:
             card_id = str(payload.get("card_id") or "").strip() or uuid4().hex[:12]
+            raw_reply_to = payload.get("reply_to")
+            reply_to = str(raw_reply_to).strip() or None if raw_reply_to is not None else None
             card = Card(
                 card_id=card_id,
                 plugin=str(payload.get("plugin", event.source)),
                 kind=str(payload.get("kind", "info")),
                 title=str(payload.get("title", "")),
                 body=str(payload.get("body", "")),
+                reply_to=reply_to,
                 ts=event.ts,
                 ttl_sec=payload.get("ttl_sec"),
             )
             payload["card_id"] = card_id
+            if reply_to is not None:
+                payload["reply_to"] = reply_to
             self._prune_expired_cards(now=event.ts)
             self.cards[:] = [c for c in self.cards if c.card_id != card_id]
             if card.ttl_sec is None or card.ttl_sec > 0:
                 self.cards.append(card)
                 if len(self.cards) > self._max_cards:
                     del self.cards[: len(self.cards) - self._max_cards]
+
+        elif event.type == EventType.USER_INPUT:
+            input_id = str(payload.get("input_id") or "").strip() or uuid4().hex[:12]
+            raw_target = payload.get("target")
+            raw_reply_to = payload.get("reply_to")
+            raw_audio_ref = payload.get("audio_ref")
+            user_input = UserInput(
+                input_id=input_id,
+                text=str(payload.get("text", "")),
+                modality=payload.get("modality", "text"),
+                target=str(raw_target).strip() or None if raw_target is not None else None,
+                reply_to=str(raw_reply_to).strip() or None if raw_reply_to is not None else None,
+                audio_ref=str(raw_audio_ref).strip() or None if raw_audio_ref is not None else None,
+                ts=event.ts,
+            )
+            payload.update(user_input.model_dump())
+            self._inputs.append(user_input)
+            if len(self._inputs) > self._max_inputs:
+                del self._inputs[: len(self._inputs) - self._max_inputs]
+
+        elif event.type == EventType.MEDIA_OUT:
+            action = payload.get("action", "play")
+            raw_mid = str(payload.get("media_id") or "").strip()
+            media_id = raw_mid or (uuid4().hex[:12] if action == "play" else "")
+            raw_channel = payload.get("channel")
+            channel = "default" if raw_channel is None else str(raw_channel).strip()
+            media_out = MediaOut(
+                media_id=media_id,
+                action=action,
+                channel=channel,
+                priority=payload.get("priority", 0),
+                replace_key=payload.get("replace_key"),
+                interrupt=payload.get("interrupt", False),
+                mime=payload.get("mime"),
+                sample_rate=payload.get("sample_rate"),
+                text=payload.get("text"),
+                reply_to=payload.get("reply_to"),
+                ttl_sec=payload.get("ttl_sec"),
+                ts=event.ts,
+            )
+            payload.update(media_out.model_dump())
 
         return True
 
@@ -290,20 +387,48 @@ class SessionContext:
         )
         return self.bus.publish(event)
 
-    async def push_audio(self, track: str, pcm: bytes, *, source: str = "source") -> Event:
+    async def push_audio(
+        self,
+        track: str,
+        pcm: bytes,
+        *,
+        role: TrackRole | str = TrackRole.AMBIENT,
+        sample_rate: int | None = None,
+        source: str = "source",
+    ) -> Event:
         """Append PCM16LE audio into AudioRingBuffer and emit an ``audio.chunk`` event."""
-        audio_ref, t_start, t_end = self.audio.append(track, pcm)
+        resolved_role = TrackRole(role)
+        audio_ref, t_start, t_end = self.audio.append(
+            track, pcm, role=resolved_role, sample_rate=sample_rate
+        )
         return await self.emit(
             EventType.AUDIO_CHUNK,
             source=source,
-            payload={"track": track, "t_start": t_start, "t_end": t_end, "audio_ref": audio_ref},
+            payload={
+                "track": track,
+                "role": resolved_role.value,
+                "t_start": t_start,
+                "t_end": t_end,
+                "audio_ref": audio_ref,
+            },
         )
 
-    async def end_track(self, track: str, *, source: str = "source") -> Event:
+    async def end_track(
+        self,
+        track: str,
+        *,
+        role: TrackRole | str | None = None,
+        source: str = "source",
+    ) -> Event:
         """Emit ``audio.eos`` signaling track end-of-stream so ASR flushes trailing speech."""
         if not track:
             raise ValueError("track must be non-empty")
-        return await self.emit(EventType.AUDIO_EOS, source=source, payload={"track": track})
+        resolved_role = self.audio.track_role(track) if role is None else TrackRole(role)
+        return await self.emit(
+            EventType.AUDIO_EOS,
+            source=source,
+            payload={"track": track, "role": resolved_role.value},
+        )
 
     async def emit_transcript(
         self,
@@ -314,6 +439,7 @@ class SessionContext:
         seg_id: str | None = None,
         t_start: float | None = None,
         t_end: float | None = None,
+        t_session: float | None = None,
         final: bool = True,
         source: str = "asr",
     ) -> Event:
@@ -329,6 +455,8 @@ class SessionContext:
             payload["t_start"] = t_start
         if t_end is not None:
             payload["t_end"] = t_end
+        if t_session is not None:
+            payload["t_session"] = t_session
         event_type = EventType.TRANSCRIPT_FINAL if final else EventType.TRANSCRIPT_DELTA
         return await self.emit(event_type, source=source, payload=payload)
 
@@ -371,6 +499,7 @@ class SessionContext:
         body: str,
         ttl_sec: float | None = None,
         card_id: str | None = None,
+        reply_to: str | None = None,
         source: str | None = None,
     ) -> Event:
         payload: dict[str, Any] = {
@@ -382,7 +511,104 @@ class SessionContext:
         }
         if ttl_sec is not None:
             payload["ttl_sec"] = ttl_sec
+        if reply_to is not None:
+            payload["reply_to"] = reply_to
         return await self.emit(EventType.CARD_EMIT, source=source or plugin, payload=payload)
+
+    async def emit_user_input(
+        self,
+        *,
+        text: str,
+        modality: Literal["text", "voice"] = "text",
+        target: str | None = None,
+        reply_to: str | None = None,
+        audio_ref: str | None = None,
+        input_id: str | None = None,
+        source: str = "user",
+    ) -> Event:
+        """Emit a ``user.input`` event and project it into ``SessionContext.inputs``."""
+        payload: dict[str, Any] = {
+            "input_id": (input_id or "").strip() or uuid4().hex[:12],
+            "text": text,
+            "modality": modality,
+        }
+        if target is not None:
+            payload["target"] = target
+        if reply_to is not None:
+            payload["reply_to"] = reply_to
+        if audio_ref is not None:
+            payload["audio_ref"] = audio_ref
+        return await self.emit(EventType.USER_INPUT, source=source, payload=payload)
+
+    async def emit_media(
+        self,
+        *,
+        media_id: str | None = None,
+        action: Literal["play", "stop"] = "play",
+        channel: str = "default",
+        priority: int = 0,
+        replace_key: str | None = None,
+        interrupt: bool = False,
+        mime: str | None = None,
+        sample_rate: int | None = None,
+        text: str | None = None,
+        reply_to: str | None = None,
+        ttl_sec: float | None = None,
+        source: str = "media",
+    ) -> Event:
+        """Emit a ``media.out`` control/metadata event."""
+        cleaned_id = (media_id or "").strip()
+        resolved_id = cleaned_id or (uuid4().hex[:12] if action == "play" else "")
+        resolved_mime = mime
+        resolved_rate = sample_rate
+        if action == "play" and resolved_id and (resolved_mime is None or resolved_rate is None):
+            meta = self.media.get_meta(resolved_id)
+            if meta is not None:
+                if resolved_mime is None:
+                    resolved_mime = meta.mime
+                if resolved_rate is None:
+                    resolved_rate = meta.sample_rate
+        payload: dict[str, Any] = {
+            "media_id": resolved_id,
+            "action": action,
+            "channel": channel,
+            "priority": priority,
+            "replace_key": replace_key,
+            "interrupt": interrupt,
+            "mime": resolved_mime,
+            "sample_rate": resolved_rate,
+            "text": text,
+            "reply_to": reply_to,
+            "ttl_sec": ttl_sec,
+        }
+        return await self.emit(EventType.MEDIA_OUT, source=source, payload=payload)
+
+    async def stop_media(
+        self,
+        *,
+        channel: str | None = "default",
+        media_id: str | None = None,
+        source: str = "user",
+    ) -> Event:
+        """Cancel matching ``MediaStore`` streams and emit ``media.out(action='stop')``."""
+        cleaned_id = (media_id or "").strip()
+        cleaned_channel = "" if channel is None else channel.strip()
+        if cleaned_id:
+            meta = self.media.get_meta(cleaned_id)
+            self.media.cancel(cleaned_id)
+            if meta is not None and cleaned_channel in ("", "default"):
+                cleaned_channel = meta.channel
+        elif cleaned_channel and cleaned_channel != "*":
+            self.media.cancel_channel(cleaned_channel)
+        else:
+            self.media.cancel_channel(None)
+            cleaned_channel = ""
+        return await self.emit_media(
+            media_id=cleaned_id,
+            action="stop",
+            channel=cleaned_channel,
+            source=source,
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """Return the frozen wire-contract session snapshot."""
@@ -395,29 +621,52 @@ class SessionContext:
             "segments": [seg.model_dump() for seg in self._segments.values()],
             "states": dict(self.states),
             "cards": [card.model_dump() for card in self.get_cards()],
+            "inputs": [item.model_dump() for item in self._inputs],
         }
 
     async def close(self) -> None:
         await self.bus.stop()
+        self.media.close()
         self.audio.close()
 
 
 class SessionManager:
-    """Registry of active SessionContext instances keyed by session_id."""
+    """Registry of active SessionContext instances (and optional SidearRuntimes)."""
 
     def __init__(self, *, record_dir: Path | None = None) -> None:
         self._sessions: dict[str, SessionContext] = {}
+        self._runtimes: dict[str, SidearRuntime] = {}
         self._record_dir = Path(record_dir) if record_dir is not None else None
 
     def has(self, session_id: str) -> bool:
         return session_id in self._sessions
 
     def register(self, ctx: SessionContext) -> SessionContext:
+        existing = self._sessions.get(ctx.session_id)
+        if existing is not None and existing is not ctx:
+            raise ValueError(f"Session already exists: {ctx.session_id!r}")
         self._sessions[ctx.session_id] = ctx
         return ctx
 
     def get(self, session_id: str) -> SessionContext | None:
         return self._sessions.get(session_id)
+
+    def attach_runtime(self, session_id: str, runtime: SidearRuntime) -> SidearRuntime:
+        """Bind a ``SidearRuntime`` lifecycle to an existing registered session."""
+        ctx = self._sessions.get(session_id)
+        if ctx is None:
+            raise ValueError(f"Session not found: {session_id!r}")
+        if runtime.ctx is not ctx:
+            raise ValueError(f"Runtime context does not match session {session_id!r}")
+        existing = self._runtimes.get(session_id)
+        if existing is not None and existing is not runtime:
+            raise ValueError(f"Runtime already attached to session: {session_id!r}")
+        self._runtimes[session_id] = runtime
+        return runtime
+
+    def get_runtime(self, session_id: str) -> SidearRuntime | None:
+        """Return the ``SidearRuntime`` attached to ``session_id``, if any."""
+        return self._runtimes.get(session_id)
 
     def create(
         self,
@@ -426,6 +675,8 @@ class SessionManager:
         audio_max_seconds: float = 300.0,
         record_dir: Path | None = None,
         max_cards: int = 100,
+        max_inputs: int = 200,
+        media_max_items: int = 64,
     ) -> SessionContext:
         sid = session_id.strip()
         if not sid:
@@ -444,6 +695,8 @@ class SessionManager:
             audio_max_seconds=audio_max_seconds,
             record_dir=rec,
             max_cards=max_cards,
+            max_inputs=max_inputs,
+            media_max_items=media_max_items,
         )
         self._sessions[sid] = ctx
         return ctx
@@ -451,10 +704,23 @@ class SessionManager:
     def list_ids(self) -> list[str]:
         return list(self._sessions)
 
-    async def close_all(self) -> None:
-        for ctx in list(self._sessions.values()):
+    async def close_session(self, session_id: str) -> bool:
+        """Stop attached runtime (or close ctx) and remove ``session_id`` from the manager."""
+        ctx = self._sessions.pop(session_id, None)
+        runtime = self._runtimes.pop(session_id, None)
+        if ctx is None and runtime is None:
+            return False
+        if runtime is not None:
+            await runtime.stop()
+        elif ctx is not None:
             await ctx.close()
+        return True
+
+    async def close_all(self) -> None:
+        for sid in list(self._sessions):
+            await self.close_session(sid)
         self._sessions.clear()
+        self._runtimes.clear()
 
 
 def coerce_session_manager(

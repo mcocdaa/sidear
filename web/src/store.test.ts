@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SidearClient, resolveSinkConfig } from './client.ts';
 import {
+  LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
   sanitizeColor,
@@ -595,4 +596,283 @@ test('updateSpeaker formats FastAPI 422 detail arrays and non-string errors clea
       },
     );
   }
+});
+
+test('LIVE_EVENT_TYPES includes user.input and media.out and drives SSE fallback', async (t) => {
+  assert.deepEqual([...LIVE_EVENT_TYPES], [
+    'transcript.delta',
+    'transcript.final',
+    'speaker.updated',
+    'state.patch',
+    'card.emit',
+    'media.out',
+    'user.input',
+  ]);
+
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  });
+
+  const snap: SessionSnapshot = { session_id: 'demo', last_seq: 1, speakers: {}, segments: [], states: {}, cards: [], inputs: [] };
+  globalThis.fetch = (async () => new Response(JSON.stringify(snap), { status: 200 })) as typeof fetch;
+  globalThis.WebSocket = class { constructor() { throw new Error('no ws'); } } as unknown as typeof WebSocket;
+
+  const registered: string[] = [];
+  let es: { onopen?: () => void; emit(type: string, data: string): void } | undefined;
+  globalThis.EventSource = class {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onerror?: () => void;
+    private handlers = new Map<string, ((e: MessageEvent<string>) => void)[]>();
+    constructor() { es = this; }
+    addEventListener(type: string, fn: (e: MessageEvent<string>) => void) {
+      registered.push(type);
+      const list = this.handlers.get(type) ?? [];
+      list.push(fn);
+      this.handlers.set(type, list);
+    }
+    emit(type: string, data: string) {
+      for (const fn of this.handlers.get(type) ?? []) fn({ data } as MessageEvent<string>);
+    }
+    close() {}
+  } as unknown as typeof EventSource;
+
+  const store = new SidearStore('demo');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+  assert.deepEqual(registered, [...LIVE_EVENT_TYPES]);
+  es?.onopen?.();
+  es?.emit('user.input', JSON.stringify(ev(2, 'user.input', { input_id: 'inp_1', text: 'Summarize?', modality: 'text' })));
+  es?.emit('media.out', JSON.stringify(ev(3, 'media.out', { media_id: 'm1', action: 'play', channel: 'reply', text: 'Done' })));
+  assert.equal(store.inputs.length, 1);
+  assert.equal(store.inputs[0]?.input_id, 'inp_1');
+  assert.equal(store.activeMedia?.media_id, 'm1');
+});
+
+test('user.input hydrates from snapshot, appends/dedups/caps, and preserves card reply_to', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const nowSec = Date.now() / 1000;
+
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 5,
+    speakers: {},
+    segments: [],
+    states: {},
+    inputs: [
+      { input_id: 'inp_1', text: '  What is the deadline?  ', modality: 'text', ts: nowSec - 10 },
+      { input_id: 'inp_empty', text: '   ', modality: 'text', ts: nowSec - 9 },
+      { input_id: 'inp_2', text: 'Who owns rollout?', modality: 'voice', target: 'qa', audio_ref: 'ptt:0:3200', ts: nowSec - 5 },
+    ],
+    cards: [
+      { card_id: 'c1', plugin: 'qa', kind: 'answer', title: 'Deadline', body: 'Friday', reply_to: 'inp_1', ts: nowSec },
+    ],
+  });
+
+  assert.deepEqual(store.inputs.map((u) => [u.input_id, u.text, u.modality, u.target ?? null]), [
+    ['inp_1', 'What is the deadline?', 'text', null],
+    ['inp_2', 'Who owns rollout?', 'voice', 'qa'],
+  ]);
+  assert.equal(store.cards[0]?.reply_to, 'inp_1');
+
+  // Live user.input appends, ignores empty text, and dedups by input_id
+  store.applyEvent(ev(6, 'user.input', { input_id: 'inp_3', text: 'Any blockers?', modality: 'text', reply_to: 's1' }));
+  store.applyEvent(ev(7, 'user.input', { input_id: 'inp_blank', text: '   ' }));
+  store.applyEvent(ev(8, 'user.input', { input_id: 'inp_1', text: 'What is the final deadline?', modality: 'text' }));
+  assert.deepEqual(store.inputs.map((u) => [u.input_id, u.text]), [
+    ['inp_2', 'Who owns rollout?'],
+    ['inp_3', 'Any blockers?'],
+    ['inp_1', 'What is the final deadline?'],
+  ]);
+  assert.equal(store.inputs[1]?.reply_to, 's1');
+
+  // Live card.emit preserves reply_to
+  store.applyEvent(ev(9, 'card.emit', { card_id: 'c2', plugin: 'qa', kind: 'answer', title: 'Blockers', body: 'None', reply_to: 'inp_3' }));
+  assert.equal(store.cards[0]?.reply_to, 'inp_3');
+
+  // Bounded cap at 200 inputs
+  for (let i = 0; i < 210; i += 1) {
+    store.applyEvent(ev(10 + i, 'user.input', { input_id: `cap_${i}`, text: `Q${i}` }));
+  }
+  assert.equal(store.inputs.length, 200);
+  assert.equal(store.inputs[0]?.input_id, 'cap_10');
+  assert.equal(store.inputs[199]?.input_id, 'cap_209');
+});
+
+test('media.out queue handles priority ordering, replace_key superseding, interrupt preemption, and stale complete guard', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const t0 = 1_700_000_000_000;
+  const t0Sec = t0 / 1000;
+
+  // First play becomes active immediately
+  store.applyEvent(ev(1, 'media.out', {
+    media_id: 'm1', action: 'play', channel: 'secretary', priority: 0, replace_key: 'sec', text: 'Recap 1', mime: 'audio/mpeg',
+  }, t0Sec), t0);
+  assert.equal(store.activeMedia?.media_id, 'm1');
+  assert.equal(store.mediaQueue.length, 0);
+
+  // Enqueue secretary recap (P0), callout (P10), reply (P20), second callout (P10)
+  store.applyEvent(ev(2, 'media.out', {
+    media_id: 'm_sec_old', action: 'play', channel: 'secretary', priority: 0, replace_key: 'sec', text: 'Old recap',
+  }, t0Sec), t0 + 100);
+  store.applyEvent(ev(3, 'media.out', {
+    media_id: 'm_call_1', action: 'play', channel: 'callout', priority: 10, text: 'Callout 1',
+  }, t0Sec), t0 + 200);
+  store.applyEvent(ev(4, 'media.out', {
+    media_id: 'm_reply', action: 'play', channel: 'reply', priority: 20, text: 'Reply', reply_to: 'inp_1',
+  }, t0Sec), t0 + 300);
+  store.applyEvent(ev(5, 'media.out', {
+    media_id: 'm_call_2', action: 'play', channel: 'callout', priority: 10, text: 'Callout 2',
+  }, t0Sec), t0 + 400);
+
+  // Newer secretary recap with same replace_key supersedes m_sec_old without interrupting active m1
+  store.applyEvent(ev(6, 'media.out', {
+    media_id: 'm_sec_new', action: 'play', channel: 'secretary', priority: 0, replace_key: 'sec', text: 'New recap',
+  }, t0Sec), t0 + 500);
+
+  assert.equal(store.activeMedia?.media_id, 'm1');
+  assert.deepEqual(store.mediaQueue.map((m) => m.media_id), ['m_reply', 'm_call_1', 'm_call_2', 'm_sec_new']);
+
+  // interrupt=true immediately preempts active m1 and also supersedes matching replace_key in queue
+  store.applyEvent(ev(7, 'media.out', {
+    media_id: 'm_urgent', action: 'play', channel: 'reply', priority: 20, interrupt: true, replace_key: 'sec', text: 'Urgent!',
+  }, t0Sec), t0 + 600);
+  assert.equal(store.activeMedia?.media_id, 'm_urgent');
+  assert.deepEqual(store.mediaQueue.map((m) => m.media_id), ['m_reply', 'm_call_1', 'm_call_2']);
+  assert.deepEqual(store.recentMedia.map((m) => m.media_id), ['m_urgent', 'm1']);
+
+  // Stale ended callback from preempted m1 is ignored
+  store.completeMedia('m1', t0 + 650);
+  assert.equal(store.activeMedia?.media_id, 'm_urgent');
+
+  // Completing active items advances strictly in priority + FIFO order
+  store.completeMedia('m_urgent', t0 + 700);
+  assert.equal(store.activeMedia?.media_id, 'm_reply');
+  store.completeMedia('m_reply', t0 + 800);
+  assert.equal(store.activeMedia?.media_id, 'm_call_1');
+  store.completeMedia('m_call_1', t0 + 900);
+  assert.equal(store.activeMedia?.media_id, 'm_call_2');
+  store.completeMedia('m_call_2', t0 + 1000);
+  assert.equal(store.activeMedia, null);
+});
+
+test('media.out drops ttl_sec stale items on arrival and when promoting queued items', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const t0 = 1_700_000_000_000;
+  const t0Sec = t0 / 1000;
+
+  // Already expired, zero, negative, and non-finite ttl_sec items are dropped immediately
+  store.applyEvent(ev(1, 'media.out', { media_id: 'm_old', action: 'play', text: 'Stale', ttl_sec: 5 }, t0Sec - 6), t0);
+  store.applyEvent(ev(2, 'media.out', { media_id: 'm_zero', action: 'play', text: 'Zero', ttl_sec: 0 }, t0Sec), t0);
+  store.applyEvent(ev(3, 'media.out', { media_id: 'm_neg', action: 'play', text: 'Neg', ttl_sec: -2 }, t0Sec), t0);
+  store.applyEvent(ev(4, 'media.out', { media_id: 'm_nan', action: 'play', text: 'NaN', ttl_sec: Number.NaN }, t0Sec), t0);
+  assert.equal(store.activeMedia?.media_id ?? null, null);
+  assert.equal(store.mediaQueue.length, 0);
+  assert.equal(store.recentMedia.length, 0);
+
+  // Active m1 + queued m_short (ttl 5s) + queued m_long (ttl 30s)
+  store.applyEvent(ev(5, 'media.out', { media_id: 'm1', action: 'play', text: 'Active', ttl_sec: 20 }, t0Sec), t0);
+  store.applyEvent(ev(6, 'media.out', { media_id: 'm_short', action: 'play', priority: 10, text: 'Expires soon', ttl_sec: 5 }, t0Sec), t0);
+  store.applyEvent(ev(7, 'media.out', { media_id: 'm_long', action: 'play', priority: 0, text: 'Still fresh', ttl_sec: 30 }, t0Sec), t0);
+
+  // Stale interrupt never preempts active m1
+  store.applyEvent(ev(8, 'media.out', { media_id: 'm_stale_int', action: 'play', interrupt: true, text: 'Late', ttl_sec: 2 }, t0Sec - 5), t0);
+  assert.equal(store.activeMedia?.media_id, 'm1');
+
+  // When m1 completes at t0 + 10s, m_short is skipped as stale and m_long becomes active
+  store.completeMedia('m1', t0 + 10_000);
+  assert.equal(store.activeMedia?.media_id, 'm_long');
+  assert.equal(store.mediaQueue.length, 0);
+  assert.deepEqual(store.recentMedia.map((m) => m.media_id), ['m_long', 'm1']);
+});
+
+test('media.out action=stop clears by media_id, by channel, or all when unspecified', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const t0 = 1_700_000_000_000;
+  const t0Sec = t0 / 1000;
+
+  store.applyEvent(ev(1, 'media.out', { media_id: 'm1', action: 'play', channel: 'secretary', text: 'S1' }, t0Sec), t0);
+  store.applyEvent(ev(2, 'media.out', { media_id: 'm2', action: 'play', channel: 'secretary', text: 'S2' }, t0Sec), t0);
+  store.applyEvent(ev(3, 'media.out', { media_id: 'm3', action: 'play', channel: 'reply', text: 'R1' }, t0Sec), t0);
+  store.applyEvent(ev(4, 'media.out', { media_id: 'm4', action: 'play', channel: 'callout', text: 'C1' }, t0Sec), t0);
+
+  // Stop a specific queued media_id (even when server also populates its channel metadata)
+  store.applyEvent(ev(5, 'media.out', { action: 'stop', media_id: 'm2', channel: 'secretary' }, t0Sec), t0);
+  assert.equal(store.activeMedia?.media_id, 'm1');
+  assert.deepEqual(store.mediaQueue.map((m) => m.media_id), ['m3', 'm4']);
+
+  // Stop active channel (empty media_id) -> stops m1 and promotes m3 from another channel
+  store.applyEvent(ev(6, 'media.out', { action: 'stop', media_id: '', channel: 'secretary' }, t0Sec), t0);
+  assert.equal(store.activeMedia?.media_id, 'm3');
+  assert.deepEqual(store.mediaQueue.map((m) => m.media_id), ['m4']);
+
+  // Stop with neither channel nor media_id -> stops everything
+  store.applyEvent(ev(7, 'media.out', { action: 'stop', media_id: '', channel: '' }, t0Sec), t0);
+  assert.equal(store.activeMedia, null);
+  assert.equal(store.mediaQueue.length, 0);
+});
+
+test('SidearClient sendUserInput, stopMedia, and mediaUrl hit L0 endpoints without advancing lastSeq', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return new Response(JSON.stringify({ seq: 99 }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('demo/1');
+  t.after(() => store.dispose());
+  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
+  t.after(() => client.stop());
+
+  assert.equal(client.mediaUrl('m/42'), 'http://127.0.0.1:8765/api/sessions/demo%2F1/media/m%2F42');
+
+  await client.sendUserInput('  What changed?  ', { target: 'qa', reply_to: 's5' });
+  await client.stopMedia({ channel: 'secretary' });
+  await client.stopMedia();
+
+  assert.deepEqual(calls, [
+    {
+      url: 'http://127.0.0.1:8765/api/sessions/demo%2F1/inputs',
+      method: 'POST',
+      body: { text: 'What changed?', modality: 'text', target: 'qa', reply_to: 's5' },
+    },
+    {
+      url: 'http://127.0.0.1:8765/api/sessions/demo%2F1/media/stop',
+      method: 'POST',
+      body: { channel: 'secretary' },
+    },
+    {
+      url: 'http://127.0.0.1:8765/api/sessions/demo%2F1/media/stop',
+      method: 'POST',
+      body: {},
+    },
+  ]);
+  assert.equal(store.lastSeq, 10);
+
+  await assert.rejects(() => client.sendUserInput('   '), /Input text is required/);
+
+  const badClient = new SidearClient(resolveSinkConfig('?api=javascript:alert(1)'), store);
+  let mediaUrlErr: unknown;
+  try { badClient.mediaUrl('m1'); } catch (err) { mediaUrlErr = err; }
+  assert.ok(mediaUrlErr instanceof Error);
+  assert.match(mediaUrlErr.message, /Invalid \?api=/);
+  await assert.rejects(() => badClient.sendUserInput('hi'), /Invalid \?api=/);
+  await assert.rejects(() => badClient.stopMedia(), /Invalid \?api=/);
 });

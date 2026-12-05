@@ -87,6 +87,7 @@ def _build_runtime(
         ctx.context_docs[key] = doc_path.read_text(encoding="utf-8")
 
     runtime = SidearRuntime(ctx)
+    sessions.attach_runtime(ctx.session_id, runtime)
     for source in sources:
         runtime.add_source(source)
 

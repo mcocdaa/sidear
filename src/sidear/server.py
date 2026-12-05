@@ -7,17 +7,19 @@ import contextlib
 import math
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from sidear import __version__
+from sidear.core.models import TrackRole
 from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
 from sidear.sources.ws_ingest import ingest_ws_audio
 
@@ -29,6 +31,10 @@ DEFAULT_CORS_ORIGINS: list[str] = [
 ]
 
 DEFAULT_WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
+
+
+class SessionCreateRequest(BaseModel):
+    session_id: str | None = None
 
 
 class SpeakerUpdateRequest(BaseModel):
@@ -44,7 +50,38 @@ class CardCreateRequest(BaseModel):
     kind: str
     title: str
     body: str
+    reply_to: str | None = None
     ttl_sec: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class UserInputCreateRequest(BaseModel):
+    text: str
+    modality: Literal["text", "voice"] = "text"
+    target: str | None = None
+    reply_to: str | None = None
+
+    @field_validator("text")
+    @classmethod
+    def _non_blank_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("text must be non-empty")
+        return cleaned
+
+
+class StatePatchRequest(BaseModel):
+    patch: dict[str, Any]
+    mode: Literal["merge", "replace"] = "merge"
+    source: str = "http"
+
+
+class ContextDocPutRequest(BaseModel):
+    content: str
+
+
+class MediaStopRequest(BaseModel):
+    channel: str | None = None
+    media_id: str | None = None
 
 
 def _normalize_origin(raw: str) -> str | None:
@@ -170,6 +207,34 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
+    @app.get("/api/sessions")
+    async def list_sessions() -> dict[str, list[str]]:
+        return {"sessions": manager.list_ids()}
+
+    @app.post("/api/sessions", status_code=201)
+    async def create_session(body: SessionCreateRequest | None = None) -> dict[str, str]:
+        raw_id = body.session_id if body is not None else None
+        if raw_id is None:
+            sid = f"session-{uuid4().hex[:8]}"
+        else:
+            sid = raw_id.strip()
+            if not sid:
+                raise HTTPException(status_code=422, detail="session_id must be non-empty")
+        if manager.has(sid):
+            raise HTTPException(status_code=409, detail=f"Session already exists: {sid}")
+        try:
+            ctx = manager.create(sid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"session_id": ctx.session_id}
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, Any]:
+        closed = await manager.close_session(session_id)
+        if not closed:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return {"ok": True, "session_id": session_id}
+
     @app.get("/api/sessions/{session_id}/snapshot")
     async def get_snapshot(session_id: str) -> dict[str, Any]:
         return _require_session(session_id).snapshot()
@@ -287,10 +352,111 @@ def create_app(
                     await task
 
     @app.websocket("/ws/sessions/{session_id}/audio/{track}")
-    async def audio_ingest_ws(websocket: WebSocket, session_id: str, track: str) -> None:
+    async def audio_ingest_ws(
+        websocket: WebSocket,
+        session_id: str,
+        track: str,
+        role: str = Query(default=TrackRole.AMBIENT.value),
+    ) -> None:
         ctx = await _require_ws_session(websocket, session_id)
-        if ctx is not None:
-            await ingest_ws_audio(websocket, ctx, track)
+        if ctx is None:
+            return
+        try:
+            track_role = TrackRole(role)
+        except ValueError:
+            await websocket.close(code=1008, reason=f"Invalid track role: {role!r}")
+            return
+        await ingest_ws_audio(websocket, ctx, track, role=track_role)
+
+    @app.post("/api/sessions/{session_id}/inputs")
+    async def create_user_input(
+        session_id: str,
+        body: UserInputCreateRequest,
+    ) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        event = await ctx.emit_user_input(
+            text=body.text,
+            modality=body.modality,
+            target=body.target,
+            reply_to=body.reply_to,
+            source="http",
+        )
+        return {"input": event.payload, "seq": event.seq}
+
+    @app.post("/api/sessions/{session_id}/state/{namespace}")
+    async def patch_session_state(
+        session_id: str,
+        namespace: str,
+        body: StatePatchRequest,
+    ) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        ns = namespace.strip()
+        if not ns:
+            raise HTTPException(status_code=422, detail="namespace must be non-empty")
+        event = await ctx.patch_state(
+            ns,
+            body.patch,
+            op=body.mode,
+            source=body.source.strip() or "http",
+        )
+        return {"namespace": ns, "state": ctx.states.get(ns), "seq": event.seq}
+
+    @app.put("/api/sessions/{session_id}/context/{name}")
+    async def put_context_doc(
+        session_id: str,
+        name: str,
+        body: ContextDocPutRequest,
+    ) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        doc_name = name.strip()
+        if not doc_name:
+            raise HTTPException(status_code=422, detail="Context document name must be non-empty")
+        ctx.context_docs[doc_name] = body.content
+        return {"name": doc_name, "chars": len(body.content)}
+
+    @app.delete("/api/sessions/{session_id}/context/{name}")
+    async def delete_context_doc(session_id: str, name: str) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        doc_name = name.strip()
+        if doc_name not in ctx.context_docs:
+            raise HTTPException(status_code=404, detail=f"Context document not found: {name}")
+        del ctx.context_docs[doc_name]
+        return {"ok": True, "name": doc_name}
+
+    @app.get("/api/sessions/{session_id}/media/{media_id}")
+    async def stream_media(session_id: str, media_id: str) -> StreamingResponse:
+        ctx = _require_session(session_id)
+        meta = ctx.media.get_meta(media_id)
+        if meta is None:
+            raise HTTPException(status_code=404, detail=f"Media not found: {media_id}")
+        headers: dict[str, str] = {
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "X-Sidear-Channel": meta.channel,
+        }
+        if meta.sample_rate is not None:
+            headers["X-Sidear-Sample-Rate"] = str(meta.sample_rate)
+
+        async def _media_gen() -> AsyncIterator[bytes]:
+            with contextlib.suppress(KeyError):
+                async for chunk in ctx.media.stream(media_id):
+                    yield chunk
+
+        return StreamingResponse(_media_gen(), media_type=meta.mime, headers=headers)
+
+    @app.post("/api/sessions/{session_id}/media/stop")
+    async def stop_media(
+        session_id: str,
+        body: MediaStopRequest | None = None,
+    ) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        req = body or MediaStopRequest()
+        event = await ctx.stop_media(
+            channel=req.channel,
+            media_id=req.media_id,
+            source="http",
+        )
+        return {"ok": True, "seq": event.seq, "media": event.payload}
 
     @app.post("/api/sessions/{session_id}/speakers/{speaker_id}")
     async def update_speaker(
@@ -326,6 +492,7 @@ def create_app(
             title=body.title,
             body=body.body,
             ttl_sec=body.ttl_sec,
+            reply_to=body.reply_to,
             source=body.plugin,
         )
         card = ctx.get_card(str(event.payload["card_id"]))
