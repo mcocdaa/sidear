@@ -561,9 +561,9 @@ async def test_llm_processor_card_stream_upsert_reply_to_and_cancel_on_new_input
     assert q2_card is not None
     assert q2_card.body == "Answer chunk 2 complete."
     assert q2_card.reply_to == "inp_2"
-    # Q1 never emitted its cancelled tail.
+    # Q1 never emitted its cancelled tail or an error card.
     q1_card = ctx.get_card("qa:inp_1")
-    assert q1_card is None or "should never land" not in q1_card.body
+    assert q1_card is None or ("should never land" not in q1_card.body and q1_card.kind != "error")
 
 
 async def test_llm_processor_speech_stream_skip_and_barge_in_stop() -> None:
@@ -881,4 +881,254 @@ async def test_llm_sub_threshold_segments_do_not_burn_cooldown() -> None:
             assert ctx.states["summary"]["topic"] == "Prompt trigger"
         finally:
             await rt.stop()
+
+
+class _FailingAsyncStream(httpx.AsyncByteStream):
+    """Async stream that yields optional chunks then raises a transport error."""
+
+    def __init__(self, chunks: list[bytes], exc: Exception) -> None:
+        self._chunks = chunks
+        self._exc = exc
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        raise self._exc
+
+
+async def test_llm_processor_retries_pre_first_token_transport_and_503_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="max_retries"):
+        LLMProcessor(max_retries=-1)
+    with pytest.raises(ValueError, match="retry_base_delay_sec"):
+        LLMProcessor(retry_base_delay_sec=-0.1)
+
+    recorded_sleeps: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _fake_sleep(delay: float) -> None:
+        recorded_sleeps.append(delay)
+        await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    # Case 1: RemoteProtocolError -> HTTP 503 (Retry-After) -> 200 OK on QA card_stream.
+    qa_calls = 0
+
+    def qa_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal qa_calls
+        qa_calls += 1
+        if qa_calls == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response")
+        if qa_calls == 2:
+            return httpx.Response(503, text="overloaded", headers={"Retry-After": "999"})
+        return httpx.Response(200, content=_sse_body(["Launch is ", "on Friday."]))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qa_handler)) as client:
+        ctx = SessionContext("llm-retry-qa")
+        qa = make_qa_processor(
+            max_retries=2,
+            retry_base_delay_sec=0.25,
+            http_client=client,
+            base_url="https://mock.llm/v1",
+            api_key="test-key",
+        )
+        rt = SidearRuntime(ctx).add_processor(qa)
+        await rt.start()
+        try:
+            await ctx.emit_user_input(text="When do we launch?", input_id="inp_retry")
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    assert qa_calls == 3
+    card = ctx.get_card("qa:inp_retry")
+    assert card is not None
+    assert card.kind == "answer"
+    assert card.reply_to == "inp_retry"
+    assert card.body == "Launch is on Friday."
+    # Retry #1 used exponential backoff (0.25 * 2**0); retry #2 capped numeric Retry-After at 10.0s.
+    backoff_sleeps = [d for d in recorded_sleeps if d > 0]
+    assert backoff_sleeps == [0.25, 10.0]
+
+    # Case 2: Transport error during stream iteration BEFORE any token (after keepalive comment).
+    notes_calls = 0
+
+    def notes_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal notes_calls
+        notes_calls += 1
+        if notes_calls == 1:
+            return httpx.Response(
+                200,
+                stream=_FailingAsyncStream(
+                    [b": keepalive\n\n"],
+                    httpx.RemoteProtocolError("peer dropped before first token"),
+                ),
+            )
+        if notes_calls == 2:
+            return httpx.Response(429, text="rate limited", headers={"Retry-After": "1.5"})
+        return httpx.Response(200, content=_sse_body(['{"topic": "Recovered"}']))
+
+    recorded_sleeps.clear()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(notes_handler)) as client:
+        ctx_notes = SessionContext("llm-retry-notes")
+        notes = make_notes_processor(
+            cooldown_ms=0,
+            min_new_chars=5,
+            max_retries=2,
+            retry_base_delay_sec=0.1,
+            http_client=client,
+            base_url="https://mock.llm/v1",
+            api_key="test-key",
+        )
+        rt_notes = SidearRuntime(ctx_notes).add_processor(notes)
+        await rt_notes.start()
+        try:
+            ev = await ctx_notes.emit_transcript(
+                seg_id="s1", track="sys", text="Recovered after stale socket.", final=True
+            )
+            await ctx_notes.bus.drain()
+        finally:
+            await rt_notes.stop()
+
+    assert notes_calls == 3
+    assert notes.cursor_seq == ev.seq
+    assert ctx_notes.states["summary"]["topic"] == "Recovered"
+    assert [d for d in recorded_sleeps if d > 0] == [0.1, 1.5]
+
+
+async def test_llm_processor_never_retries_after_yielding_tokens() -> None:
+    qa_calls = 0
+
+    def qa_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal qa_calls
+        qa_calls += 1
+        return httpx.Response(
+            200,
+            stream=_FailingAsyncStream(
+                [_sse_body(["Partial answer "], done=False)],
+                httpx.RemoteProtocolError("stream reset mid-response"),
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(qa_handler)) as client:
+        ctx = SessionContext("llm-no-mid-retry")
+        qa = make_qa_processor(
+            max_retries=2,
+            retry_base_delay_sec=0.001,
+            http_client=client,
+            base_url="https://mock.llm/v1",
+            api_key="test-key",
+        )
+        rt = SidearRuntime(ctx).add_processor(qa)
+        await rt.start()
+        try:
+            await ctx.emit_user_input(text="Explain mid-stream error", input_id="inp_mid")
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    assert qa_calls == 1
+    card = ctx.get_card("qa:inp_mid")
+    assert card is not None
+    assert card.kind == "error"
+    assert card.reply_to == "inp_mid"
+    # Partial text must appear once (never duplicated by a retry).
+    assert card.body.count("Partial answer") == 1
+    assert "RemoteProtocolError" in card.body
+
+    # Also verify state_patch never retries mid-stream and leaves cursor_seq unchanged.
+    notes_calls = 0
+
+    def notes_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal notes_calls
+        notes_calls += 1
+        return httpx.Response(
+            200,
+            stream=_FailingAsyncStream(
+                [_sse_body(['{"topic": '], done=False)],
+                httpx.ReadError("connection reset"),
+            ),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(notes_handler)) as client:
+        ctx_n = SessionContext("llm-no-mid-retry-notes")
+        notes = make_notes_processor(
+            cooldown_ms=0,
+            min_new_chars=5,
+            max_retries=2,
+            retry_base_delay_sec=0.001,
+            http_client=client,
+            base_url="https://mock.llm/v1",
+            api_key="test-key",
+        )
+        rt_n = SidearRuntime(ctx_n).add_processor(notes)
+        await rt_n.start()
+        try:
+            await ctx_n.emit_transcript(
+                seg_id="s1", track="sys", text="Important release note.", final=True
+            )
+            await ctx_n.bus.drain()
+        finally:
+            await rt_n.stop()
+
+    assert notes_calls == 1
+    assert notes.cursor_seq == 0
+    assert "summary" not in ctx_n.states
+
+
+async def test_llm_qa_exhausted_retries_emits_error_card_with_reply_to() -> None:
+    calls = 0
+    mode = "transport"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if mode == "transport":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response")
+        return httpx.Response(503, text="service unavailable")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = SessionContext("llm-qa-exhausted")
+        qa = make_qa_processor(
+            max_retries=2,
+            retry_base_delay_sec=0.001,
+            http_client=client,
+            base_url="https://mock.llm/v1",
+            api_key="test-key",
+        )
+        rt = SidearRuntime(ctx).add_processor(qa)
+        await rt.start()
+        try:
+            await ctx.emit_user_input(
+                text="When is the release?", modality="voice", input_id="inp_err_1"
+            )
+            await ctx.bus.drain()
+
+            mode = "http503"
+            await ctx.emit_user_input(
+                text="Who owns QA?", modality="text", input_id="inp_err_503"
+            )
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    # Each question made 1 initial + 2 retries = 3 calls (6 total).
+    assert calls == 6
+
+    card1 = ctx.get_card("qa:inp_err_1")
+    assert card1 is not None
+    assert card1.kind == "error"
+    assert card1.title == "When is the release?"
+    assert card1.reply_to == "inp_err_1"
+    assert "RemoteProtocolError" in card1.body
+
+    card2 = ctx.get_card("qa:inp_err_503")
+    assert card2 is not None
+    assert card2.kind == "error"
+    assert card2.title == "Who owns QA?"
+    assert card2.reply_to == "inp_err_503"
+    assert "503" in card2.body
+
 

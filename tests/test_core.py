@@ -438,6 +438,63 @@ async def test_bus_isolates_failing_subscriber() -> None:
     assert healthy_seen == [1]
 
 
+async def test_gate_single_flight_failure_does_not_burn_cooldown() -> None:
+    bus = EventBus()
+    handled: list[int] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _flaky(event: Event) -> None:
+        handled.append(event.seq)
+        if event.seq == 1:
+            first_started.set()
+            await release_first.wait()
+            raise RuntimeError("transient upstream drop")
+
+    bus.subscribe(
+        (EventType.TRANSCRIPT_FINAL,),
+        _flaky,
+        gate=GatePolicy(single_flight=True, cooldown_ms=5_000),
+        name="flaky-single-flight",
+    )
+
+    # Event #1 starts and fails while event #2 is already queued; #2 must run immediately (not 5s).
+    bus.publish(Event(type=EventType.TRANSCRIPT_FINAL, source="asr", payload={"text": "first"}))
+    await asyncio.wait_for(first_started.wait(), timeout=2.0)
+    bus.publish(Event(type=EventType.TRANSCRIPT_FINAL, source="asr", payload={"text": "second"}))
+
+    t0 = time.monotonic()
+    release_first.set()
+    await bus.drain(timeout=2.0)
+    elapsed_after_fail = time.monotonic() - t0
+    await bus.stop()
+
+    assert handled == [1, 2]
+    assert elapsed_after_fail < 0.5
+
+    # Successful runs still enforce cooldown_ms normally.
+    bus_ok = EventBus()
+    ok_times: list[float] = []
+
+    async def _ok(event: Event) -> None:
+        ok_times.append(time.monotonic())
+
+    bus_ok.subscribe(
+        (EventType.TRANSCRIPT_FINAL,),
+        _ok,
+        gate=GatePolicy(single_flight=True, cooldown_ms=100),
+        name="ok-single-flight",
+    )
+    bus_ok.publish(Event(type=EventType.TRANSCRIPT_FINAL, source="asr", payload={"text": "one"}))
+    await bus_ok.drain(timeout=2.0)
+    bus_ok.publish(Event(type=EventType.TRANSCRIPT_FINAL, source="asr", payload={"text": "two"}))
+    await bus_ok.drain(timeout=2.0)
+    await bus_ok.stop()
+
+    assert len(ok_times) == 2
+    assert (ok_times[1] - ok_times[0]) >= 0.08
+
+
 async def test_bus_explicit_wildcard_vs_empty_subscribes() -> None:
     bus = EventBus()
     empty_seen: list[EventType] = []

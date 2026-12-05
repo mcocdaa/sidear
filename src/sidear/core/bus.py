@@ -91,14 +91,16 @@ class GateRunner:
             return False
         return self.policy.predicate is None or bool(self.policy.predicate(event))
 
-    async def _invoke(self, event: Event) -> None:
+    async def _invoke(self, event: Event) -> bool:
         self._in_flight = True
         try:
             await self.handler(event)
+            return True
         except Exception:
             logger.exception(
                 "GateRunner(%s) failed on seq=%s type=%s", self.name, event.seq, event.type
             )
+            return False
         finally:
             self._in_flight = False
 
@@ -118,9 +120,9 @@ class GateRunner:
                     event, self._pending = self._pending, None
                     if event is None:
                         break
-                    self._last_run_mono = time.monotonic()
                     try:
-                        await self._invoke(event)
+                        if await self._invoke(event):
+                            self._last_run_mono = time.monotonic()
                     finally:
                         if self._pending is None:
                             self._idle_event.set()

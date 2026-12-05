@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -32,8 +33,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_LLM_MODEL = "deepseek-flash"
 
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_AFTER_SEC = 10.0
+
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _SKIP_TRAIL = " \t\r\n.。!！?？"
+
+
+def _format_error_detail(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        reason = exc.response.reason_phrase or "HTTP error"
+        return f"Upstream LLM HTTP {code} ({reason})"
+    if isinstance(exc, httpx.TransportError):
+        detail = str(exc).strip()[:200]
+        prefix = f"Upstream LLM transport error ({type(exc).__name__})"
+        return f"{prefix}: {detail}" if detail else prefix
+    detail = str(exc).strip()[:200]
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 def _resolve_llm_base_url(base_url: str | None) -> str:
@@ -135,6 +152,8 @@ class LLMProcessor(Processor):
         http_client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_sec: float = 60.0,
+        max_retries: int = 2,
+        retry_base_delay_sec: float = 0.3,
         summary_namespace: str = "summary",
         max_inline_doc_chars: int = 4000,
         max_recent_chars: int = 2500,
@@ -145,6 +164,8 @@ class LLMProcessor(Processor):
             raise ValueError("tts_backend is required when output_mode='speech_stream'")
         if min_new_chars < 0 or card_stream_interval_ms < 0:
             raise ValueError("min_new_chars and card_stream_interval_ms must be >= 0")
+        if max_retries < 0 or retry_base_delay_sec < 0:
+            raise ValueError("max_retries and retry_base_delay_sec must be >= 0")
 
         self.id = id
         self.subscribes = tuple(subscribes)
@@ -173,6 +194,8 @@ class LLMProcessor(Processor):
         self.model = model or os.environ.get("SIDEAR_LLM_MODEL") or DEFAULT_LLM_MODEL
         self._api_key = api_key
         self.timeout_sec = timeout_sec
+        self.max_retries = max_retries
+        self.retry_base_delay_sec = retry_base_delay_sec
         self._transport = transport
         self._owns_client = http_client is None
         self._client = http_client
@@ -265,6 +288,17 @@ class LLMProcessor(Processor):
         )
         return raw.strip()
 
+    async def _backoff_sleep(self, attempt: int, retry_after_header: str | None = None) -> None:
+        delay: float | None = None
+        if retry_after_header:
+            with contextlib.suppress(ValueError):
+                parsed = float(retry_after_header.strip())
+                if math.isfinite(parsed):
+                    delay = min(_MAX_RETRY_AFTER_SEC, max(0.0, parsed))
+        if delay is None:
+            delay = self.retry_base_delay_sec * (2**attempt)
+        await asyncio.sleep(delay)
+
     async def _stream_chat(self, context_text: str) -> AsyncIterator[str]:
         api_key = self._resolve_api_key()
         if (
@@ -290,24 +324,63 @@ class LLMProcessor(Processor):
         if self.max_tokens is not None:
             body["max_tokens"] = self.max_tokens
 
-        async with self._get_client().stream(
-            "POST", f"{self.base_url}/chat/completions", headers=headers, json=body
-        ) as resp:
-            if resp.status_code >= 400:
-                await resp.aread()
-                resp.raise_for_status()
-            async for raw_line in resp.aiter_lines():
-                line = raw_line.strip()
-                if not line or line.startswith(":") or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                with contextlib.suppress(ValueError):
-                    choices = json.loads(data).get("choices") or []
-                    content = (choices[0].get("delta") or {}).get("content") if choices else None
-                    if isinstance(content, str) and content:
-                        yield content
+        url = f"{self.base_url}/chat/completions"
+        yielded_any = False
+        for attempt in range(self.max_retries + 1):
+            retry_after: str | None = None
+            try:
+                async with self._get_client().stream(
+                    "POST", url, headers=headers, json=body
+                ) as resp:
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        if (
+                            not yielded_any
+                            and resp.status_code in _RETRYABLE_STATUS_CODES
+                            and attempt < self.max_retries
+                        ):
+                            retry_after = resp.headers.get("retry-after")
+                            logger.warning(
+                                "LLMProcessor(%s) HTTP %d before first token "
+                                "(attempt %d/%d); retrying",
+                                self.id,
+                                resp.status_code,
+                                attempt + 1,
+                                self.max_retries + 1,
+                            )
+                        else:
+                            resp.raise_for_status()
+                    else:
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or line.startswith(":") or not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            with contextlib.suppress(ValueError):
+                                choices = json.loads(data).get("choices") or []
+                                content = (
+                                    (choices[0].get("delta") or {}).get("content")
+                                    if choices
+                                    else None
+                                )
+                                if isinstance(content, str) and content:
+                                    yielded_any = True
+                                    yield content
+                        return
+            except httpx.TransportError as exc:
+                if yielded_any or attempt >= self.max_retries:
+                    raise
+                logger.warning(
+                    "LLMProcessor(%s) %s before first token (attempt %d/%d): %s; retrying",
+                    self.id,
+                    type(exc).__name__,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    exc,
+                )
+            await self._backoff_sleep(attempt, retry_after)
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         if self._handle_media_stop(event) or not self._matches_target(event):
@@ -446,6 +519,7 @@ class LLMProcessor(Processor):
         interval_s = self.card_stream_interval_ms / 1000.0
         buf: list[str] = []
         emitted_len, last_emit = 0, 0.0
+        stream_completed = False
         try:
             async for token in self._stream_chat(context_text):
                 buf.append(token)
@@ -462,6 +536,7 @@ class LLMProcessor(Processor):
             final_body = "".join(buf).strip()
             if final_body and len(final_body) != emitted_len:
                 await _emit(final_body)
+            stream_completed = True
             if splitter is not None and tts_queue is not None:
                 for clause in splitter.flush():
                     tts_queue.put_nowait(clause)
@@ -470,6 +545,27 @@ class LLMProcessor(Processor):
                 await tts_task
             if advance_cursor:
                 self._cursor_seq = max(self._cursor_seq, latest_seq)
+        except Exception as exc:
+            if tts_task is not None and not tts_task.done():
+                tts_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tts_task
+            if user_query is not None and not stream_completed:
+                detail = _format_error_detail(exc)
+                partial = "".join(buf).strip()
+                err_body = f"{partial}\n\n[Error: {detail}]" if partial else detail
+                with contextlib.suppress(RuntimeError):
+                    await ctx.emit_card(
+                        plugin=self.id,
+                        kind="error",
+                        title=title,
+                        body=err_body,
+                        card_id=card_id,
+                        reply_to=reply_to,
+                        ttl_sec=self.ttl_sec,
+                        source=self.id,
+                    )
+            raise
         except BaseException:
             if tts_task is not None and not tts_task.done():
                 tts_task.cancel()
