@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from sidear import __version__
 from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
@@ -40,7 +43,7 @@ class CardCreateRequest(BaseModel):
     kind: str
     title: str
     body: str
-    ttl_sec: float | None = None
+    ttl_sec: float | None = Field(default=None, allow_inf_nan=False)
 
 
 def _normalize_origin(raw: str) -> str | None:
@@ -48,7 +51,10 @@ def _normalize_origin(raw: str) -> str | None:
     text = raw.strip()
     if not text:
         return None
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         return None
@@ -119,6 +125,16 @@ def create_app(
     app = FastAPI(title="Sidear", version=__version__)
     app.state.sessions = manager
     app.state.shutdown_event = shutdown_event
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        detail = jsonable_encoder(
+            exc.errors(),
+            custom_encoder={float: lambda v: v if math.isfinite(v) else str(v)},
+        )
+        return JSONResponse(status_code=422, content={"detail": detail})
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_cors,
@@ -166,10 +182,14 @@ def create_app(
         ctx = _require_session(session_id)
 
         async def _event_gen() -> AsyncIterator[str]:
+            def _format_sse(ev: Any) -> str:
+                return f"id: {ev.seq}\nevent: {ev.type.value}\ndata: {ev.model_dump_json()}\n\n"
+
             stream = ctx.bus.subscribe_stream(since_seq=since_seq)
             iterator = stream.__aiter__()
             next_task: asyncio.Task[Any] | None = None
             shutdown_task: asyncio.Task[Any] | None = None
+            exhausted = False
             try:
                 while not shutdown_event.is_set() and not await request.is_disconnected():
                     if next_task is None:
@@ -181,22 +201,35 @@ def create_app(
                         timeout=sse_heartbeat_sec,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if next_task in done:
+                        try:
+                            event = next_task.result()
+                        except StopAsyncIteration:
+                            next_task = None
+                            exhausted = True
+                            break
+                        next_task = None
+                        yield _format_sse(event)
+                        continue
                     if shutdown_task in done or shutdown_event.is_set():
                         break
-                    if not done:
-                        yield ": keepalive\n\n"
-                        continue
-                    try:
-                        event = next_task.result()
-                    except StopAsyncIteration:
+                    yield ": keepalive\n\n"
+
+                if shutdown_event.is_set() and not exhausted:
+                    while not await request.is_disconnected():
+                        if next_task is None:
+                            next_task = asyncio.create_task(iterator.__anext__())
+                        if not next_task.done():
+                            done, _ = await asyncio.wait({next_task}, timeout=0.05)
+                            if not done:
+                                break
+                        try:
+                            event = next_task.result()
+                        except StopAsyncIteration:
+                            next_task = None
+                            break
                         next_task = None
-                        break
-                    next_task = None
-                    yield (
-                        f"id: {event.seq}\n"
-                        f"event: {event.type.value}\n"
-                        f"data: {event.model_dump_json()}\n\n"
-                    )
+                        yield _format_sse(event)
             finally:
                 for task in (next_task, shutdown_task):
                     if task is not None:

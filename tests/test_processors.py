@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import array
 import asyncio
+import gc
 import io
 import json
 import math
 import os
+import signal
 import socket
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -42,7 +45,7 @@ from sidear.processors import (
     MockASRProcessor,
     pcm16_rms,
 )
-from sidear.server import create_app
+from sidear.server import create_app, signal_shutdown
 from sidear.sinks import CliSubtitleSink
 from sidear.sinks.cli_subtitle import _HEX_TO_ANSI
 from sidear.sources import FileReplaySource
@@ -1271,3 +1274,320 @@ async def test_cli_uvicorn_graceful_shutdown_with_active_sse_client() -> None:
     await asyncio.sleep(0)
     assert srv2.should_exit is True
     assert app2.state.shutdown_event.is_set()
+
+
+async def test_deepseek_asr_delta_cannot_overtake_inflight_finalize() -> None:
+    # Part A: slow final1 + fast delta2 must preserve strict [seg_1, seg_2] order.
+    final1_started = asyncio.Event()
+    release_final1 = asyncio.Event()
+    call_idx = 0
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            final1_started.set()
+            await release_final1.wait()
+            return httpx.Response(200, json={"request_id": "f1", "text": "first utterance"})
+        if call_idx == 2:
+            return httpx.Response(200, json={"request_id": "d2", "text": "second delta"})
+        return httpx.Response(200, json={"request_id": "f2", "text": "second utterance"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        ctx = SessionContext("ds-order-delta")
+        asr = DeepSeekASRProcessor(
+            api_key="test-key",
+            silence_ms=500,
+            min_speech_ms=300,
+            emit_deltas=True,
+            http_client=client,
+        )
+        asr.delta_interval_ms = 400
+        rt = SidearRuntime(ctx).add_processor(asr)
+        await rt.start()
+        try:
+            # Utterance 1: 0.35s speech (< delta_interval_ms) + 0.6s silence -> slow final1
+            await ctx.push_audio("mic", _tone_pcm(0.35))
+            await ctx.push_audio("mic", _silence_pcm(0.6))
+            await ctx.bus.drain()
+            await asyncio.wait_for(final1_started.wait(), timeout=2.0)
+
+            # Utterance 2: 0.5s speech (>= delta_interval_ms) spawns delta2 while final1 in-flight
+            await ctx.push_audio("mic", _tone_pcm(0.5))
+            await ctx.bus.drain()
+            await asyncio.sleep(0.05)
+            # delta2 MUST wait behind final1 so seg_2 cannot be inserted before seg_1!
+            assert ctx.segments == []
+
+            release_final1.set()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+            assert [(s.seg_id, s.is_final) for s in ctx.segments] == [
+                ("mic_seg_1", True),
+                ("mic_seg_2", False),
+            ]
+
+            await ctx.push_audio("mic", _silence_pcm(0.6))
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.bus.drain()
+        finally:
+            await rt.stop()
+
+    assert [(s.seg_id, s.text) for s in ctx.segments] == [
+        ("mic_seg_1", "first utterance"),
+        ("mic_seg_2", "second utterance"),
+    ]
+
+    # Part B: cancelling delta2 when utterance 2 finalizes must NOT cancel in-flight final1!
+    final1_b_started = asyncio.Event()
+    release_final1_b = asyncio.Event()
+    call_b = 0
+
+    async def handler_b(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_b
+        call_b += 1
+        if call_b == 1:
+            final1_b_started.set()
+            await release_final1_b.wait()
+            return httpx.Response(200, json={"request_id": "fb1", "text": "first intact"})
+        return httpx.Response(200, json={"request_id": "fb2", "text": "second after first"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_b)) as client:
+        ctx_b = SessionContext("ds-order-cancel-delta")
+        asr_b = DeepSeekASRProcessor(
+            api_key="test-key",
+            silence_ms=500,
+            min_speech_ms=300,
+            emit_deltas=True,
+            http_client=client,
+        )
+        asr_b.delta_interval_ms = 400
+        rt_b = SidearRuntime(ctx_b).add_processor(asr_b)
+        await rt_b.start()
+        try:
+            await ctx_b.push_audio("mic", _tone_pcm(0.35))
+            await ctx_b.push_audio("mic", _silence_pcm(0.6))
+            await ctx_b.bus.drain()
+            await asyncio.wait_for(final1_b_started.wait(), timeout=2.0)
+
+            # Utterance 2 spawns delta2 waiting on final1, then immediately finalizes
+            await ctx_b.push_audio("mic", _tone_pcm(0.5))
+            await ctx_b.push_audio("mic", _silence_pcm(0.6))
+            await ctx_b.bus.drain()
+
+            release_final1_b.set()
+            await asr_b.wait_idle()
+            await ctx_b.bus.drain()
+        finally:
+            await rt_b.stop()
+
+    assert [(s.seg_id, s.text) for s in ctx_b.segments] == [
+        ("mic_seg_1", "first intact"),
+        ("mic_seg_2", "second after first"),
+    ]
+
+
+async def test_mcp_read_tools_concurrent_with_session_mutations_no_race() -> None:
+    sessions = SessionManager()
+    ctx = sessions.create("stress")
+    ctx.context_docs["doc_0"] = "initial"
+    bridge = McpBridge(sessions, default_session_id="stress")
+    stop_readers = asyncio.Event()
+
+    async def _writer() -> None:
+        for i in range(150):
+            await ctx.emit(
+                EventType.TRANSCRIPT_FINAL,
+                source="asr",
+                payload={
+                    "seg_id": f"seg_{i}",
+                    "track": "mic",
+                    "speaker_id": f"spk_{i % 25}",
+                    "text": f"line {i}",
+                },
+            )
+            await ctx.patch_state(f"ns_{i % 15}", {"v": i}, op="replace")
+            ctx.context_docs[f"doc_{i}"] = f"content {i}"
+            if i % 5 == 0:
+                await asyncio.sleep(0)
+        stop_readers.set()
+
+    async def _reader(tool_name: str, args: dict[str, Any]) -> int:
+        calls = 0
+        while not stop_readers.is_set() or calls < 10:
+            res = await bridge.mcp.call_tool(tool_name, args)
+            assert not getattr(res, "isError", False)
+            data = _decode_tool_json(res)
+            assert data["session_id"] == "stress"
+            calls += 1
+            await asyncio.sleep(0)
+        return calls
+
+    results = await asyncio.gather(
+        _writer(),
+        _reader("session_get_transcript", {"limit": 50}),
+        _reader("session_get_speakers", {"include_merged": True}),
+        _reader("session_get_state", {}),
+        _reader("session_get_context", {}),
+    )
+    assert all(count >= 10 for count in results[1:])
+    await sessions.close_all()
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+async def test_cli_uvicorn_replay_no_hold_delivers_all_trailing_events_to_sse(
+    tmp_path: Path,
+    realtime: bool,
+) -> None:
+    wav_path = _write_wav(tmp_path / f"no_hold_{realtime}.wav", _tone_pcm(0.3))
+    start_gate = asyncio.Event()
+
+    class _GatedReplaySource(FileReplaySource):
+        async def run(self, run_ctx: SessionContext) -> None:
+            await start_gate.wait()
+            await super().run(run_ctx)
+
+    server_ref: list[_SidearUvicornServer] = []
+    app_ref: list[Any] = []
+
+    def _on_done() -> None:
+        if app_ref:
+            signal_shutdown(app_ref[0])
+        if server_ref:
+            server_ref[0].should_exit = True
+
+    app, runtime = build_serve_app(
+        session_id="default",
+        asr_mode="mock",
+        enable_mcp=False,
+        enable_cli_sink=False,
+        sources=(_GatedReplaySource(wav_path, track="file", chunk_ms=300, realtime=realtime),),
+        on_sources_done=_on_done,
+    )
+    app_ref.append(app)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        timeout_graceful_shutdown=2,
+    )
+    server = _SidearUvicornServer(config, app)
+    server_ref.append(server)
+    serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+    received_types: list[str] = []
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        async def _consume_sse() -> None:
+            async with (
+                httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client,
+                client.stream("GET", "/api/sessions/default/events?since_seq=0") as resp,
+            ):
+                assert resp.status_code == 200
+                for _ in range(100):
+                    if runtime.ctx.bus._streams:
+                        break
+                    await asyncio.sleep(0.01)
+                start_gate.set()
+                async for line in resp.aiter_lines():
+                    if line.startswith("event: "):
+                        received_types.append(line.removeprefix("event: "))
+
+        sse_task = asyncio.create_task(_consume_sse())
+        await asyncio.wait_for(asyncio.gather(serve_task, sse_task), timeout=5.0)
+    finally:
+        sock.close()
+        if not serve_task.done():
+            start_gate.set()
+            signal_shutdown(app)
+            server.should_exit = True
+            await asyncio.wait_for(serve_task, timeout=3.0)
+
+    expected_types = [ev.type.value for ev in runtime.ctx.bus.history()]
+    assert expected_types == ["transcript.delta", "audio.eos", "transcript.final"]
+    assert received_types == expected_types
+
+
+async def test_cli_uvicorn_idle_sse_shutdown_fast_without_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    raised_signals: list[int] = []
+    monkeypatch.setattr(signal, "raise_signal", raised_signals.append)
+    try:
+        app, _runtime = build_serve_app(
+            session_id="default",
+            asr_mode="none",
+            enable_mcp=False,
+            enable_cli_sink=False,
+        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        port = sock.getsockname()[1]
+
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="error",
+            timeout_graceful_shutdown=2,
+        )
+        server = _SidearUvicornServer(config, app)
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                await asyncio.sleep(0.02)
+            assert server.started
+
+            sse_ready = asyncio.Event()
+
+            async def _idle_sse() -> None:
+                async with (
+                    httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client,
+                    client.stream("GET", "/api/sessions/default/events?since_seq=0") as resp,
+                ):
+                    assert resp.status_code == 200
+                    sse_ready.set()
+                    async for _line in resp.aiter_lines():
+                        pass
+
+            sse_task = asyncio.create_task(_idle_sse())
+            await asyncio.wait_for(sse_ready.wait(), timeout=2.0)
+
+            t0 = time.monotonic()
+            server.handle_exit(signal.SIGTERM, None)
+            await asyncio.wait_for(asyncio.gather(serve_task, sse_task), timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.5, f"Idle SSE shutdown took {elapsed:.3f}s (>= 0.5s)"
+            assert raised_signals == [signal.SIGTERM]
+        finally:
+            sock.close()
+            if not serve_task.done():
+                server.should_exit = True
+                await asyncio.wait_for(serve_task, timeout=3.0)
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)

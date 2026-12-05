@@ -301,7 +301,9 @@ class EventBus:
                 if stream.matches(ev.type):
                     last_sent = ev.seq
                     yield ev
-            while not self._closed:
+            while True:
+                if self._closed and stream.queue.empty():
+                    break
                 ev = await stream.queue.get()
                 if ev is None:
                     break

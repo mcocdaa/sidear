@@ -95,7 +95,7 @@ class Card(BaseModel):
     title: str
     body: str
     ts: float = Field(default_factory=time.time)
-    ttl_sec: float | None = None
+    ttl_sec: float | None = Field(default=None, allow_inf_nan=False)
 
 
 @dataclass(frozen=True, slots=True)

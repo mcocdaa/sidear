@@ -3,8 +3,7 @@ export const SPEAKER_PALETTE = [
   '#8b5cf6', '#06b6d4', '#f97316', '#84cc16',
 ] as const;
 
-const MAX_CARDS = 100;
-const MAX_SEGMENTS = 1200;
+const MAX_CARDS = 100, MAX_SEGMENTS = 1200, MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface SpeakerProfile {
   speaker_id: string;
@@ -64,7 +63,8 @@ export const sanitizeColor = (raw: unknown, fallback: string = SPEAKER_PALETTE[0
   return SAFE_COLOR.test(s) ? s : fallback;
 };
 const isCardExpired = (c: CardItem, now: number): boolean =>
-  c.ttl_sec != null && (c.ttl_sec <= 0 || c.ts + c.ttl_sec * 1000 <= now);
+  c.ttl_sec != null && (!Number.isFinite(c.ttl_sec) || c.ttl_sec <= 0 || c.ts + c.ttl_sec * 1000 <= now);
+const optTrimmed = (v: unknown): string | null | undefined => v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
 
 function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...a };
@@ -76,14 +76,14 @@ const toCard = (raw: Partial<CardItem>, fallbackTs: number): CardItem => ({
   card_id: raw.card_id || `card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
   plugin: raw.plugin || 'plugin', kind: raw.kind || 'info', title: raw.title || 'Note', body: raw.body ?? '',
   ts: toMs(raw.ts ?? fallbackTs),
-  ttl_sec: typeof raw.ttl_sec === 'number' && Number.isFinite(raw.ttl_sec) ? raw.ttl_sec : null,
+  ttl_sec: typeof raw.ttl_sec === 'number' ? (Number.isFinite(raw.ttl_sec) ? raw.ttl_sec : 0) : null,
 });
 
 export class SidearStore {
   sessionId: string;
   lastSeq = 0;
   version = 0;
-  speakers: Record<string, SpeakerProfile> = {};
+  speakers: Record<string, SpeakerProfile> = Object.create(null) as Record<string, SpeakerProfile>;
   states: Record<string, unknown> = {};
   cards: CardItem[] = [];
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
@@ -104,12 +104,13 @@ export class SidearStore {
     this.notify();
   }
 
+  private ownSpeaker(id: string): SpeakerProfile | undefined { return Object.hasOwn(this.speakers, id) ? this.speakers[id] : undefined; }
   resolveSpeakerId(rawId: string): string {
     let cur = rawId;
     const seen = new Set<string>();
     while (cur && !seen.has(cur)) {
       seen.add(cur);
-      const next = this.speakers[cur]?.merged_into;
+      const next = this.ownSpeaker(cur)?.merged_into;
       if (!next || next === cur) break;
       cur = next;
     }
@@ -117,12 +118,11 @@ export class SidearStore {
   }
 
   private ensureSpeaker(id: string): SpeakerProfile {
-    const color = SPEAKER_PALETTE[Object.keys(this.speakers).length % SPEAKER_PALETTE.length] ?? SPEAKER_PALETTE[0];
-    return (this.speakers[id] ??= { speaker_id: id, name: id, role: null, color, merged_into: null });
+    return this.ownSpeaker(id) ?? (this.speakers[id] = { speaker_id: id, name: id, role: null, color: SPEAKER_PALETTE[Object.keys(this.speakers).length % SPEAKER_PALETTE.length] ?? SPEAKER_PALETTE[0], merged_into: null });
   }
   getResolvedSpeaker(rawId: string): SpeakerProfile {
     const id = this.resolveSpeakerId(rawId);
-    return { ...(this.speakers[id] ?? { speaker_id: id, name: id, role: null, color: SPEAKER_PALETTE[0], merged_into: null }) };
+    return { ...(this.ownSpeaker(id) ?? { speaker_id: id, name: id, role: null, color: SPEAKER_PALETTE[0], merged_into: null }) };
   }
   getAliasesFor(canonicalId: string): string[] {
     return Object.keys(this.speakers).filter((id) => id !== canonicalId && this.resolveSpeakerId(id) === canonicalId).sort();
@@ -151,7 +151,7 @@ export class SidearStore {
   applySnapshot(snap: SessionSnapshot): void {
     this.sessionId = snap.session_id || this.sessionId;
     this.lastSeq = snap.last_seq ?? 0;
-    this.speakers = {};
+    this.speakers = Object.create(null) as Record<string, SpeakerProfile>;
     for (const [id, p] of Object.entries(snap.speakers ?? {})) {
       const sid = p.speaker_id || id;
       const base = this.ensureSpeaker(sid);
@@ -208,20 +208,21 @@ export class SidearStore {
     if (!id) return;
     const src = this.ensureSpeaker(id);
     let target = this.ensureSpeaker(this.resolveSpeakerId(id));
-    const merge = p['merge_into'];
-    if (typeof merge === 'string' && merge.trim() && merge.trim() !== id) {
-      const dstId = this.resolveSpeakerId(merge.trim());
+    const merge = 'merge_into' in p ? optTrimmed(p['merge_into']) : undefined;
+    if (merge === null) {
+      src.merged_into = null;
+      target = src;
+    } else if (merge !== undefined) {
+      const dstId = this.resolveSpeakerId(merge);
       if (dstId !== id) {
         target = this.ensureSpeaker(dstId);
         src.merged_into = dstId;
         for (const prof of Object.values(this.speakers)) if (prof.merged_into === id) prof.merged_into = dstId;
       }
-    } else if (merge === '' || merge === null) {
-      src.merged_into = null;
-      target = src;
     }
     if (typeof p['name'] === 'string' && p['name'].trim()) target.name = p['name'].trim();
-    if ('role' in p) target.role = typeof p['role'] === 'string' && p['role'].trim() ? p['role'].trim() : null;
+    const role = 'role' in p ? optTrimmed(p['role']) : undefined;
+    if (role !== undefined) target.role = role;
     if ('color' in p && p['color'] != null) target.color = sanitizeColor(p['color'], sanitizeColor(target.color));
     this.notify();
   }
@@ -235,7 +236,7 @@ export class SidearStore {
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
     const earliest = next.reduce((m, c) => (c.ttl_sec != null ? Math.min(m, c.ts + c.ttl_sec * 1000) : m), Infinity);
-    if (Number.isFinite(earliest)) this.expiryTimer = setTimeout(() => this.pruneExpiredCards(), Math.max(50, earliest - Date.now()));
+    if (Number.isFinite(earliest)) this.expiryTimer = setTimeout(() => this.pruneExpiredCards(), Math.min(MAX_TIMEOUT_MS, Math.max(50, earliest - Date.now())));
     if (changed) this.notify();
   }
   dispose(): void { clearTimeout(this.expiryTimer); this.listeners.clear(); }

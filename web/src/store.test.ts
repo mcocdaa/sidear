@@ -359,3 +359,157 @@ test('POST updateSpeaker does not advance store.lastSeq so ordered stream events
   assert.equal(store.lastSeq, 20);
   assert.equal(store.speakers['mic:spk_1']?.name, 'Alice');
 });
+
+test('Object.prototype speaker IDs (toString, constructor, valueOf, __proto__) never collide or crash', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  assert.equal(Object.getPrototypeOf(store.speakers), null);
+  for (const id of ['toString', 'constructor', 'valueOf', '__proto__']) {
+    const fallback = store.getResolvedSpeaker(id);
+    assert.equal(fallback.speaker_id, id);
+    assert.equal(fallback.name, id);
+  }
+
+  store.applyEvent(ev(1, 'transcript.final', { seg_id: 's1', track: 'mic', speaker_id: 'constructor', text: 'Hi', t_start: 0, t_end: 1 }));
+  store.applyEvent(ev(2, 'transcript.final', { seg_id: 's2', track: 'sys', speaker_id: '__proto__', text: 'Hello', t_start: 1, t_end: 2 }));
+  store.applyEvent(ev(3, 'transcript.final', { seg_id: 's3', track: 'sys', speaker_id: 'valueOf', text: 'Hey', t_start: 2, t_end: 3 }));
+  assert.doesNotThrow(() => {
+    store.applyEvent(ev(4, 'speaker.updated', { speaker_id: 'toString', name: 'Evil', role: 'Guest', color: '#10b981' }));
+    store.applyEvent(ev(5, 'speaker.updated', { speaker_id: '__proto__', name: 'Proto User', role: 'Host' }));
+    store.applyEvent(ev(6, 'speaker.updated', { speaker_id: 'valueOf', merge_into: 'constructor' }));
+  });
+
+  assert.equal(Object.getPrototypeOf(store.speakers), null);
+  assert.equal(Object.hasOwn(store.speakers, '__proto__'), true);
+  assert.equal(store.getResolvedSpeaker('toString').name, 'Evil');
+  assert.equal(store.getResolvedSpeaker('__proto__').name, 'Proto User');
+  assert.equal(store.getResolvedSpeaker('__proto__').role, 'Host');
+  assert.equal(store.resolveSpeakerId('valueOf'), 'constructor');
+  assert.deepEqual(store.getAliasesFor('constructor'), ['valueOf']);
+  assert.deepEqual(
+    store.getActiveSpeakers().map((s) => [s.speaker_id, s.name]),
+    [
+      ['constructor', 'constructor'],
+      ['toString', 'Evil'],
+      ['__proto__', 'Proto User'],
+    ],
+  );
+
+  const rawSnap = JSON.parse(JSON.stringify({
+    session_id: 'snap-proto',
+    last_seq: 10,
+    speakers: {
+      ['__proto__']: { speaker_id: '__proto__', name: 'SnapProto', color: '#10b981', merged_into: null },
+      toString: { speaker_id: 'toString', name: 'SnapToString', color: '#3b82f6', merged_into: null },
+      constructor: { speaker_id: 'constructor', name: 'SnapCtor', color: '#f59e0b', merged_into: null },
+    },
+    segments: [],
+    states: {},
+    cards: [],
+  })) as SessionSnapshot;
+  store.applySnapshot(rawSnap);
+  assert.equal(Object.getPrototypeOf(store.speakers), null);
+  assert.equal(store.getResolvedSpeaker('__proto__').name, 'SnapProto');
+  assert.equal(store.getResolvedSpeaker('toString').name, 'SnapToString');
+  assert.deepEqual(
+    store.getActiveSpeakers().map((s) => s.name),
+    ['SnapCtor', 'SnapProto', 'SnapToString'],
+  );
+});
+
+test('speaker.updated handles whitespace merge_into, explicit null merge_into/role, and preserves absent keys', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  store.applyEvent(ev(1, 'speaker.updated', { speaker_id: 'mic:spk_1', name: 'Alice', role: '  Host  ' }));
+  store.applyEvent(ev(2, 'speaker.updated', { speaker_id: 'sys:spk_1', name: 'Remote', role: 'Guest' }));
+  assert.equal(store.speakers['mic:spk_1']?.role, 'Host');
+
+  // Merge with padded target ID, then update with absent merge_into & role (must remain unchanged)
+  store.applyEvent(ev(3, 'speaker.updated', { speaker_id: 'sys:spk_1', merge_into: '  mic:spk_1  ' }));
+  assert.equal(store.resolveSpeakerId('sys:spk_1'), 'mic:spk_1');
+  store.applyEvent(ev(4, 'speaker.updated', { speaker_id: 'sys:spk_1', name: 'Alice Renamed' }));
+  assert.equal(store.resolveSpeakerId('sys:spk_1'), 'mic:spk_1');
+  assert.equal(store.speakers['mic:spk_1']?.name, 'Alice Renamed');
+  assert.equal(store.speakers['mic:spk_1']?.role, 'Host');
+
+  // Whitespace-only merge_into unmerges cleanly (matching Python SpeakerRegistry.update)
+  store.applyEvent(ev(5, 'speaker.updated', { speaker_id: 'sys:spk_1', merge_into: '   ' }));
+  assert.equal(store.speakers['sys:spk_1']?.merged_into, null);
+  assert.equal(store.resolveSpeakerId('sys:spk_1'), 'sys:spk_1');
+  assert.deepEqual(store.getAliasesFor('mic:spk_1'), []);
+
+  // Re-merge, then explicit null merge_into and role unmerges sys:spk_1 and clears only sys:spk_1's role
+  store.applyEvent(ev(6, 'speaker.updated', { speaker_id: 'sys:spk_1', merge_into: 'mic:spk_1' }));
+  assert.equal(store.resolveSpeakerId('sys:spk_1'), 'mic:spk_1');
+  store.applyEvent(ev(7, 'speaker.updated', { speaker_id: 'sys:spk_1', merge_into: null, role: null }));
+  assert.equal(store.speakers['sys:spk_1']?.merged_into, null);
+  assert.equal(store.speakers['sys:spk_1']?.role, null);
+  assert.equal(store.speakers['mic:spk_1']?.role, 'Host');
+
+  // Whitespace-only role clears role; explicit null role clears role; absent role preserves value
+  store.applyEvent(ev(8, 'speaker.updated', { speaker_id: 'mic:spk_1', role: '   ' }));
+  assert.equal(store.speakers['mic:spk_1']?.role, null);
+  store.applyEvent(ev(9, 'speaker.updated', { speaker_id: 'mic:spk_1', role: ' Moderator ' }));
+  assert.equal(store.speakers['mic:spk_1']?.role, 'Moderator');
+  store.applyEvent(ev(10, 'speaker.updated', { speaker_id: 'mic:spk_1', color: '#ec4899' }));
+  assert.equal(store.speakers['mic:spk_1']?.role, 'Moderator');
+  store.applyEvent(ev(11, 'speaker.updated', { speaker_id: 'mic:spk_1', role: null }));
+  assert.equal(store.speakers['mic:spk_1']?.role, null);
+});
+
+test('huge card ttl_sec (30 days) clamps setTimeout delay to <= 2_147_483_647 with no busy-loop', async (t) => {
+  const origSetTimeout = globalThis.setTimeout;
+  const delays: number[] = [];
+  globalThis.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+    delays.push(Number(delay));
+    return origSetTimeout(fn, delay, ...args);
+  }) as typeof setTimeout;
+  t.after(() => { globalThis.setTimeout = origSetTimeout; });
+
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  store.applyEvent(ev(1, 'card.emit', { card_id: 'c_30d', title: 'Long', body: 'ok', ttl_sec: 30 * 86400 }, Date.now() / 1000));
+  assert.equal(store.cards.length, 1);
+  assert.equal(delays.length, 1);
+  assert.equal(delays[0], 2_147_483_647);
+
+  // Wait 30ms via real timer: must NOT fire immediately or spin in a 1ms overflow loop
+  await new Promise((resolve) => origSetTimeout(resolve, 30));
+  assert.equal(delays.length, 1);
+  assert.equal(store.cards.length, 1);
+});
+
+test('non-finite card ttl_sec (NaN, Infinity, -Infinity) expires immediately and never sticks', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const nowSec = Date.now() / 1000;
+
+  store.applyEvent(ev(1, 'card.emit', { card_id: 'c_nan', title: 'NaN', body: '', ttl_sec: Number.NaN }, nowSec));
+  store.applyEvent(ev(2, 'card.emit', { card_id: 'c_inf', title: 'Inf', body: '', ttl_sec: Number.POSITIVE_INFINITY }, nowSec));
+  store.applyEvent(ev(3, 'card.emit', { card_id: 'c_ninf', title: '-Inf', body: '', ttl_sec: Number.NEGATIVE_INFINITY }, nowSec));
+  assert.equal(store.cards.length, 0);
+
+  // Legitimate sticky card remains sticky, but re-emitting same ID with NaN expires it
+  store.applyEvent(ev(4, 'card.emit', { card_id: 'c_sticky', title: 'Sticky', body: 'ok', ttl_sec: null }, nowSec));
+  assert.deepEqual(store.cards.map((c) => c.card_id), ['c_sticky']);
+  store.applyEvent(ev(5, 'card.emit', { card_id: 'c_sticky', title: 'Ghost', body: '', ttl_sec: Number.NaN }, nowSec));
+  assert.equal(store.cards.length, 0);
+
+  // Snapshot hydration also drops non-finite ttl_sec cards while keeping legitimate null ttl_sec
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 10,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [
+      { card_id: 'snap_nan', plugin: 'p', kind: 'info', title: 'NaN', body: '', ts: nowSec, ttl_sec: Number.NaN },
+      { card_id: 'snap_inf', plugin: 'p', kind: 'info', title: 'Inf', body: '', ts: nowSec, ttl_sec: Number.POSITIVE_INFINITY },
+      { card_id: 'snap_ok', plugin: 'p', kind: 'info', title: 'Sticky', body: '', ts: nowSec, ttl_sec: null },
+    ],
+  });
+  assert.deepEqual(store.cards.map((c) => c.card_id), ['snap_ok']);
+});

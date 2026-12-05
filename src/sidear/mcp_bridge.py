@@ -53,7 +53,7 @@ class McpBridge:
 
     def _register_tools(self) -> None:
         @self.mcp.tool()
-        def session_get_transcript(
+        async def session_get_transcript(
             session_id: str | None = None,
             final_only: bool = True,
             limit: int = 50,
@@ -79,7 +79,7 @@ class McpBridge:
             return {"session_id": ctx.session_id, "count": len(enriched), "segments": enriched}
 
         @self.mcp.tool()
-        def session_get_speakers(
+        async def session_get_speakers(
             session_id: str | None = None,
             include_merged: bool = False,
         ) -> dict[str, Any]:
@@ -93,7 +93,7 @@ class McpBridge:
             return {"session_id": ctx.session_id, "count": len(speakers), "speakers": speakers}
 
         @self.mcp.tool()
-        def session_get_state(
+        async def session_get_state(
             session_id: str | None = None,
             namespace: str | None = None,
         ) -> dict[str, Any]:
@@ -109,7 +109,7 @@ class McpBridge:
             return {"session_id": ctx.session_id, "states": dict(ctx.states)}
 
         @self.mcp.tool()
-        def session_get_context(
+        async def session_get_context(
             session_id: str | None = None,
             name: str | None = None,
         ) -> dict[str, Any]:

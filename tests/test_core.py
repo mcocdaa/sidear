@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from sidear.core import (
@@ -38,7 +39,7 @@ from sidear.core import (
     coerce_session_manager,
     pcm16_to_wav_bytes,
 )
-from sidear.server import create_app, signal_shutdown
+from sidear.server import _normalize_origin, create_app, signal_shutdown
 from sidear.sources import FileReplaySource, load_wav_as_pcm16
 
 
@@ -1461,3 +1462,172 @@ async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_excepti
         assert loop_errors == []
     finally:
         loop.set_exception_handler(prev_handler)
+
+
+async def test_bus_subscribe_stream_drains_buffered_events_on_stop() -> None:
+    bus = EventBus()
+    received: list[int] = []
+    got_first = asyncio.Event()
+    resume_consumer = asyncio.Event()
+
+    async def _consumer() -> None:
+        async for ev in bus.subscribe_stream(since_seq=0):
+            received.append(ev.seq)
+            if ev.seq == 1:
+                got_first.set()
+                await resume_consumer.wait()
+
+    task = asyncio.create_task(_consumer())
+    await asyncio.sleep(0)
+
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "1"}))
+    await asyncio.wait_for(got_first.wait(), timeout=2.0)
+
+    # Buffer seq 2 and 3 while consumer is paused, then stop the bus before resuming.
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "2"}))
+    bus.publish(Event(type=EventType.CARD_EMIT, source="p", payload={"title": "3"}))
+    await bus.stop()
+
+    resume_consumer.set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert received == [1, 2, 3]
+
+    # Subscribing after bus.stop() still replays history and terminates without hanging.
+    post_stop = [ev.seq async for ev in bus.subscribe_stream(since_seq=0)]
+    assert post_stop == [1, 2, 3]
+
+
+def test_server_ws_malformed_ipv6_origin_and_host_rejected_without_500(tmp_path: Path) -> None:
+    assert _normalize_origin("http://[invalid") is None
+    assert _normalize_origin("http://[::1") is None
+    assert _normalize_origin("http://::1]") is None
+
+    manager = SessionManager()
+    manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    with TestClient(app) as client:
+        bad_header_sets = (
+            {"Origin": "http://[invalid"},
+            {"Origin": "http://[::1"},
+            {"Origin": "https://evil.example", "Host": "[invalid"},
+        )
+        for path in ("/ws/sessions/s1/events", "/ws/sessions/s1/audio/mic"):
+            for headers in bad_header_sets:
+                with (
+                    pytest.raises(WebSocketDisconnect) as exc_info,
+                    client.websocket_connect(path, headers=headers),
+                ):
+                    pass
+                assert exc_info.value.code == 1008
+
+
+async def test_speaker_updated_whitespace_and_null_parity(tmp_path: Path) -> None:
+    manager = SessionManager()
+    ctx = manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    await ctx.update_speaker("mic:spk_1", name="Alice", role="Host")
+    await ctx.update_speaker("sys:spk_1", name="Bob", role="Guest", merge_into="mic:spk_1")
+    assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
+
+    # Whitespace merge_into via REST unmerges and normalizes wire payload to ""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        res_unmerge = await client.post(
+            "/api/sessions/s1/speakers/sys:spk_1",
+            json={"merge_into": "   "},
+        )
+        assert res_unmerge.status_code == 200
+        assert res_unmerge.json()["speaker"]["merged_into"] is None
+        assert res_unmerge.json()["event"]["payload"]["merge_into"] == ""
+        assert ctx.speakers.resolve("sys:spk_1") == "sys:spk_1"
+
+        res_role = await client.post(
+            "/api/sessions/s1/speakers/mic:spk_1",
+            json={"role": "   "},
+        )
+        assert res_role.status_code == 200
+        assert res_role.json()["speaker"]["role"] is None
+        assert res_role.json()["event"]["payload"]["role"] == ""
+
+    # Raw speaker.updated with explicit None unmerges + clears role and normalizes wire payload
+    await ctx.update_speaker("sys:spk_1", role="Guest", merge_into="mic:spk_1")
+    assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
+    ev_null = await ctx.emit(
+        EventType.SPEAKER_UPDATED,
+        source="api",
+        payload={"speaker_id": "sys:spk_1", "merge_into": None, "role": None},
+    )
+    assert ev_null.payload["merge_into"] == ""
+    assert ev_null.payload["role"] == ""
+    raw_sys = ctx.speakers.get("sys:spk_1", resolve_alias=False)
+    assert raw_sys is not None
+    assert raw_sys.merged_into is None
+    assert raw_sys.role is None
+
+    # Absent merge_into / role keys remain no-ops and are not injected into payload
+    await ctx.update_speaker("sys:spk_1", role="Panelist", merge_into="mic:spk_1")
+    ev_absent = await ctx.emit(
+        EventType.SPEAKER_UPDATED,
+        source="api",
+        payload={"speaker_id": "sys:spk_1", "name": "Alice (Renamed)"},
+    )
+    assert "merge_into" not in ev_absent.payload
+    assert "role" not in ev_absent.payload
+    assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
+    assert ctx.speakers.get("mic:spk_1").role == "Panelist"  # type: ignore[union-attr]
+    await manager.close_all()
+
+
+async def test_card_non_finite_ttl_rejected_with_422_and_atomic_seq_rollback(
+    tmp_path: Path,
+) -> None:
+    manager = SessionManager()
+    ctx = manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    ev1 = await ctx.emit_card(plugin="p", kind="k", title="valid-1", body="ok", ttl_sec=10.0)
+    assert ev1.seq == 1
+
+    stream_seen: list[Event] = []
+
+    async def _watch_stream() -> None:
+        async for ev in ctx.bus.subscribe_stream(since_seq=1):
+            stream_seen.append(ev)
+
+    watcher = asyncio.create_task(_watch_stream())
+    await asyncio.sleep(0)
+
+    # Non-finite ttl_sec via emit_card raises ValidationError with atomic seq rollback
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            await ctx.emit_card(plugin="p", kind="k", title="ghost", body="bad", ttl_sec=bad)
+    assert ctx.bus.last_seq == 1
+    assert len(ctx.cards) == 1
+    assert stream_seen == []
+
+    # REST POST with raw JSON NaN / Infinity / -Infinity returns HTTP 422 and zero ghost broadcast
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for raw_ttl in ("NaN", "Infinity", "-Infinity"):
+            raw_body = (
+                f'{{"plugin":"p","kind":"k","title":"bad","body":"b","ttl_sec":{raw_ttl}}}'
+            ).encode()
+            resp = await client.post(
+                "/api/sessions/s1/cards",
+                content=raw_body,
+                headers={"Content-Type": "application/json"},
+            )
+            assert resp.status_code == 422
+
+    assert ctx.bus.last_seq == 1
+    assert len(ctx.cards) == 1
+    assert stream_seen == []
+
+    # Next valid card commits cleanly at seq == 2 with zero gaps
+    ev2 = await ctx.emit_card(plugin="p", kind="k", title="valid-2", body="ok")
+    assert ev2.seq == 2
+    await ctx.close()
+    await asyncio.wait_for(watcher, timeout=2.0)
+    assert [ev.seq for ev in stream_seen] == [2]

@@ -209,8 +209,15 @@ class DeepSeekASRProcessor(Processor):
             state.last_delta_ms = total_ms
             seg_id = state.seg_id
             state.delta_task = self._spawn_asr(
-                ctx, EventType.TRANSCRIPT_DELTA, track, seg_id, bytes(state.buf),
-                state.t_start, state.t_end, stale_check=lambda: state.seg_id != seg_id,
+                ctx,
+                EventType.TRANSCRIPT_DELTA,
+                track,
+                seg_id,
+                bytes(state.buf),
+                state.t_start,
+                state.t_end,
+                wait_for=state.last_finalize_task,
+                stale_check=lambda: state.seg_id != seg_id,
             )
 
     async def wait_idle(self) -> None:
@@ -283,7 +290,9 @@ class DeepSeekASRProcessor(Processor):
     ) -> asyncio.Task[None]:
         async def _run() -> None:
             if wait_for is not None and not wait_for.done():
-                await asyncio.gather(wait_for, return_exceptions=True)
+                await asyncio.wait({wait_for})
+            if stale_check is not None and stale_check():
+                return
             try:
                 text = await self._transcribe_pcm(pcm, track, sample_rate=ctx.audio.sample_rate)
                 if not text or (stale_check is not None and stale_check()):

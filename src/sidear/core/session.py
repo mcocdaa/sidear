@@ -217,12 +217,22 @@ class SessionContext:
             speaker_id = str(payload["speaker_id"])
             if not speaker_id:
                 raise ValueError("speaker_id must be non-empty")
+            merge_into: str | None = None
+            if "merge_into" in payload:
+                raw_merge = payload["merge_into"]
+                merge_into = "" if raw_merge is None else str(raw_merge).strip()
+                payload["merge_into"] = merge_into
+            role: str | None = None
+            if "role" in payload:
+                raw_role = payload["role"]
+                role = "" if raw_role is None else str(raw_role).strip()
+                payload["role"] = role
             self.speakers.update(
                 speaker_id,
                 name=payload.get("name"),
-                role=payload.get("role"),
+                role=role,
                 color=payload.get("color"),
-                merge_into=payload.get("merge_into"),
+                merge_into=merge_into,
             )
 
         elif event.type == EventType.STATE_PATCH:
