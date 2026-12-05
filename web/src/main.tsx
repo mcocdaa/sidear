@@ -195,7 +195,14 @@ export function App() {
               : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
             onClick={toggleWebAudio}
           >
-            <span aria-hidden="true">{webAudio ? '🔊' : '🔇'}</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              {webAudio ? (
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07 M19.07 4.93a10 10 0 0 1 0 14.14" />
+              ) : (
+                <path d="M22 9l-6 6 M16 9l6 6" />
+              )}
+            </svg>
             <span>Web Audio</span>
           </button>
           {activeMedia && (
@@ -205,7 +212,10 @@ export function App() {
               title={`Stop ${activeMedia.channel} playback`}
               onClick={() => stopPlayback(activeMedia.channel)}
             >
-              ⏹ Stop
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+              <span>Stop</span>
             </button>
           )}
           <button type="button" class={`btn${focusMode ? ' btn-primary' : ''}`} aria-pressed={focusMode} title="CC Focus Mode (F)" onClick={() => setFocusMode((v) => !v)}>CC Focus</button>
