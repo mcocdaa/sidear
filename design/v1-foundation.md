@@ -42,15 +42,15 @@
 
 ## 3. 自底向上四层路线（严格依赖序 L0 → L1 → L2 → L3）
 
-### L0：内核最小原语补完（极克制，只加必要边界）
+### L0：内核最小原语补完（已落地）
 - **交互通道（8 → 9 事件）**：新增 `EventType.USER_INPUT = "user.input"`（统一文字与 PTT 提问）；`Card` 与 `MediaOut` 仅加可选 `reply_to`，不引入 `chat.*`/`assistant.reply`/`media.cancel` 等冗余事件。
 - **轨道角色与日志卫生**：`TrackRole(ambient|query)` + `query` 轨豁免 `--record`；`AudioRingBuffer` 支持 per-track `sample_rate`；`TranscriptSegment` 补 `seq` 与会话相对时钟 `t_session`；`EventBus._log` 排除高频 `transcript.delta`（保留实时派发与 `snapshot()` 活跃段）；`GatePolicy.min_chars` 仅作用于 `transcript.*`；`ws_ingest` 支持 `?role=` 与长连接 JSON `{"type":"eos"}`。
 - **流式 `MediaStore` 与动态组合**：新增内存流式 `MediaStore` + `media.out` 抢占字段 + `POST /media/stop`；`SidearRuntime` 保留 `Subscription` 句柄支持运行中 `attach_*`/`detach_*`/`list_plugins()`；`SessionManager` 接管多会话与 runtime 生命周期；HTTP 与 MCP 补齐读写对等（`POST /inputs`、`PUT/DELETE /context/{name}`、MCP `since_seq`/搜索/`get_inputs`/`update_speaker`/`emit_media`）；Web Sink 同步 `user.input` 与默认静音的可抢占 `media.out` 队列。
 
-### L1：真实物理音频闭环 + 低延迟流式 ASR（分水岭，必须先于场景插件跑通）
-- **宿主机薄侧车 `sidear-io`**：仅通过 Sidear 冻结 HTTP/WS 协议通信（与内核零耦合），落地 4 块积木——排己系统回环 + `mic`（20–32ms 帧）/ `WH_KEYBOARD_LL` 全局 PTT 私有轨 / 单一播报权 `<25ms` 硬打断播放器 / 崩溃自恢复压低原声。
-- **低延迟前端**：`Silero VAD`（512 采样 = 32ms @ 16kHz，抗 BGM/游戏音效）+ 1 个真流式 WS ASR（Soniox 或豆包 SAUC，可选本地 Sherpa-ONNX 离线兜底）；保留 DeepSeek ASR 作零额外 Key 兜底。
-- **验收门槛**：接入真实会议或视频流，实现 `<500ms` 中英分色字幕 + 私有 PTT 零回环录入。
+### L1：真实物理音频闭环（`sidear-io` 已落地，流式 ASR 按需升级）
+- **统一跨平台 Rust 宿主机薄侧车 `sidear-io`（已落地，Linux + Windows）**：仅通过 Sidear 冻结 HTTP/WS 协议通信（与内核零耦合），单一二进制落地 4 块积木——排己系统回环 + 可选 `mic`（默认关闭防声学回环，默认 20ms 帧）/ 私有 `?role=query` PTT 轨（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端 `Enter` 切换）/ 单一播报权 `<25ms` 硬打断 `media.out` 播放器 / Windows 崩溃自恢复 `ISimpleAudioVolume` 压低原声。Linux 侧通过 `libc::dlopen("libpulse-simple.so.0")` 零 `-dev` 头文件适配 PulseAudio / PipeWire-Pulse 与 WSLg；Windows 侧基于 `wasapi` + `windows` 实现 `EXCLUDE_TARGET_PROCESS_TREE(self_pid)` 进程排己回环与可选 `--include-pid`。
+- **ASR 默认复用与可选低延迟升级**：默认直接复用现有 `DeepSeekASRProcessor`（零新增 Key 即可跑通完整真实音频闭环）；当场景需要 `<500ms` 实时同传字幕或单轨说话人分色时，再按需平滑挂接 `Silero VAD`（512 采样 = 32ms @ 16kHz）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX 离线兜底）。
+- **CI 与标签发布**：PR/Push CI 在 Linux 与 Windows 双平台运行 `cargo clippy --all-targets -- -D warnings` 与 `cargo test`；仅推送 `v*` 标签时触发 Release workflow 构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）。
 
 ### L2：双轨通用认知层 + 防积压流式 TTS
 - **快轨 `LLMProcessor`**：OpenAI 兼容流式客户端，支持 `state.patch`（滚动纪要）、流式 upsert `card.emit`（即时追问/术语卡）、以及句级流式直通 `TTSBackend → MediaStore`（挂听电台/同传，内建 `SKIP` 静默优先 + 深度 1 覆盖 + 硬 TTL）。
@@ -66,11 +66,11 @@
 ## 4. 已核实的平台约束与开工前必测项
 
 ### 4.1 宿主机音频 I/O（已在本机 WSL2 + 官方文档核实）
-- **WSLg PulseAudio 不可用**：`unix:/mnt/wslg/PulseServer` 仅为 RDP 默认麦/扬声器桥，无系统回环、无进程排除、无混音器与全局热键 → 原生 Windows 薄侧车 `sidear-io` 为物理刚需。
-- **网络直通已就绪**：本机已启用 **WSL2 Mirrored Networking**，Windows 侧直连 `127.0.0.1:8765` 即达 WSL2 `sidear serve` 且绕开 VPN TUN（本机 `binfmt_misc` 未注册 `WSLInterop`，侧车需在 Windows 侧原生启动）。
+- **WSLg PulseAudio 边界**：`unix:/mnt/wslg/PulseServer`（`RDPSink.monitor`）可供 Linux/WSL2 侧音频采集、播报与端到端冒烟，但仅为 RDP 音频桥，无法采集 Windows 宿主机其他桌面进程音频，也无进程排己、按应用混音与全局热键 → 采集 Windows 桌面应用仍须在 Windows 宿主机原生运行 `sidear-io`。
+- **网络直通已就绪**：本机已启用 **WSL2 Mirrored Networking**，Windows 侧直连 `127.0.0.1:8765` 即达 WSL2 `sidear serve` 且绕开 VPN TUN（本机 `binfmt_misc` 未注册 `WSLInterop`，Windows 侧车需在 Windows 侧原生启动）。
 - **WASAPI Process Loopback 硬陷阱（Win10 20348+ / Win11）**：`GetMixFormat()`/`GetBufferSize()`/`GetDevicePeriod()` 返回 `E_NOTIMPL`，必须显式传 `WAVEFORMATEX` + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`；静音时返回 0 包，不得阻塞时钟同步；`ISimpleAudioVolume` 修改会持久化进注册表，必须落盘快照并在退出/崩溃重启时恢复。
 - **全局 PTT 热键**：`RegisterHotKey` 无松键事件，必须用 `WH_KEYBOARD_LL`（回调严格无锁 `<1ms`，按下 `<25ms` 硬停播报，松开即发 `eos`；高权限全屏游戏触发 UIPI 时提供 toggle-PTT 兜底）。
-- **实现选型与跨 OS 陷阱**：**Rust**（`wasapi` crate 原生封装 `EXCLUDE_TARGET_PROCESS_TREE`，~3–5MB 单文件无 GC 停顿）为主选；本机 WSL2 与 Windows 均预装 `.NET 10.0.201`，适合零配置 Win11 物理 Spike。后续跨 OS 路线需注意：macOS 14.2+ `CATapDescription` 需签名包声明 `NSAudioCaptureUsageDescription`（TCC 被拒时 API 仍返回 `noErr` 但吐全零 PCM）；Linux PipeWire 须用独立虚拟 Sink 播放，绝不回环采集同一 Sink。
+- **实现落地与跨 OS 陷阱**：统一 **Rust** 侧车（`sidear-io/`，无 GC 停顿）已落地 Linux（运行时 `dlopen("libpulse-simple.so.0")`，免 `-dev` 头文件）与 Windows（`wasapi` + `windows` 原生封装 `EXCLUDE_TARGET_PROCESS_TREE`）。后续跨 OS 路线需注意：macOS 14.2+ `CATapDescription` 需签名包声明 `NSAudioCaptureUsageDescription`（TCC 被拒时 API 仍返回 `noErr` 但吐全零 PCM）；Linux PipeWire 多应用精细路由可进一步结合独立虚拟 Sink 避免回环采集同一 Sink。
 
 ### 4.2 常驻只读 Agent 后端（已在本机实测 `codex 0.172.0` 与 `agy 1.5.24`）
 - **`codex 0.172.0`（最完整托管后端）**：实测 `codex app-server --stdio` + `--strict-config` + `-c sandbox_mode="read-only"` + `-c approval_policy="on-request"` + 内联 `mcp_servers.sidear.url` 与 `enabled_tools` 可零修改 `~/.codex/config.toml` 启动；支持 `thread/start`（静默 0 token）、`turn/start`、`turn/steer`、`turn/interrupt`，且在 server→client 审批回调中代码级拒绝一切非 `sidear` 工具（因 `app-server` 无 `--ignore-user-config`，需借审批回调或隔离 `CODEX_HOME` 阻断用户全局 MCP）。

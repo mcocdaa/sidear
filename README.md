@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/mcocdaa/sidear/actions/workflows/ci.yml/badge.svg)](https://github.com/mcocdaa/sidear/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![sidear-io](https://img.shields.io/badge/sidear--io-Rust%20Linux%20%2B%20Windows-DEA584?style=flat-square&logo=rust&logoColor=white)](sidear-io/)
 [![Web Sink](https://img.shields.io/badge/Web%20Sink-Preact%20%2B%20TS%20%2B%20Vite-673AB8?style=flat-square&logo=preact&logoColor=white)](web/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
@@ -23,7 +24,7 @@ Sidear separates **Core** (`AudioRingBuffer` + `MediaStore` + `EventBus` + `Sess
 
 ```mermaid
 flowchart LR
-    SRC["Source Plugins (FileReplay / WS PCM / Live Capture)"] -->|"PCM16LE + role + audio.eos"| CORE
+    SRC["Source Plugins (FileReplay / WS PCM / sidear-io)"] -->|"PCM16LE + role + audio.eos"| CORE
 
     subgraph CORE["Sidear Core (Python)"]
         BUF["AudioRingBuffer & MediaStore (in-memory, audio_ref / media_id)"]
@@ -61,17 +62,17 @@ See [design/architecture.md](design/architecture.md) for the single-path kernel 
 
 ---
 
-## Current Scope (v0 + L0) vs. Roadmap (L1–L3)
+## Current Scope (v0 + L0 + L1 Audio I/O) vs. Roadmap (L1 ASR Upgrade & L2–L3)
 
-Sidear builds strictly bottom-up: **v0 + L0** locks the minimal single-path kernel, interactive `user.input`, `TrackRole` privacy boundary, progressive `MediaStore`, and HTTP/MCP parity before layering OS audio I/O (L1), universal cognition + TTS (L2), and thin scenario presets (L3).
+Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O** locks the minimal single-path kernel, interactive `user.input`, `TrackRole` privacy boundary, progressive `MediaStore`, HTTP/MCP parity, and the unified Rust `sidear-io` Linux/Windows audio sidecar before layering optional low-latency streaming ASR, universal cognition + TTS (L2), and thin scenario presets (L3).
 
-| Layer | Implemented Now (v0 + L0) | Roadmap (L1–L3 — zero core forks) |
+| Layer | Implemented Now (v0 + L0 + L1 Audio I/O) | Roadmap (L1 ASR Upgrade & L2–L3 — zero core forks) |
 |---|---|---|
 | **Core** | `AudioRingBuffer` (memory-only default, per-track `TrackRole` & `sample_rate`, private `query` skips WAV), progressive memory-only `MediaStore`, `EventBus` (9 canonical events, `_log` excludes `audio.chunk`/`transcript.delta`, explicit `("*",)` wildcard, bounded UI streams, atomic `seq`) + `GatePolicy`, `SessionContext` (`inputs`, `t_session`, `Card.reply_to`, `MediaOut`) + `SpeakerRegistry` + `SessionManager` (runtime ownership), live attach/detach `SidearRuntime` | Thin declarative preset loader outside `core/` |
 | **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, persistent `?role=` WS; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools) | Authenticated remote gateway (external proxy) |
-| **Sources** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`) | Native host thin sidecar `sidear-io` (L1: Windows WASAPI process-excluded loopback + `WH_KEYBOARD_LL` global PTT + interruptible playback; later macOS `CATapDescription` & Linux PipeWire) |
-| **Processors** | `DeepSeekASRProcessor` (BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` (offline deterministic ASR + `query` support) | L1: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); L2: 1 composable streaming `LLMProcessor`, managed read-only `AgentProcessor` (`codex`/`agy`), streaming `TTSBackend`; L3: specialist `AudioLLMProcessor` |
-| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC) + lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, preemptible `media.out` ticker with Web Audio muted by default) | `AudioOutSink` (in-process/sidecar interruptible audio), opt-in `JsonlArchiveSink` + `/export?format=md\|json` (Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
+| **Sources & Audio I/O** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`), unified Rust host sidecar **`sidear-io/`** (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` + Windows WASAPI self-excluded loopback, `WH_KEYBOARD_LL` / terminal PTT, `<25ms` interruptible `media.out` playback, crash-safe Windows ducking) | macOS `CATapDescription` backend in `sidear-io` |
+| **Processors** | `DeepSeekASRProcessor` (default BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` (offline deterministic ASR + `query` support) | Optional L1 upgrade when `<500ms` live translation or single-track diarization is needed: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); L2: 1 composable streaming `LLMProcessor`, managed read-only `AgentProcessor` (`codex`/`agy`), streaming `TTSBackend`; L3: specialist `AudioLLMProcessor` |
+| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, and lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, preemptible `media.out` ticker with Web Audio muted by default) | Opt-in `JsonlArchiveSink` + `/export?format=md\|json` (Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
 
 ---
 
@@ -81,6 +82,7 @@ Sidear builds strictly bottom-up: **v0 + L0** locks the minimal single-path kern
 
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 22+** (only needed to build or develop the Web Sink under `web/`)
+- **Rust (stable)** (optional — only needed to build `sidear-io` from source; prebuilt Linux & Windows `.exe` binaries are published on GitHub Releases for `v*` tags)
 - Optional BYO API key (`DEEPSEEK_API_KEY` for live DeepSeek ASR; offline tests and `--asr mock` require no API keys)
 
 ### 1. Install & Configure
@@ -130,12 +132,60 @@ For frontend development with hot reload (`http://localhost:5173`, proxying `/ap
 cd web && npm run dev
 ```
 
-### 3. Verify Offline (No API Keys Required)
+### 3. Live Audio I/O Sidecar (`sidear-io`)
+
+`sidear-io` (`sidear-io/`) is a single-binary Rust audio sidecar for **Linux / WSL2** (runtime `dlopen("libpulse-simple.so.0")` for PulseAudio / PipeWire-Pulse / WSLg — zero `-dev` headers needed) and **Windows** (native WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT, and crash-safe `ISimpleAudioVolume` ducking). It speaks only Sidear's frozen HTTP/WS wire contract.
+
+- **Prebuilt binaries**: Git tags matching `v*` automatically build and publish `sidear-io-linux-x86_64` and `sidear-io-windows-x86_64.exe` (with `.sha256` checksums) on [GitHub Releases](https://github.com/mcocdaa/sidear/releases).
+- **Build from source**: `cd sidear-io && cargo build --release` (outputs `sidear-io/target/release/sidear-io[.exe]`).
+
+**Linux / WSL2:**
+
+```bash
+# 1. Start the Sidear server (http://127.0.0.1:8765)
+uv run --frozen sidear serve
+
+# 2. Attach sidear-io (system loopback + Enter-toggle PTT + Single Playback Authority)
+./sidear-io/target/release/sidear-io --server http://127.0.0.1:8765 --session default
+
+# Optional: specify PulseAudio/PipeWire monitor or enable ambient mic when on headphones
+./sidear-io/target/release/sidear-io --sys-device RDPSink.monitor --mic --chunk-ms 20
+```
+
+**Windows (native host — also connects directly to WSL2 `sidear serve` on `127.0.0.1:8765` with Mirrored Networking):**
+
+```powershell
+# Default: self-excluded WASAPI loopback + RightAlt global PTT + <25ms interruptible playback
+.\sidear-io-windows-x86_64.exe --server http://127.0.0.1:8765 --session default
+
+# Optional: capture one process tree, duck other apps to 15%, and bind F9 for PTT
+.\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F9
+```
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--server <URL>` | `http://127.0.0.1:8765` (`SIDEAR_SERVER`) | Sidear base URL (`http(s)://` or `ws(s)://`) |
+| `--session <ID>` | `default` (`SIDEAR_SESSION`) | Target Sidear session ID |
+| `--sys` / `--no-sys` | `--sys` (enabled) | Toggle system loopback capture (`track=sys`, `role=ambient`) |
+| `--sys-device <NAME>` | OS default monitor | Optional loopback device/monitor name (Linux tries `@DEFAULT_MONITOR@`, then `RDPSink.monitor`) |
+| `--include-pid <PID>` | unset (exclude self tree) | Windows per-process loopback PID (`INCLUDE_TARGET_PROCESS_TREE`) |
+| `--mic` / `--no-mic` | `--no-mic` (disabled) | Continuous ambient mic capture (opt-in on headphones to avoid acoustic loops) |
+| `--mic-device <NAME>` | OS default mic | Optional microphone device name |
+| `--play` / `--no-play` | `--play` (enabled) | Single Playback Authority `<25ms` interruptible `media.out` player |
+| `--ptt` / `--no-ptt` | `--ptt` (enabled) | Private `?role=query` PTT track (interrupts playback on press, flushes `{"type":"eos"}` on release) |
+| `--ptt-key <KEY>` | `RightAlt` (Win) / `Enter` (Linux) | PTT trigger key (Windows `WH_KEYBOARD_LL` hotkey or Linux terminal toggle) |
+| `--duck <0.0..=1.0>` | unset | Optional Windows OS volume ducking ratio while active (restored on exit/crash) |
+| `--chunk-ms <10..=200>` | `20` | Capture PCM frame duration in ms (`20 ms` = 640 bytes @ 16 kHz mono PCM16LE) |
+
+> **Single Playback Authority default**: `sidear-io` owns `media.out` audio playback (`--play` on by default, with Windows process-tree self-exclusion and continuous `--mic` off by default), while the Web UI leaves audio playback **OFF (muted)** by default so AI speech never feeds back into system loopback ASR.
+
+### 4. Verify Offline (No API Keys Required)
 
 ```bash
 uv run --frozen ruff check .
 uv run --frozen pytest
 cd web && npm run typecheck && npm test && npm run build
+cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
 ---

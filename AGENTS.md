@@ -39,6 +39,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 - `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, inputs, state, context, cards, streaming media)
 - `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`, 9 session tools)
 - `src/sidear/cli.py` — single-mechanism CLI (`sidear serve [--replay WAV]`, `sidear replay <wav>`, `sidear mcp`)
+- `sidear-io/` — thin unified Rust native Audio I/O sidecar (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` + Windows WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT, `<25ms` interruptible `media.out` playback, crash-safe volume ducking)
 - `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, Ask AI `user.input`, preemptible `media.out` muted by default)
 - `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`)
 
@@ -52,6 +53,7 @@ uv run --frozen sidear mcp       # pure stdio MCP server (use `sidear serve` for
 uv run --frozen pytest           # run offline tests
 uv run --frozen ruff check .     # lint
 cd web && npm run typecheck && npm test && npm run build
+cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
 ## Security & Hygiene

@@ -6,6 +6,7 @@
 
 [![CI](https://github.com/mcocdaa/sidear/actions/workflows/ci.yml/badge.svg)](https://github.com/mcocdaa/sidear/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![sidear-io](https://img.shields.io/badge/sidear--io-Rust%20Linux%20%2B%20Windows-DEA584?style=flat-square&logo=rust&logoColor=white)](sidear-io/)
 [![Web Sink](https://img.shields.io/badge/Web%20Sink-Preact%20%2B%20TS%20%2B%20Vite-673AB8?style=flat-square&logo=preact&logoColor=white)](web/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
@@ -23,7 +24,7 @@ Sidear 清晰划分为三层：**Core 流内核**（`AudioRingBuffer` + `MediaSt
 
 ```mermaid
 flowchart LR
-    SRC["Source 插件群 (WAV 回放 / WS 音频 / 实时采集)"] -->|"PCM16LE + role + audio.eos"| CORE
+    SRC["Source 插件群 (WAV 回放 / WS 音频 / sidear-io)"] -->|"PCM16LE + role + audio.eos"| CORE
 
     subgraph CORE["Sidear Core 单路径内核 (Python)"]
         BUF["AudioRingBuffer & MediaStore (默认纯内存, audio_ref / media_id)"]
@@ -61,17 +62,17 @@ flowchart LR
 
 ---
 
-## 当前已实现范围（v0 + L0）vs. 路线图（L1–L3）
+## 当前已实现范围（v0 + L0 + L1 音频 I/O）vs. 路线图（L1 ASR 升级与 L2–L3）
 
-Sidear 严格自底向上推进：**v0 + L0** 先夯实单路径内核、`user.input`、`TrackRole` 隐私边界、流式 `MediaStore` 与 HTTP/MCP 对等契约，再依次叠加宿主机物理音频闭环（L1）、通用双轨认知与 TTS（L2）及薄场景组合（L3）。
+Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O** 已夯实单路径内核、`user.input`、`TrackRole` 隐私边界、流式 `MediaStore`、HTTP/MCP 对等契约与统一 Rust 跨平台音频侧车 `sidear-io`（Linux + Windows），后续按需叠加低延迟流式 ASR、通用双轨认知与 TTS（L2）及薄场景组合（L3）。
 
-| 层级 | 当前已实现（v0 + L0） | 后续路线图（L1–L3，内核零分叉） |
+| 层级 | 当前已实现（v0 + L0 + L1 音频 I/O） | 后续路线图（L1 ASR 升级与 L2–L3，内核零分叉） |
 |---|---|---|
 | **Core 内核** | `AudioRingBuffer`（默认纯内存、per-track `TrackRole` 与 `sample_rate`、`query` 豁免 WAV）、纯内存流式 `MediaStore`、`EventBus`（9 规范事件、`_log` 排除 `audio.chunk`/`transcript.delta`、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext`（`inputs`、`t_session`、`Card.reply_to`、`MediaOut`）+ `SpeakerRegistry` + `SessionManager`（托管 runtime）、可热插拔 `SidearRuntime` | 内核外薄预设组合加载器 |
 | **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
-| **Source 输入源** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`） | 宿主机原生薄侧车 `sidear-io`（L1：Windows WASAPI 排己回环 + `WH_KEYBOARD_LL` 全局 PTT + 可打断播报；后续 macOS `CATapDescription` 与 Linux PipeWire） |
-| **Processor 处理器** | `DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor`（离线确定性 ASR + `query` 支持） | L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；L2：1 个通用流式 `LLMProcessor`、托管只读 `AgentProcessor`（`codex`/`agy`）、流式 `TTSBackend`；L3：特化 `AudioLLMProcessor` |
-| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）+ 轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | `AudioOutSink`（进程内/侧车可打断播报）、可选 `JsonlArchiveSink` + `/export?format=md\|json`（Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
+| **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
+| **Processor 处理器** | `DeepSeekASRProcessor`（默认 BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor`（离线确定性 ASR + `query` 支持） | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；L2：1 个通用流式 `LLMProcessor`、托管只读 `AgentProcessor`（`codex`/`agy`）、流式 `TTSBackend`；L3：特化 `AudioLLMProcessor` |
+| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | 可选 `JsonlArchiveSink` + `/export?format=md\|json`（Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
 
@@ -81,6 +82,7 @@ Sidear 严格自底向上推进：**v0 + L0** 先夯实单路径内核、`user.i
 
 - **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 22+**（仅构建或开发 `web/` 前端时需要）
+- **Rust（stable）**（可选——仅从源码编译 `sidear-io` 时需要；推送 `v*` 标签后会在 GitHub Releases 发布 Linux 与 Windows `.exe` 预编译产物）
 - 可选 BYO API Key（例如配置 `DEEPSEEK_API_KEY` 启用 DeepSeek ASR；离线测试与 `--asr mock` 无需任何 API Key）
 
 ### 1. 安装与配置
@@ -130,12 +132,60 @@ uv run --frozen sidear mcp
 cd web && npm run dev
 ```
 
-### 3. 离线检查与测试（无需真实 API Key）
+### 3. 原生音频侧车（`sidear-io`）
+
+`sidear-io`（`sidear-io/`）是面向 **Linux / WSL2**（运行时 `dlopen("libpulse-simple.so.0")` 适配 PulseAudio / PipeWire-Pulse / WSLg，免 `-dev` 头文件）与 **Windows**（原生 WASAPI 排己回环、`WH_KEYBOARD_LL` 全局 PTT 与崩溃自恢复 `ISimpleAudioVolume` 压低原声）的单一二进制 Rust 侧车，仅通过 Sidear 冻结 HTTP/WS 协议通信。
+
+- **预编译产物**：推送 `v*` 标签时自动构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）至 [GitHub Releases](https://github.com/mcocdaa/sidear/releases)。
+- **源码编译**：`cd sidear-io && cargo build --release`（输出 `sidear-io/target/release/sidear-io[.exe]`）。
+
+**Linux / WSL2：**
+
+```bash
+# 1. 启动 Sidear 服务（默认 http://127.0.0.1:8765）
+uv run --frozen sidear serve
+
+# 2. 启动 sidear-io（系统回环 + Enter 切换 PTT + 单一播报权）
+./sidear-io/target/release/sidear-io --server http://127.0.0.1:8765 --session default
+
+# 可选：指定 PulseAudio/PipeWire monitor，或佩戴耳机时开启环境麦
+./sidear-io/target/release/sidear-io --sys-device RDPSink.monitor --mic --chunk-ms 20
+```
+
+**Windows（原生宿主机——开启 WSL2 Mirrored Networking 时可直接连接 `127.0.0.1:8765` 的 WSL2 `sidear serve`）：**
+
+```powershell
+# 默认：排己 WASAPI 回环 + RightAlt 全局 PTT + <25ms 硬打断播报
+.\sidear-io-windows-x86_64.exe --server http://127.0.0.1:8765 --session default
+
+# 可选：仅采集指定进程树、压低其他应用音量至 15%，并改用 F9 触发 PTT
+.\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F9
+```
+
+| 选项 | 默认值 | 用途 |
+|---|---|---|
+| `--server <URL>` | `http://127.0.0.1:8765`（`SIDEAR_SERVER`） | Sidear 服务地址（`http(s)://` 或 `ws(s)://`） |
+| `--session <ID>` | `default`（`SIDEAR_SESSION`） | 目标 Sidear 会话 ID |
+| `--sys` / `--no-sys` | `--sys`（开启） | 开关系统回环采集（`track=sys`、`role=ambient`） |
+| `--sys-device <NAME>` | 系统默认 monitor | 指定回环设备/monitor 名（Linux 优先 `@DEFAULT_MONITOR@`，回退 `RDPSink.monitor`） |
+| `--include-pid <PID>` | 未设置（排己进程树） | Windows 指定采集单进程树 PID（`INCLUDE_TARGET_PROCESS_TREE`） |
+| `--mic` / `--no-mic` | `--no-mic`（关闭） | 连续环境麦克风采集（默认关闭防声学回环，戴耳机时按需开启） |
+| `--mic-device <NAME>` | 系统默认麦克风 | 指定麦克风设备名 |
+| `--play` / `--no-play` | `--play`（开启） | 单一播报权 `<25ms` 可打断 `media.out` 播放器 |
+| `--ptt` / `--no-ptt` | `--ptt`（开启） | 私有 `?role=query` PTT 轨（按下打断播报，松开发送 `{"type":"eos"}`） |
+| `--ptt-key <KEY>` | `RightAlt`（Win）/ `Enter`（Linux） | PTT 触发键（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端切换） |
+| `--duck <0.0..=1.0>` | 未设置 | Windows 侧运行期压低其他应用音量比例（退出或崩溃重启自动恢复） |
+| `--chunk-ms <10..=200>` | `20` | 采集 PCM 帧长（毫秒，`20 ms` = 640 字节 @ 16 kHz 单声道 PCM16LE） |
+
+> **单一播报权默认策略**：`sidear-io` 独占 `media.out` 音频播报（默认 `--play` 开启、Windows 排己进程树且默认 `--no-mic`），浏览器 Web UI 音频播报默认**关闭（静音）**，从物理上防止 AI 语音经系统回环再次进入 ASR。
+
+### 4. 离线检查与测试（无需真实 API Key）
 
 ```bash
 uv run --frozen ruff check .
 uv run --frozen pytest
 cd web && npm run typecheck && npm test && npm run build
+cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
 ---

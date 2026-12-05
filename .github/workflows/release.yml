@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-sidear-io:
+    name: Build sidear-io (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary_name: sidear-io
+            asset_name: sidear-io-linux-x86_64
+            strip: "true"
+          - os: windows-latest
+            binary_name: sidear-io.exe
+            asset_name: sidear-io-windows-x86_64.exe
+            strip: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sidear-io
+
+      - name: Build release binary
+        working-directory: sidear-io
+        shell: bash
+        run: cargo build --release
+
+      - name: Package binary and SHA-256 checksum
+        shell: bash
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+          ASSET_NAME: ${{ matrix.asset_name }}
+          STRIP_BINARY: ${{ matrix.strip }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "sidear-io/target/release/${BINARY_NAME}" "dist/${ASSET_NAME}"
+          if [ "${STRIP_BINARY}" = "true" ]; then
+            strip "dist/${ASSET_NAME}"
+          fi
+          (cd dist && sha256sum "${ASSET_NAME}" > "${ASSET_NAME}.sha256")
+          ls -lh dist/
+          cat "dist/${ASSET_NAME}.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: |
+            dist/${{ matrix.asset_name }}
+            dist/${{ matrix.asset_name }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-sidear-io
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sidear-io-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify artifacts
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          cat dist/*.sha256
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "Sidear $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

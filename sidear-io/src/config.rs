@@ -1,0 +1,227 @@
+use clap::{ArgAction, Parser};
+
+pub const DEFAULT_SERVER: &str = "http://127.0.0.1:8765";
+pub const DEFAULT_SESSION: &str = "default";
+pub const DEFAULT_CHUNK_MS: u32 = 20;
+
+fn default_ptt_key() -> String {
+    if cfg!(target_os = "windows") {
+        "RightAlt".to_string()
+    } else {
+        "Enter".to_string()
+    }
+}
+
+fn parse_duck(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid duck ratio {s:?}: expected float in 0.0..=1.0"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err(format!("duck ratio must be within 0.0..=1.0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_chunk_ms(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .parse()
+        .map_err(|_| format!("invalid chunk-ms {s:?}: expected integer in 10..=200"))?;
+    if !(10..=200).contains(&v) {
+        return Err(format!("chunk-ms must be within 10..=200, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_non_empty(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("value must be non-empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sidear-io",
+    about = "Thin native Audio I/O sidecar for Sidear (loopback capture, PTT query, preemptible playback)"
+)]
+struct Cli {
+    /// Sidear server base URL (http(s):// or ws(s)://).
+    #[arg(long, env = "SIDEAR_SERVER", default_value = DEFAULT_SERVER, value_parser = parse_non_empty)]
+    server: String,
+
+    /// Target Sidear session ID.
+    #[arg(long, env = "SIDEAR_SESSION", default_value = DEFAULT_SESSION, value_parser = parse_non_empty)]
+    session: String,
+
+    /// Enable system loopback capture (default: enabled).
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_sys")]
+    sys: bool,
+    /// Disable system loopback capture.
+    #[arg(long = "no-sys", action = ArgAction::SetTrue, overrides_with = "sys")]
+    no_sys: bool,
+
+    /// Optional OS loopback device/monitor name (e.g. Linux PulseAudio monitor source).
+    #[arg(long)]
+    sys_device: Option<String>,
+
+    /// Optional Windows per-process loopback PID (default excludes self process tree).
+    #[arg(long)]
+    include_pid: Option<u32>,
+
+    /// Enable continuous ambient microphone capture (default: disabled to avoid acoustic loop).
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_mic")]
+    mic: bool,
+    /// Disable continuous ambient microphone capture.
+    #[arg(long = "no-mic", action = ArgAction::SetTrue, overrides_with = "mic")]
+    no_mic: bool,
+
+    /// Optional microphone device name.
+    #[arg(long)]
+    mic_device: Option<String>,
+
+    /// Enable Single Playback Authority `media.out` player (default: enabled).
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_play")]
+    play: bool,
+    /// Disable `media.out` playback.
+    #[arg(long = "no-play", action = ArgAction::SetTrue, overrides_with = "play")]
+    no_play: bool,
+
+    /// Enable private `?role=query` Push-to-Talk track (default: enabled).
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_ptt")]
+    ptt: bool,
+    /// Disable Push-to-Talk track.
+    #[arg(long = "no-ptt", action = ArgAction::SetTrue, overrides_with = "ptt")]
+    no_ptt: bool,
+
+    /// PTT trigger key (default: RightAlt on Windows, Enter toggle on Linux).
+    #[arg(long, default_value_t = default_ptt_key(), value_parser = parse_non_empty)]
+    ptt_key: String,
+
+    /// Optional OS audio ducking ratio (0.0..=1.0, e.g. 0.15) while sidecar is active.
+    #[arg(long, value_parser = parse_duck)]
+    duck: Option<f32>,
+
+    /// Capture PCM frame duration in milliseconds (default: 20 ms = 640 bytes @ 16kHz mono).
+    #[arg(long, default_value_t = DEFAULT_CHUNK_MS, value_parser = parse_chunk_ms)]
+    chunk_ms: u32,
+}
+
+/// Validated runtime configuration for `sidear-io`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub server: String,
+    pub session: String,
+    pub sys: bool,
+    pub sys_device: Option<String>,
+    pub include_pid: Option<u32>,
+    pub mic: bool,
+    pub mic_device: Option<String>,
+    pub play: bool,
+    pub ptt: bool,
+    pub ptt_key: String,
+    pub duck: Option<f32>,
+    pub chunk_ms: u32,
+}
+
+impl From<Cli> for Config {
+    fn from(cli: Cli) -> Self {
+        Self {
+            server: cli.server,
+            session: cli.session,
+            sys: !cli.no_sys,
+            sys_device: cli.sys_device,
+            include_pid: cli.include_pid,
+            mic: cli.mic,
+            mic_device: cli.mic_device,
+            play: !cli.no_play,
+            ptt: !cli.no_ptt,
+            ptt_key: cli.ptt_key,
+            duck: cli.duck,
+            chunk_ms: cli.chunk_ms,
+        }
+    }
+}
+
+impl Config {
+    pub fn parse_env() -> Self {
+        Cli::parse().into()
+    }
+
+    #[cfg(test)]
+    pub fn try_parse_from<I, T>(iter: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        Cli::try_parse_from(iter).map(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_enforce_anti_loop_invariants() {
+        let cfg = Config::try_parse_from(["sidear-io"]).unwrap();
+        assert_eq!(cfg.server, DEFAULT_SERVER);
+        assert_eq!(cfg.session, DEFAULT_SESSION);
+        assert!(cfg.sys);
+        assert!(!cfg.mic, "continuous ambient mic must default OFF");
+        assert!(cfg.play);
+        assert!(cfg.ptt);
+        assert_eq!(cfg.duck, None);
+        assert_eq!(cfg.chunk_ms, 20);
+    }
+
+    #[test]
+    fn paired_boolean_flags_override_cleanly() {
+        let cfg = Config::try_parse_from([
+            "sidear-io",
+            "--no-sys",
+            "--mic",
+            "--no-play",
+            "--no-ptt",
+            "--duck",
+            "0.15",
+            "--chunk-ms",
+            "32",
+            "--include-pid",
+            "4242",
+        ])
+        .unwrap();
+        assert!(!cfg.sys);
+        assert!(cfg.mic);
+        assert!(!cfg.play);
+        assert!(!cfg.ptt);
+        assert_eq!(cfg.duck, Some(0.15));
+        assert_eq!(cfg.chunk_ms, 32);
+        assert_eq!(cfg.include_pid, Some(4242));
+
+        let toggled = Config::try_parse_from([
+            "sidear-io",
+            "--no-sys",
+            "--sys",
+            "--mic",
+            "--no-mic",
+            "--no-play",
+            "--play",
+            "--no-ptt",
+            "--ptt",
+        ])
+        .unwrap();
+        assert!(toggled.sys);
+        assert!(!toggled.mic);
+        assert!(toggled.play);
+        assert!(toggled.ptt);
+    }
+
+    #[test]
+    fn rejects_out_of_range_duck_and_chunk() {
+        assert!(Config::try_parse_from(["sidear-io", "--duck", "1.5"]).is_err());
+        assert!(Config::try_parse_from(["sidear-io", "--duck", "-0.1"]).is_err());
+        assert!(Config::try_parse_from(["sidear-io", "--chunk-ms", "0"]).is_err());
+        assert!(Config::try_parse_from(["sidear-io", "--chunk-ms", "500"]).is_err());
+    }
+}
