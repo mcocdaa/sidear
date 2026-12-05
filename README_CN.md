@@ -62,17 +62,17 @@ flowchart LR
 
 ---
 
-## 当前已实现范围（v0 + L0 + L1 音频 I/O）vs. 路线图（L1 ASR 升级与 L2–L3）
+## 当前已实现范围（v0 + L0 + L1 音频 I/O + L2）vs. 路线图（L1 ASR 升级与 L3）
 
-Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O** 已夯实单路径内核、`user.input`、`TrackRole` 隐私边界、流式 `MediaStore`、HTTP/MCP 对等契约与统一 Rust 跨平台音频侧车 `sidear-io`（Linux + Windows），后续按需叠加低延迟流式 ASR、通用双轨认知与 TTS（L2）及薄场景组合（L3）。
+Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O + L2** 已夯实单路径内核、`user.input`、`TrackRole` 隐私边界、流式 `MediaStore`、HTTP/MCP 对等契约、统一 Rust 跨平台音频侧车 `sidear-io`（Linux + Windows），以及按需启用的双轨通用认知与 TTS 层（`LLMProcessor`、流式 `TTSBackend`/`TTSProcessor`、只读沙箱 `AgentProcessor`、`JsonlArchiveSink` + `/export`），后续按需叠加低延迟流式 ASR 与薄 L3 场景预设/Audio-LLM 插件。
 
-| 层级 | 当前已实现（v0 + L0 + L1 音频 I/O） | 后续路线图（L1 ASR 升级与 L2–L3，内核零分叉） |
+| 层级 | 当前已实现（v0 + L0 + L1 音频 I/O + L2） | 后续路线图（L1 ASR 升级与 L3，内核零分叉） |
 |---|---|---|
 | **Core 内核** | `AudioRingBuffer`（默认纯内存、per-track `TrackRole` 与 `sample_rate`、`query` 豁免 WAV）、纯内存流式 `MediaStore`、`EventBus`（9 规范事件、`_log` 排除 `audio.chunk`/`transcript.delta`、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext`（`inputs`、`t_session`、`Card.reply_to`、`MediaOut`）+ `SpeakerRegistry` + `SessionManager`（托管 runtime）、可热插拔 `SidearRuntime` | 内核外薄预设组合加载器 |
-| **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
+| **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、`/export?format=md\|json`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
 | **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
-| **Processor 处理器** | `DeepSeekASRProcessor`（默认 BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor`（离线确定性 ASR + `query` 支持） | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；L2：1 个通用流式 `LLMProcessor`、托管只读 `AgentProcessor`（`codex`/`agy`）、流式 `TTSBackend`；L3：特化 `AudioLLMProcessor` |
-| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | 可选 `JsonlArchiveSink` + `/export?format=md\|json`（Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
+| **Processor 处理器** | **ASR**：`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`、`AgyStreamDriver`），含环境变量脱敏与水位推送唤醒 | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
+| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
 
@@ -108,7 +108,12 @@ cd web && npm install && npm run build && cd ..
 
 ```bash
 # 1. 启动唯一的 HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp 服务（默认 http://127.0.0.1:8765）
+#    默认纯内存且不挂载任何 LLM / Agent
 uv run --frozen sidear serve
+
+#    或按需启用 L2 快轨认知、流式 TTS、只读沙箱 Agent 与 JSONL 归档
+uv run --frozen sidear serve --llm notes,qa --tts mock --archive ./archive
+uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt ./prompt.txt
 
 #    或在同一服务中回放本地 WAV 并通过 Web UI + /mcp 实时查看（加 --asr mock --fast 可离线演示）
 uv run --frozen sidear serve --replay path/to/audio.wav
@@ -122,7 +127,7 @@ uv run --frozen sidear mcp
 
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（含 Web UI 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex\|agy] [--agent-prompt TEXT_OR_FILE] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
 
@@ -209,6 +214,7 @@ cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
 | `POST /api/sessions/{session_id}/cards` | 推送（或按可选 `card_id` 幂等更新，支持 `reply_to`）瞬时伴侣卡片，广播 `card.emit` |
 | `GET /api/sessions/{session_id}/media/{media_id}` | 从纯内存 `MediaStore` 渐进式流式分发播报音频（`Cache-Control: no-store`、`X-Sidear-Channel`、可选 `X-Sidear-Sample-Rate`） |
 | `POST /api/sessions/{session_id}/media/stop` | 取消活跃 `MediaStore` 音频流并广播打断事件 `media.out(action="stop")`（`{channel?, media_id?}`） |
+| `GET /api/sessions/{session_id}/export?format=md\|json` | 将实时会话快照导出为渲染后的 Markdown（`text/markdown` 附件，默认）或 JSON（未知会话 `404`，非法格式 `422`） |
 | `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 9 个 Live MCP 工具：`session_get_transcript`（支持 `since_seq`/`query`）、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_get_inputs`、`session_patch_state`、`session_emit_card`（支持 `reply_to`）、`session_update_speaker`、`session_emit_media` |
 
 ---

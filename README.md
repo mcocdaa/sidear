@@ -62,17 +62,17 @@ See [design/architecture.md](design/architecture.md) for the single-path kernel 
 
 ---
 
-## Current Scope (v0 + L0 + L1 Audio I/O) vs. Roadmap (L1 ASR Upgrade & L2–L3)
+## Current Scope (v0 + L0 + L1 Audio I/O + L2) vs. Roadmap (L1 ASR Upgrade & L3)
 
-Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O** locks the minimal single-path kernel, interactive `user.input`, `TrackRole` privacy boundary, progressive `MediaStore`, HTTP/MCP parity, and the unified Rust `sidear-io` Linux/Windows audio sidecar before layering optional low-latency streaming ASR, universal cognition + TTS (L2), and thin scenario presets (L3).
+Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O + L2** locks the minimal single-path kernel, interactive `user.input`, `TrackRole` privacy boundary, progressive `MediaStore`, HTTP/MCP parity, the unified Rust `sidear-io` Linux/Windows audio sidecar, and the opt-in dual-track cognition layer (`LLMProcessor`, streaming `TTSBackend`/`TTSProcessor`, read-only sandboxed `AgentProcessor`, `JsonlArchiveSink` + `/export`), leaving optional low-latency streaming ASR and thin L3 scenario presets/Audio-LLM plugins cleanly outside core.
 
-| Layer | Implemented Now (v0 + L0 + L1 Audio I/O) | Roadmap (L1 ASR Upgrade & L2–L3 — zero core forks) |
+| Layer | Implemented Now (v0 + L0 + L1 Audio I/O + L2) | Roadmap (L1 ASR Upgrade & L3 — zero core forks) |
 |---|---|---|
 | **Core** | `AudioRingBuffer` (memory-only default, per-track `TrackRole` & `sample_rate`, private `query` skips WAV), progressive memory-only `MediaStore`, `EventBus` (9 canonical events, `_log` excludes `audio.chunk`/`transcript.delta`, explicit `("*",)` wildcard, bounded UI streams, atomic `seq`) + `GatePolicy`, `SessionContext` (`inputs`, `t_session`, `Card.reply_to`, `MediaOut`) + `SpeakerRegistry` + `SessionManager` (runtime ownership), live attach/detach `SidearRuntime` | Thin declarative preset loader outside `core/` |
-| **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, persistent `?role=` WS; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools) | Authenticated remote gateway (external proxy) |
+| **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, `/export?format=md\|json`, persistent `?role=` WS; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools) | Authenticated remote gateway (external proxy) |
 | **Sources & Audio I/O** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`), unified Rust host sidecar **`sidear-io/`** (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` + Windows WASAPI self-excluded loopback, `WH_KEYBOARD_LL` / terminal PTT, `<25ms` interruptible `media.out` playback, crash-safe Windows ducking) | macOS `CATapDescription` backend in `sidear-io` |
-| **Processors** | `DeepSeekASRProcessor` (default BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` (offline deterministic ASR + `query` support) | Optional L1 upgrade when `<500ms` live translation or single-track diarization is needed: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); L2: 1 composable streaming `LLMProcessor`, managed read-only `AgentProcessor` (`codex`/`agy`), streaming `TTSBackend`; L3: specialist `AudioLLMProcessor` |
-| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, and lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, preemptible `media.out` ticker with Web Audio muted by default) | Opt-in `JsonlArchiveSink` + `/export?format=md\|json` (Markdown / [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
+| **Processors** | **ASR**: `DeepSeekASRProcessor` (BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` · **L2 Fast-Track & TTS**: `LLMProcessor` + 3-tier bounded `context_window` + `notes`/`qa`/`secretary` presets, `OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 Slow-Track Agent**: read-only sandboxed `AgentProcessor` (`CodexAppServerDriver`, `AgyStreamDriver`) with env scrubbing & watermark push wakeup | Optional L1 upgrade when `<500ms` live translation or single-track diarization is needed: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); optional local `sherpa-onnx` TTS; L3: thin scenario presets & specialist `AudioLLMProcessor` |
+| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), opt-in `JsonlArchiveSink` + `render_markdown` (`GET /api/sessions/{id}/export?format=md\|json`), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, and lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, preemptible `media.out` ticker with Web Audio muted by default) | Downstream sync integrations (e.g. [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
 
 ---
 
@@ -108,7 +108,12 @@ cd web && npm install && npm run build && cd ..
 
 ```bash
 # 1. Start the single HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp server (http://127.0.0.1:8765)
+#    Memory-only and zero-LLM/Agent by default
 uv run --frozen sidear serve
+
+#    Or enable opt-in L2 cognition, TTS, sandboxed agent, and JSONL archiving on the same server
+uv run --frozen sidear serve --llm notes,qa --tts mock --archive ./archive
+uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt ./prompt.txt
 
 #    Or replay a WAV file through the same live Web UI + /mcp server (add --asr mock --fast for offline)
 uv run --frozen sidear serve --replay path/to/audio.wav
@@ -122,7 +127,7 @@ uv run --frozen sidear mcp
 
 | Command | Role | Options |
 |---|---|---|
-| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (also supports live Web UI replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex\|agy] [--agent-prompt TEXT_OR_FILE] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
 
@@ -209,6 +214,7 @@ Default local endpoint: `http://127.0.0.1:8765`. Unknown `session_id` returns **
 | `POST /api/sessions/{session_id}/cards` | Push or upsert (optional `card_id`, `reply_to`) a transient companion card -> emits `card.emit` |
 | `GET /api/sessions/{session_id}/media/{media_id}` | Progressive audio stream from memory-only `MediaStore` (`Cache-Control: no-store`, `X-Sidear-Channel`, optional `X-Sidear-Sample-Rate`) |
 | `POST /api/sessions/{session_id}/media/stop` | Cancel active `MediaStore` streams & emit barge-in `media.out(action="stop")` (`{channel?, media_id?}`) |
+| `GET /api/sessions/{session_id}/export?format=md\|json` | Export live session snapshot as rendered Markdown (`text/markdown` attachment, default) or JSON (`404` unknown session, `422` invalid format) |
 | `POST /mcp` (Streamable HTTP via `sidear serve`, or `sidear mcp` stdio) | `McpBridge` 9 Live MCP tools: `session_get_transcript` (`since_seq`, `query`), `session_get_speakers`, `session_get_state`, `session_get_context`, `session_get_inputs`, `session_patch_state`, `session_emit_card` (`reply_to`), `session_update_speaker`, `session_emit_media` |
 
 ---

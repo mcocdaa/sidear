@@ -52,10 +52,10 @@
 - **ASR 默认复用与可选低延迟升级**：默认直接复用现有 `DeepSeekASRProcessor`（零新增 Key 即可跑通完整真实音频闭环）；当场景需要 `<500ms` 实时同传字幕或单轨说话人分色时，再按需平滑挂接 `Silero VAD`（512 采样 = 32ms @ 16kHz）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX 离线兜底）。
 - **CI 与标签发布**：PR/Push CI 在 Linux 与 Windows 双平台运行 `cargo clippy --all-targets -- -D warnings` 与 `cargo test`；仅推送 `v*` 标签时触发 Release workflow 构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）。
 
-### L2：双轨通用认知层 + 防积压流式 TTS
-- **快轨 `LLMProcessor`**：OpenAI 兼容流式客户端，支持 `state.patch`（滚动纪要）、流式 upsert `card.emit`（即时追问/术语卡）、以及句级流式直通 `TTSBackend → MediaStore`（挂听电台/同传，内建 `SKIP` 静默优先 + 深度 1 覆盖 + 硬 TTL）。
-- **慢轨 `AgentProcessor`**：常驻只读 `codex`/`agy` + Live MCP 水位 `cursor_seq` 合并推送，静默 0 token，遇 `user.input` 立即抢占/插话。
-- **流式 `TTSBackend` 与内核外归档**：OpenAI 兼容 `/v1/audio/speech`（解锁 CosyVoice/Kokoro/OpenAI）+ 本地 `sherpa-onnx` 零 Key 兜底；可选 `JsonlArchiveSink` + `GET /export?format=md|json`，默认仍纯内存。
+### L2：双轨通用认知层 + 防积压流式 TTS（已落地）
+- **快轨 `LLMProcessor` + 三层有界记忆（`context_window.py` / `llm.py`）**：单类零垂域子类、OpenAI 兼容流式客户端，内置三层记忆（排序 `context_docs` 前缀 + 滚动 `states["summary"]` + 近窗口 `<untrusted_transcript>` 与 `<trusted_user_query>` 隔离），提供 `notes`（`state.patch` 滚动纪要）、`qa`（流式 upsert `card.emit` + 可选语音提问 TTS）、`secretary`（`SKIP` 静默优先 + `ClauseSplitter` 句级直通 `MediaStore` + 深度 1 覆盖 + 硬 TTL + 即时 `media.out(action="stop")` 打断）3 个薄组合工厂。
+- **慢轨只读沙箱 `AgentProcessor`（`agent.py`）**：支持 `CodexAppServerDriver`（`codex app-server --stdio --strict-config` 只读沙箱 + 审批回调白名单）与 `AgyStreamDriver`（临时隔离目录 `.agents/plugins/sidear-session/` + fail-closed `PreToolUse` 白名单钩子），环境变量密钥擦除，两级水位 `cursor_seq` 推送唤醒（静默 0 token，`user.input` 立即抢占/插话）。
+- **流式 `TTSBackend`、可选归档与 CLI 组合**：`OpenAICompatTTSBackend`（OpenAI 兼容 `/audio/speech` PCM/WAV 流）+ `MockTTSBackend`（零 Key 离线兜底）+ `TTSProcessor`（将 `McpBridge.session_emit_media` 纯文本播报合成入 `MediaStore`）；可选 `JsonlArchiveSink` + 纯 `render_markdown` + `GET /api/sessions/{id}/export?format=md|json`；`sidear serve` 通过 opt-in 开关（`--llm`/`--tts`/`--agent`/`--agent-prompt`/`--archive`）组合，默认仍纯内存、零 LLM/Agent。
 
 ### L3：薄场景组合与特化模态（每场景 <50–100 行）
 - 会议纪要+追问、挂听秘书/同传、面试官+MCP、播客导师、销售辅助均退化为 L0–L2 的薄预设/Prompt/Skill 组合。

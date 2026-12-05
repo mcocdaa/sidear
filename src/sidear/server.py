@@ -15,12 +15,14 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocket
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from sidear import __version__
+from sidear.core.audio_buffer import _safe_filename
 from sidear.core.models import TrackRole
 from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
+from sidear.sinks.archive import render_markdown
 from sidear.sources.ws_ingest import ingest_ws_audio
 
 DEFAULT_CORS_ORIGINS: list[str] = [
@@ -238,6 +240,21 @@ def create_app(
     @app.get("/api/sessions/{session_id}/snapshot")
     async def get_snapshot(session_id: str) -> dict[str, Any]:
         return _require_session(session_id).snapshot()
+
+    @app.get("/api/sessions/{session_id}/export", response_model=None)
+    async def export_session(
+        session_id: str,
+        export_format: Literal["md", "json"] = Query(default="md", alias="format"),
+    ) -> PlainTextResponse | JSONResponse:
+        ctx = _require_session(session_id)
+        if export_format == "json":
+            return JSONResponse(ctx.snapshot())
+        safe_id = _safe_filename(ctx.session_id, default="session")
+        return PlainTextResponse(
+            render_markdown(ctx),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_id}.md"'},
+        )
 
     @app.get("/api/sessions/{session_id}/events")
     async def stream_events_sse(
