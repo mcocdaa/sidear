@@ -30,7 +30,7 @@ from sidear.processors.tts import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_LLM_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_LLM_MODEL = "deepseek-chat"
+DEFAULT_LLM_MODEL = "deepseek-flash"
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _SKIP_TRAIL = " \t\r\n.。!！?？"

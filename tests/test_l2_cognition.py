@@ -743,7 +743,7 @@ async def test_env_defaults_http_errors_string_summary_and_transcript_card_mode(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
     p_ds = LLMProcessor(id="ds-env")
     assert p_ds.base_url == "https://api.deepseek.com/v1"
-    assert p_ds.model == "deepseek-chat"
+    assert p_ds.model == "deepseek-flash"
     assert p_ds._resolve_api_key() == "ds-key"
 
     monkeypatch.setenv("SIDEAR_LLM_BASE_URL", "http://127.0.0.1:11434/v1/")
