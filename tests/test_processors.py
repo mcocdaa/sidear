@@ -751,19 +751,21 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
         "session_emit_card",
     }
 
-    # Strict session lookup: unknown session raises clear ValueError and is NOT created
-    with pytest.raises(ValueError, match="Session not found: ghost"):
+    # Strict session lookup: unknown session raises ValueError listing active sessions
+    with pytest.raises(ValueError, match=r"Session not found: ghost.*interview-1"):
         bridge._get_session("ghost")
     with pytest.raises(Exception) as mcp_err:
         await bridge.mcp.call_tool("session_get_transcript", {"session_id": "ghost"})
     assert isinstance(mcp_err.value.__cause__, ValueError)
     assert "Session not found: ghost" in str(mcp_err.value.__cause__)
+    assert "interview-1" in str(mcp_err.value.__cause__)
     assert sessions.has("ghost") is False
 
     # Direct MCP tool calls
     tr = _decode_tool_json(
         await bridge.mcp.call_tool("session_get_transcript", {"final_only": True})
     )
+    assert tr["last_seq"] == ctx.bus.last_seq
     assert tr["count"] == 1
     assert tr["segments"][0]["speaker_name"] == "Zhang San"
     assert tr["segments"][0]["speaker_role"] == "Candidate"
@@ -771,6 +773,7 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
     tr_all = _decode_tool_json(
         await bridge.mcp.call_tool("session_get_transcript", {"final_only": False})
     )
+    assert tr_all["last_seq"] == ctx.bus.last_seq
     assert tr_all["count"] == 2
 
     spks = _decode_tool_json(
@@ -791,7 +794,12 @@ async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
     assert "Zhang San" in doc_res["content"]
 
     all_docs = _decode_tool_json(await bridge.mcp.call_tool("session_get_context", {}))
-    assert set(all_docs["names"]) == {"resume", "rubric"}
+    assert all_docs["names"] == ["resume", "rubric"]
+    assert all_docs["docs"] == [
+        {"name": "resume", "chars": len(ctx.context_docs["resume"])},
+        {"name": "rubric", "chars": len(ctx.context_docs["rubric"])},
+    ]
+    assert "Zhang San" not in json.dumps(all_docs)
 
     # Mount on FastAPI server at /mcp (Streamable HTTP) and exercise mutations over real HTTP
     app = create_app(sessions)
@@ -1591,3 +1599,112 @@ async def test_cli_uvicorn_idle_sse_shutdown_fast_without_warnings(
         assert loop_errors == []
     finally:
         loop.set_exception_handler(prev_handler)
+
+
+async def test_mcp_bridge_ergonomics_card_upsert_last_seq_limit_and_active_sessions() -> None:
+    empty_bridge = McpBridge(SessionManager(), default_session_id="missing")
+    with pytest.raises(Exception) as empty_err:
+        await empty_bridge.mcp.call_tool("session_get_transcript", {})
+    assert isinstance(empty_err.value.__cause__, ValueError)
+    assert "Session not found: missing (active sessions: none)" in str(empty_err.value.__cause__)
+
+    sessions = SessionManager()
+    ctx = sessions.create("alpha")
+    sessions.create("beta")
+    ctx.context_docs["brief"] = "A" * 500
+    bridge = McpBridge(sessions, default_session_id="alpha")
+
+    # Unknown session error lists all active session IDs
+    with pytest.raises(Exception) as unknown_err:
+        await bridge.mcp.call_tool("session_get_transcript", {"session_id": "nope"})
+    assert isinstance(unknown_err.value.__cause__, ValueError)
+    assert "Session not found: nope (active sessions: alpha, beta)" in str(
+        unknown_err.value.__cause__
+    )
+
+    # Transcript returns advancing last_seq and rejects negative limit
+    tr0 = _decode_tool_json(await bridge.mcp.call_tool("session_get_transcript", {"limit": 0}))
+    assert tr0["last_seq"] == 0
+    assert tr0["count"] == 0
+
+    await ctx.emit_transcript(
+        seg_id="s1", track="mic", speaker_id="spk_1", text="First turn", final=True, source="asr"
+    )
+    tr1 = _decode_tool_json(await bridge.mcp.call_tool("session_get_transcript", {}))
+    assert tr1["last_seq"] == 1
+    assert tr1["count"] == 1
+
+    with pytest.raises(Exception) as neg_err:
+        await bridge.mcp.call_tool("session_get_transcript", {"limit": -5})
+    assert isinstance(neg_err.value.__cause__, ValueError)
+
+    # Context index omits full doc body; named lookup returns full body
+    index = _decode_tool_json(await bridge.mcp.call_tool("session_get_context", {}))
+    assert index["docs"] == [{"name": "brief", "chars": 500}]
+    assert "AAAA" not in json.dumps(index)
+
+    full = _decode_tool_json(await bridge.mcp.call_tool("session_get_context", {"name": "brief"}))
+    assert full["exists"] is True
+    assert full["content"] == "A" * 500
+
+    missing_doc = _decode_tool_json(
+        await bridge.mcp.call_tool("session_get_context", {"name": "unknown"})
+    )
+    assert missing_doc["exists"] is False
+    assert missing_doc["content"] is None
+
+    # Idempotent card upsert via card_id prevents duplicate cards on agent retries
+    c1 = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_emit_card",
+            {"card_id": "followup-1", "title": "Draft Q", "body": "Initial question"},
+        )
+    )
+    c2 = _decode_tool_json(
+        await bridge.mcp.call_tool(
+            "session_emit_card",
+            {"card_id": "followup-1", "title": "Refined Q", "body": "Updated question"},
+        )
+    )
+    assert c1["card"]["card_id"] == "followup-1"
+    assert c2["card"]["card_id"] == "followup-1"
+    assert len(ctx.get_cards()) == 1
+    assert ctx.get_cards()[0].title == "Refined Q"
+    await sessions.close_all()
+
+
+async def test_cli_subtitle_sink_never_renders_late_delta_after_final() -> None:
+    buf = io.StringIO()
+    ctx = SessionContext("no-ghost-delta")
+    rt = SidearRuntime(ctx).add_sink(CliSubtitleSink(stream=buf, color=False, show_deltas=True))
+    await rt.start()
+    try:
+        await ctx.emit_transcript(
+            seg_id="s1",
+            track="mic",
+            speaker_id="spk_1",
+            text="Finalized sentence.",
+            t_start=0.0,
+            t_end=1.5,
+            final=True,
+            source="asr",
+        )
+        dropped = await ctx.emit_transcript(
+            seg_id="s1",
+            track="mic",
+            speaker_id="spk_1",
+            text="Late ghost delta",
+            t_start=0.0,
+            t_end=1.0,
+            final=False,
+            source="asr",
+        )
+        assert dropped.seq == 0
+        await ctx.bus.drain(timeout=2.0)
+    finally:
+        await rt.stop()
+
+    out = buf.getvalue()
+    assert "Finalized sentence." in out
+    assert "Late ghost delta" not in out
+    assert "..." not in out

@@ -20,7 +20,7 @@ Read [design/architecture.md](design/architecture.md) before modifying architect
 - **Strict session lookup & state contract**:
   - `SessionManager` uses explicit `create()` / `get()`; unknown `session_id` returns HTTP `404`, closes WS with `4404`, and raises `ValueError` in `McpBridge` (never silently spawns dead sessions).
   - `SessionContext.snapshot()` returns `{session_id, last_seq, speakers, segments, states, cards}` (TTL-expired cards pruned).
-  - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `SessionContext.update_speaker()` -> `speaker.updated`, with unified 8-color `SPEAKER_PALETTE`. Finalized segments ignore late `transcript.delta` demotion.
+  - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `SessionContext.update_speaker()` -> `speaker.updated`, with unified 8-color `SPEAKER_PALETTE`. Finalized segments drop late `transcript.delta` at the kernel boundary (no `seq` commit, log append, or broadcast).
   - `SidearRuntime.stop()` shuts down cleanly in strict order: sources -> `flush_all()` -> `bus.drain()` -> `bus.stop()` -> processors/sinks -> `audio.close()`.
 - **Single-mechanism CLI**:
   - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--replay WAV` for live Web UI + `/mcp` replay).

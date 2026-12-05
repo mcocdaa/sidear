@@ -48,7 +48,9 @@ class McpBridge:
         sid = (session_id or self.default_session_id).strip() or self.default_session_id
         ctx = self.sessions.get(sid)
         if ctx is None:
-            raise ValueError(f"Session not found: {sid}")
+            active = self.sessions.list_ids()
+            available = ", ".join(active) if active else "none"
+            raise ValueError(f"Session not found: {sid} (active sessions: {available})")
         return ctx
 
     def _register_tools(self) -> None:
@@ -69,14 +71,17 @@ class McpBridge:
             )
             enriched: list[dict[str, Any]] = []
             for seg in segments:
-                resolved_id = ctx.speakers.resolve(seg.speaker_id)
                 row = seg.model_dump()
-                row["speaker_id"] = resolved_id
-                profile = ctx.speakers.get(resolved_id, resolve_alias=True)
-                row["speaker_name"] = profile.name if profile is not None else resolved_id
+                profile = ctx.speakers.get(seg.speaker_id, resolve_alias=True)
+                row["speaker_name"] = profile.name if profile is not None else seg.speaker_id
                 row["speaker_role"] = profile.role if profile is not None else None
                 enriched.append(row)
-            return {"session_id": ctx.session_id, "count": len(enriched), "segments": enriched}
+            return {
+                "session_id": ctx.session_id,
+                "last_seq": ctx.bus.last_seq,
+                "count": len(enriched),
+                "segments": enriched,
+            }
 
         @self.mcp.tool()
         async def session_get_speakers(
@@ -113,7 +118,7 @@ class McpBridge:
             session_id: str | None = None,
             name: str | None = None,
         ) -> dict[str, Any]:
-            """Read attached read-only session context documents (e.g. resume, rubric)."""
+            """List attached context docs (name & char count) or read one doc's full text."""
             ctx = self._get_session(session_id)
             if name is not None:
                 return {
@@ -122,10 +127,11 @@ class McpBridge:
                     "exists": name in ctx.context_docs,
                     "content": ctx.context_docs.get(name),
                 }
+            items = list(ctx.context_docs.items())
             return {
                 "session_id": ctx.session_id,
-                "names": list(ctx.context_docs),
-                "docs": dict(ctx.context_docs),
+                "names": [doc_name for doc_name, _ in items],
+                "docs": [{"name": doc_name, "chars": len(text)} for doc_name, text in items],
             }
 
         @self.mcp.tool()
@@ -155,11 +161,13 @@ class McpBridge:
             kind: str = "insight",
             plugin: str = "mcp",
             ttl_sec: float | None = None,
+            card_id: str | None = None,
             session_id: str | None = None,
         ) -> dict[str, Any]:
-            """Emit a transient companion card onto the Sidear EventBus (card.emit)."""
+            """Emit or upsert (when ``card_id`` is set) a transient companion card (card.emit)."""
             ctx = self._get_session(session_id)
             event = await ctx.emit_card(
+                card_id=card_id,
                 plugin=plugin,
                 kind=kind,
                 title=title,

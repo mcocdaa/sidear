@@ -151,7 +151,7 @@ cd web && npm run typecheck && npm run build
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE 回退事件流（`text/event-stream`，默认不含 `audio.chunk`） |
 | `WS /ws/sessions/{session_id}/audio/{track}` | 二进制 PCM16LE 16 kHz 单声道音频接入（`mic`、`sys`、`file` 等；断连自动发 `audio.eos`） |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | 改名、设置/清空 `role`、改色或合并/解并（`merge_into`），广播 `speaker.updated` |
-| `POST /api/sessions/{session_id}/cards` | 推送瞬时伴侣卡片，广播 `card.emit` |
+| `POST /api/sessions/{session_id}/cards` | 推送（或按可选 `card_id` 幂等更新）瞬时伴侣卡片，广播 `card.emit` |
 | `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 6 个 Live MCP 工具：`session_get_transcript`、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_patch_state`、`session_emit_card` |
 
 ---

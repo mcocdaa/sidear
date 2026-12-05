@@ -41,8 +41,12 @@ export function App() {
 
   const stepFont = (d: number) => setFontIdx((i) => Math.min(FONT_STEPS.length - 1, Math.max(0, i + d)));
   const toggleRail = () => {
-    setFocusMode(false);
-    setRailOpen((v) => !v);
+    if (focusMode) {
+      setFocusMode(false);
+      setRailOpen(true);
+    } else {
+      setRailOpen((v) => !v);
+    }
   };
   const toggleTheme = () => {
     const cur = document.documentElement.dataset.theme;
@@ -75,7 +79,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingSpeaker]);
+  }, [editingSpeaker, focusMode]);
 
   const segments = store.segments;
   const lastFinal = segments.findLast((s) => s.is_final && s.text.trim());

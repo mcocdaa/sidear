@@ -213,7 +213,7 @@ class EventBus:
         self,
         *,
         max_log: int = 10_000,
-        on_publish: Callable[[Event], None] | None = None,
+        on_publish: Callable[[Event], bool | None] | None = None,
     ) -> None:
         self._max_log = max_log
         self._on_publish = on_publish
@@ -259,10 +259,13 @@ class EventBus:
         event.seq = next_seq
         if self._on_publish is not None:
             try:
-                self._on_publish(event)
+                accepted = self._on_publish(event)
             except Exception:
                 event.seq = 0
                 raise
+            if accepted is False:
+                event.seq = 0
+                return event
 
         self._seq = next_seq
         if event.type != EventType.AUDIO_CHUNK:

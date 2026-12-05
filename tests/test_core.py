@@ -697,31 +697,30 @@ async def test_session_palette_delta_guard_role_clear_unmerge_and_card_ttl() -> 
     ctx = SessionContext("contracts")
     assert ctx._max_cards == 100
 
-    # Late transcript.delta must NOT demote or overwrite a finalized segment
-    await ctx.emit(
-        EventType.TRANSCRIPT_FINAL,
+    # Late transcript.delta is dropped at the kernel boundary (seq=0, no demotion)
+    ev_final = await ctx.emit_transcript(
+        seg_id="seg_1",
+        track="mic",
+        speaker_id="spk_1",
+        text="Final locked text",
+        t_start=0.0,
+        t_end=2.0,
+        final=True,
         source="asr",
-        payload={
-            "seg_id": "seg_1",
-            "track": "mic",
-            "speaker_id": "spk_1",
-            "text": "Final locked text",
-            "t_start": 0.0,
-            "t_end": 2.0,
-        },
     )
-    await ctx.emit(
-        EventType.TRANSCRIPT_DELTA,
+    ev_late = await ctx.emit_transcript(
+        seg_id="seg_1",
+        track="mic",
+        speaker_id="spk_1",
+        text="Stale late delta",
+        t_start=0.0,
+        t_end=1.0,
+        final=False,
         source="asr",
-        payload={
-            "seg_id": "seg_1",
-            "track": "mic",
-            "speaker_id": "spk_1",
-            "text": "Stale late delta",
-            "t_start": 0.0,
-            "t_end": 1.0,
-        },
     )
+    assert ev_final.seq == 1
+    assert ev_late.seq == 0
+    assert ctx.bus.last_seq == 1
     assert len(ctx.segments) == 1
     assert ctx.segments[0].is_final is True
     assert ctx.segments[0].text == "Final locked text"
@@ -755,9 +754,11 @@ async def test_session_palette_delta_guard_role_clear_unmerge_and_card_ttl() -> 
     assert ctx.get_card(keep_id) is not None
 
     future_now = time.time() + 1.0
+    # get_card() itself prunes expired TTL cards without needing a prior get_cards() call
+    assert ctx.get_card(short_id, now=future_now) is None
+    assert ctx.get_card(keep_id, now=future_now) is not None
     active_cards = ctx.get_cards(now=future_now)
     assert [c.card_id for c in active_cards] == [keep_id]
-    assert ctx.get_card(short_id) is None
 
     # Snapshot also prunes expired cards
     await ctx.emit_card(plugin="p", kind="hint", title="Gone", body="Zero TTL", ttl_sec=0.0)
@@ -1631,3 +1632,208 @@ async def test_card_non_finite_ttl_rejected_with_422_and_atomic_seq_rollback(
     await ctx.close()
     await asyncio.wait_for(watcher, timeout=2.0)
     assert [ev.seq for ev in stream_seen] == [2]
+
+
+def test_session_manager_validates_session_id_and_guards_record_dir_traversal(
+    tmp_path: Path,
+) -> None:
+    rec_root = tmp_path / "recordings"
+    manager = SessionManager(record_dir=rec_root)
+
+    # Empty / whitespace-only session IDs are rejected
+    for bad_id in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="session_id"):
+            manager.create(bad_id)
+        with pytest.raises(ValueError, match="session_id"):
+            SessionContext(bad_id)
+
+    # Normal session IDs preserve exact sanitized subdir names under rec_root
+    resolved_root = rec_root.resolve()
+    for normal_id in ("default", "meeting-1"):
+        ctx = manager.create(normal_id)
+        assert ctx.session_id == normal_id
+        assert ctx.audio.record_dir == resolved_root / normal_id
+
+    # Whitespace around a valid ID is stripped cleanly
+    trimmed = manager.create("  standup-2  ")
+    assert trimmed.session_id == "standup-2"
+    assert trimmed.audio.record_dir == resolved_root / "standup-2"
+
+    # Traversal / path-separator inputs stay strictly inside rec_root
+    pcm = _make_sine_pcm16(0.05)
+    for tricky_id in ("..", "../escape", "/etc", "a/b"):
+        ctx = manager.create(tricky_id)
+        assert ctx.audio.record_dir is not None
+        assert ctx.audio.record_dir != resolved_root
+        assert ctx.audio.record_dir.is_relative_to(resolved_root)
+        ctx.audio.append("mic", pcm)
+        wav_path = ctx.audio.recording_path("mic")
+        assert wav_path is not None
+        assert wav_path.resolve().is_relative_to(resolved_root)
+        ctx.audio.close()
+
+    # Symlink escape inside rec_root is rejected by resolve() containment check
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    rec_root.mkdir(exist_ok=True)
+    (rec_root / "evil-link").symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="Invalid recording directory"):
+        manager.create("evil-link")
+
+
+async def test_kernel_drops_late_delta_and_prevents_phantom_speakers_and_negative_limit() -> None:
+    ctx = SessionContext("kernel-boundary")
+    sink = _CollectorSink()
+    sink.subscribes = (EventType.TRANSCRIPT_DELTA, EventType.TRANSCRIPT_FINAL)
+    rt = SidearRuntime(ctx).add_sink(sink)
+    await rt.start()
+
+    stream_seen: list[Event] = []
+
+    async def _watch() -> None:
+        async for ev in ctx.bus.subscribe_stream(since_seq=0):
+            stream_seen.append(ev)
+
+    watcher = asyncio.create_task(_watch())
+    await asyncio.sleep(0)
+
+    try:
+        # Delta -> final via typed emit_transcript preserves t_start/t_end when omitted
+        ev_d = await ctx.emit_transcript(
+            seg_id="s1",
+            track="mic",
+            speaker_id="spk_1",
+            text="Hello",
+            t_start=1.25,
+            t_end=2.0,
+            final=False,
+            source="asr",
+        )
+        ev_f = await ctx.emit_transcript(
+            seg_id="s1",
+            track="mic",
+            speaker_id="spk_1",
+            text="Hello world",
+            final=True,
+            source="asr",
+        )
+        assert (ev_d.seq, ev_f.seq) == (1, 2)
+        assert ctx.segments[0].t_start == 1.25
+        assert ctx.segments[0].t_end == 2.0
+        assert ctx.segments[0].speaker_id == "mic:spk_1"
+
+        # Late delta for finalized s1: dropped before _seq, _log, sinks, and streams
+        ev_late = await ctx.emit_transcript(
+            seg_id="s1",
+            track="mic",
+            speaker_id="spk_1",
+            text="Stale late delta",
+            t_start=1.25,
+            t_end=1.5,
+            final=False,
+            source="asr",
+        )
+        assert ev_late.seq == 0
+        assert ctx.bus.last_seq == 2
+        assert [ev.seq for ev in ctx.bus.history()] == [1, 2]
+
+        # Invalid transcript payload rolls back BEFORE speakers.ensure() -> zero phantom speakers
+        with pytest.raises(ValueError):
+            await ctx.emit(
+                EventType.TRANSCRIPT_FINAL,
+                source="asr",
+                payload={
+                    "seg_id": "bad_seg",
+                    "track": "sys",
+                    "speaker_id": "phantom_spk",
+                    "text": "broken",
+                    "t_start": "not-a-float",
+                },
+            )
+        assert ctx.speakers.get("sys:phantom_spk") is None
+        assert list(ctx.speakers.all_profiles()) == ["mic:spk_1"]
+        assert ctx.bus.last_seq == 2
+
+        # Next valid event gets seq == 3 (zero gaps)
+        ev_next = await ctx.emit_transcript(
+            seg_id="s2",
+            track="sys",
+            speaker_id="sys:guest",
+            text="Second line",
+            t_start=3.0,
+            t_end=4.0,
+            final=True,
+            source="asr",
+        )
+        assert ev_next.seq == 3
+        assert ctx.segments[-1].speaker_id == "sys:guest"
+
+        # Negative limit rejected; limit=0 returns []
+        with pytest.raises(ValueError, match="limit"):
+            ctx.get_segments(limit=-1)
+        assert ctx.get_segments(limit=0) == []
+        assert len(ctx.get_segments(limit=1)) == 1
+
+        await ctx.bus.drain(timeout=2.0)
+    finally:
+        await rt.stop()
+
+    await asyncio.wait_for(watcher, timeout=2.0)
+    assert [(ev.seq, ev.type) for ev in sink.events] == [
+        (1, EventType.TRANSCRIPT_DELTA),
+        (2, EventType.TRANSCRIPT_FINAL),
+        (3, EventType.TRANSCRIPT_FINAL),
+    ]
+    assert [ev.seq for ev in stream_seen] == [1, 2, 3]
+
+
+def test_server_cards_endpoint_idempotent_card_id_upsert(tmp_path: Path) -> None:
+    manager = SessionManager()
+    manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/api/sessions/s1/cards",
+            json={
+                "card_id": "glossary-kv",
+                "plugin": "jargon",
+                "kind": "glossary",
+                "title": "KV Cache v1",
+                "body": "Initial body",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["card"]["card_id"] == "glossary-kv"
+
+        r2 = client.post(
+            "/api/sessions/s1/cards",
+            json={
+                "card_id": "glossary-kv",
+                "plugin": "jargon",
+                "kind": "glossary",
+                "title": "KV Cache v2",
+                "body": "Updated body",
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["card"]["card_id"] == "glossary-kv"
+        assert r2.json()["card"]["title"] == "KV Cache v2"
+
+        r3 = client.post(
+            "/api/sessions/s1/cards",
+            json={
+                "plugin": "jargon",
+                "kind": "glossary",
+                "title": "Auto ID",
+                "body": "Fresh card",
+            },
+        )
+        assert r3.status_code == 200
+        assert r3.json()["card"]["card_id"] != "glossary-kv"
+
+        snap = client.get("/api/sessions/s1/snapshot").json()
+        assert [(c["card_id"], c["title"]) for c in snap["cards"]] == [
+            ("glossary-kv", "KV Cache v2"),
+            (r3.json()["card"]["card_id"], "Auto ID"),
+        ]

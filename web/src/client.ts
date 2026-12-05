@@ -5,6 +5,19 @@ export type SinkConfig = { apiBase: string; sessionId: string; apiError?: string
 
 const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
 
+function formatErrorDetail(raw: unknown): string | null {
+  if (typeof raw === 'string') return raw.trim() || null;
+  if (Array.isArray(raw)) {
+    const parts = raw.map((item) => {
+      if (typeof item === 'string') return item.trim();
+      const msg = item && typeof item === 'object' ? (item as { msg?: unknown }).msg : undefined;
+      return typeof msg === 'string' && msg.trim() ? msg.trim() : JSON.stringify(item) ?? '';
+    }).filter(Boolean);
+    return parts.length ? parts.join('; ') : null;
+  }
+  return raw != null && typeof raw === 'object' ? JSON.stringify(raw) : raw == null ? null : String(raw);
+}
+
 function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
   const s = raw.trim();
   if (!s) return { apiBase: '' };
@@ -73,8 +86,9 @@ export class SidearClient {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      const err = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
-      throw new Error(`Could not update speaker (${err?.detail ?? err?.message ?? `HTTP ${res.status}`})`);
+      const err = (await res.json().catch(() => null)) as { detail?: unknown; message?: unknown } | null;
+      const reason = formatErrorDetail(err?.detail) ?? formatErrorDetail(err?.message) ?? `HTTP ${res.status}`;
+      throw new Error(`Could not update speaker (${reason})`);
     }
   }
 

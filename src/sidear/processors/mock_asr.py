@@ -65,11 +65,10 @@ class MockASRProcessor(Processor):
     def _start_segment(self, track: str, t_start: float, t_end: float) -> _MockTrackState:
         idx = self._seg_counter
         self._seg_counter += 1
-        raw_spk = self.speakers[idx % len(self.speakers)]
         state = self._track_state(track)
         state.seg_id = f"{track}_mock_{self._seg_counter}"
         state.phrase = self.phrases[idx % len(self.phrases)]
-        state.speaker_id = raw_spk if ":" in raw_spk else f"{track}:{raw_spk}"
+        state.speaker_id = self.speakers[idx % len(self.speakers)]
         state.chunks_in_seg = 1
         state.t_start = t_start
         state.t_end = t_end
@@ -78,33 +77,29 @@ class MockASRProcessor(Processor):
     async def _emit_segment(
         self,
         ctx: SessionContext,
-        event_type: EventType,
         track: str,
         state: _MockTrackState,
         text: str,
         *,
+        final: bool,
         seg_id: str | None = None,
     ) -> None:
-        await ctx.emit(
-            event_type,
+        await ctx.emit_transcript(
+            seg_id=seg_id or state.seg_id,
+            track=track,
+            speaker_id=state.speaker_id,
+            text=text,
+            t_start=state.t_start,
+            t_end=state.t_end,
+            final=final,
             source=self.id,
-            payload={
-                "seg_id": seg_id or state.seg_id,
-                "track": track,
-                "speaker_id": state.speaker_id,
-                "text": text,
-                "t_start": state.t_start,
-                "t_end": state.t_end,
-            },
         )
 
     async def _emit_final(self, ctx: SessionContext, track: str, state: _MockTrackState) -> None:
         seg_id, phrase = state.seg_id, state.phrase
         state.seg_id = None
         state.chunks_in_seg = 0
-        await self._emit_segment(
-            ctx, EventType.TRANSCRIPT_FINAL, track, state, phrase, seg_id=seg_id
-        )
+        await self._emit_segment(ctx, track, state, phrase, final=True, seg_id=seg_id)
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         track = str(event.payload.get("track", ""))
@@ -132,7 +127,7 @@ class MockASRProcessor(Processor):
         elif self.emit_deltas:
             ratio = min(0.85, max(0.25, state.chunks_in_seg / self.chunks_per_utterance))
             preview = state.phrase[: max(1, int(len(state.phrase) * ratio))].rstrip()
-            await self._emit_segment(ctx, EventType.TRANSCRIPT_DELTA, track, state, preview)
+            await self._emit_segment(ctx, track, state, preview, final=False)
 
     async def flush(self, ctx: SessionContext) -> None:
         """Finalize any in-progress mock utterances at source EOF."""

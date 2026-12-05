@@ -138,11 +138,12 @@ export class SidearStore {
     const prev = this.segs.get(raw.seg_id);
     if (prev?.is_final && !isFinal) return false;
     const sid = raw.speaker_id || 'spk_1';
-    const tStart = raw.t_start ?? 0;
+    const tStart = raw.t_start ?? prev?.t_start ?? 0;
+    const tEnd = raw.t_end ?? prev?.t_end ?? tStart;
     this.ensureSpeaker(sid);
     this.segs.set(raw.seg_id, {
       seg_id: raw.seg_id, track: raw.track || 'file', speaker_id: sid, text: raw.text ?? '',
-      t_start: tStart, t_end: raw.t_end ?? tStart, is_final: isFinal || Boolean(prev?.is_final),
+      t_start: tStart, t_end: tEnd, is_final: isFinal || Boolean(prev?.is_final),
     });
     if (this.segs.size > MAX_SEGMENTS) this.segs.delete(this.segs.keys().next().value!);
     return true;

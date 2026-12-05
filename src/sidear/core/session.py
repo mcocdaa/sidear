@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from sidear.core.audio_buffer import AudioRingBuffer
+from sidear.core.audio_buffer import AudioRingBuffer, _safe_filename
 from sidear.core.bus import EventBus
 from sidear.core.models import Card, Event, EventType, SpeakerProfile, TranscriptSegment
 
@@ -132,7 +132,10 @@ class SessionContext:
         record_dir: Path | None = None,
         max_cards: int = 100,
     ) -> None:
-        self.session_id = session_id
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id must be non-empty")
+        self.session_id = sid
         self.audio = AudioRingBuffer(max_seconds=audio_max_seconds, record_dir=record_dir)
         self.bus = EventBus(on_publish=self._apply_event)
         self.speakers = SpeakerRegistry()
@@ -157,8 +160,9 @@ class SessionContext:
         self._prune_expired_cards(now=now)
         return list(self.cards)
 
-    def get_card(self, card_id: str) -> Card | None:
-        """Look up a card by ``card_id``."""
+    def get_card(self, card_id: str, *, now: float | None = None) -> Card | None:
+        """Prune expired TTL cards and look up an active card by ``card_id``."""
+        self._prune_expired_cards(now=now)
         return next((c for c in reversed(self.cards) if c.card_id == card_id), None)
 
     def get_segments(
@@ -170,6 +174,8 @@ class SessionContext:
         resolve_speakers: bool = True,
     ) -> list[TranscriptSegment]:
         """Query transcript segments with optional final-only, alias-aware speaker, and limit."""
+        if limit is not None and limit < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
         target_spk = self.speakers.resolve(speaker_id) if speaker_id is not None else None
         result: list[TranscriptSegment] = []
         for seg in self._segments.values():
@@ -182,12 +188,15 @@ class SessionContext:
                 result.append(seg.model_copy(update={"speaker_id": resolved_spk}))
             else:
                 result.append(seg.model_copy())
-        if limit is not None and limit >= 0:
+        if limit is not None:
             return result[-limit:] if limit > 0 else []
         return result
 
-    def _apply_event(self, event: Event) -> None:
-        """Synchronously validate and project published events into SessionContext state."""
+    def _apply_event(self, event: Event) -> bool:
+        """Synchronously validate and project published events into SessionContext state.
+
+        Returns ``False`` to drop an event before committing ``seq``, logging, or dispatch.
+        """
         payload = event.payload
 
         if event.type in (EventType.TRANSCRIPT_DELTA, EventType.TRANSCRIPT_FINAL):
@@ -195,15 +204,10 @@ class SessionContext:
             seg_id = str(payload.get("seg_id") or f"seg_{event.seq}")
             existing = self._segments.get(seg_id)
             if event.type == EventType.TRANSCRIPT_DELTA and existing and existing.is_final:
-                payload["seg_id"] = seg_id
-                payload["speaker_id"] = existing.speaker_id
-                return
+                return False
 
-            raw_speaker_id = self.speakers.qualify(track, str(payload.get("speaker_id", "spk_1")))
-            self.speakers.ensure(raw_speaker_id)
-            payload["speaker_id"] = raw_speaker_id
-            payload["seg_id"] = seg_id
-            self._segments[seg_id] = TranscriptSegment(
+            raw_speaker_id = self.speakers.qualify(track, str(payload.get("speaker_id") or "spk_1"))
+            segment = TranscriptSegment(
                 seg_id=seg_id,
                 track=track,
                 speaker_id=raw_speaker_id,
@@ -212,6 +216,10 @@ class SessionContext:
                 t_end=float(payload.get("t_end", existing.t_end if existing else 0.0)),
                 is_final=(event.type == EventType.TRANSCRIPT_FINAL),
             )
+            self.speakers.ensure(raw_speaker_id)
+            payload["speaker_id"] = raw_speaker_id
+            payload["seg_id"] = seg_id
+            self._segments[seg_id] = segment
 
         elif event.type == EventType.SPEAKER_UPDATED:
             speaker_id = str(payload["speaker_id"])
@@ -250,7 +258,7 @@ class SessionContext:
                 self.states[namespace] = data
 
         elif event.type == EventType.CARD_EMIT:
-            card_id = str(payload.get("card_id") or uuid4().hex[:12])
+            card_id = str(payload.get("card_id") or "").strip() or uuid4().hex[:12]
             card = Card(
                 card_id=card_id,
                 plugin=str(payload.get("plugin", event.source)),
@@ -267,6 +275,8 @@ class SessionContext:
                 self.cards.append(card)
                 if len(self.cards) > self._max_cards:
                     del self.cards[: len(self.cards) - self._max_cards]
+
+        return True
 
     async def emit(
         self, event_type: EventType | str, source: str, payload: dict[str, Any]
@@ -294,6 +304,33 @@ class SessionContext:
         if not track:
             raise ValueError("track must be non-empty")
         return await self.emit(EventType.AUDIO_EOS, source=source, payload={"track": track})
+
+    async def emit_transcript(
+        self,
+        *,
+        text: str,
+        track: str = "",
+        speaker_id: str = "spk_1",
+        seg_id: str | None = None,
+        t_start: float | None = None,
+        t_end: float | None = None,
+        final: bool = True,
+        source: str = "asr",
+    ) -> Event:
+        """Emit ``transcript.final`` or ``transcript.delta`` with track-qualified speaker_id."""
+        payload: dict[str, Any] = {
+            "track": track,
+            "speaker_id": speaker_id,
+            "text": text,
+        }
+        if seg_id is not None:
+            payload["seg_id"] = seg_id
+        if t_start is not None:
+            payload["t_start"] = t_start
+        if t_end is not None:
+            payload["t_end"] = t_end
+        event_type = EventType.TRANSCRIPT_FINAL if final else EventType.TRANSCRIPT_DELTA
+        return await self.emit(event_type, source=source, payload=payload)
 
     async def update_speaker(
         self,
@@ -337,7 +374,7 @@ class SessionContext:
         source: str | None = None,
     ) -> Event:
         payload: dict[str, Any] = {
-            "card_id": card_id or uuid4().hex[:12],
+            "card_id": (card_id or "").strip() or uuid4().hex[:12],
             "plugin": plugin,
             "kind": kind,
             "title": title,
@@ -370,7 +407,7 @@ class SessionManager:
 
     def __init__(self, *, record_dir: Path | None = None) -> None:
         self._sessions: dict[str, SessionContext] = {}
-        self._record_dir = record_dir
+        self._record_dir = Path(record_dir) if record_dir is not None else None
 
     def has(self, session_id: str) -> bool:
         return session_id in self._sessions
@@ -390,18 +427,25 @@ class SessionManager:
         record_dir: Path | None = None,
         max_cards: int = 100,
     ) -> SessionContext:
-        if session_id in self._sessions:
-            raise ValueError(f"Session already exists: {session_id!r}")
-        rec = record_dir or (
-            self._record_dir / session_id if self._record_dir is not None else None
-        )
+        sid = session_id.strip()
+        if not sid:
+            raise ValueError("session_id must be non-empty")
+        if sid in self._sessions:
+            raise ValueError(f"Session already exists: {sid!r}")
+        rec = record_dir
+        if rec is None and self._record_dir is not None:
+            base_dir = self._record_dir.resolve()
+            candidate = (base_dir / _safe_filename(sid, default="session")).resolve()
+            if candidate == base_dir or not candidate.is_relative_to(base_dir):
+                raise ValueError(f"Invalid recording directory for session_id: {sid!r}")
+            rec = candidate
         ctx = SessionContext(
-            session_id=session_id,
+            session_id=sid,
             audio_max_seconds=audio_max_seconds,
             record_dir=rec,
             max_cards=max_cards,
         )
-        self._sessions[session_id] = ctx
+        self._sessions[sid] = ctx
         return ctx
 
     def list_ids(self) -> list[str]:

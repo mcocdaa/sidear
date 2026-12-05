@@ -39,6 +39,7 @@ class SpeakerUpdateRequest(BaseModel):
 
 
 class CardCreateRequest(BaseModel):
+    card_id: str | None = None
     plugin: str
     kind: str
     title: str
@@ -319,6 +320,7 @@ def create_app(
     async def create_card(session_id: str, body: CardCreateRequest) -> dict[str, Any]:
         ctx = _require_session(session_id)
         event = await ctx.emit_card(
+            card_id=body.card_id,
             plugin=body.plugin,
             kind=body.kind,
             title=body.title,

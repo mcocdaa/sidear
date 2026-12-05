@@ -513,3 +513,86 @@ test('non-finite card ttl_sec (NaN, Infinity, -Infinity) expires immediately and
   });
   assert.deepEqual(store.cards.map((c) => c.card_id), ['snap_ok']);
 });
+
+test('upsertSegment preserves prior t_start and t_end when omitted on updates', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  store.applyEvent(ev(1, 'transcript.delta', { seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Hel', t_start: 12.5, t_end: 14.0 }));
+  assert.equal(store.segments[0]?.t_start, 12.5);
+  assert.equal(store.segments[0]?.t_end, 14.0);
+
+  // Omitting t_start preserves prior t_start while updating t_end
+  store.applyEvent(ev(2, 'transcript.delta', { seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Hello', t_end: 15.2 }));
+  assert.equal(store.segments[0]?.t_start, 12.5);
+  assert.equal(store.segments[0]?.t_end, 15.2);
+
+  // Omitting both t_start and t_end on final preserves both prior timestamps
+  store.applyEvent(ev(3, 'transcript.final', { seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Hello world' }));
+  assert.equal(store.segments[0]?.t_start, 12.5);
+  assert.equal(store.segments[0]?.t_end, 15.2);
+  assert.equal(store.segments[0]?.is_final, true);
+
+  // Explicit 0 overrides prior timestamps, and new segments without timestamps default to 0
+  store.applyEvent(ev(4, 'transcript.final', { seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Reset', t_start: 0, t_end: 0 }));
+  assert.equal(store.segments[0]?.t_start, 0);
+  assert.equal(store.segments[0]?.t_end, 0);
+
+  store.applyEvent(ev(5, 'transcript.final', { seg_id: 's2', track: 'mic', speaker_id: 'mic:spk_1', text: 'No times' }));
+  assert.equal(store.segments[1]?.t_start, 0);
+  assert.equal(store.segments[1]?.t_end, 0);
+});
+
+test('updateSpeaker formats FastAPI 422 detail arrays and non-string errors cleanly', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const store = new SidearStore('demo');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  const cases: { res: () => Response; expected: RegExp }[] = [
+    {
+      res: () => new Response(JSON.stringify({
+        detail: [
+          { type: 'string_too_long', loc: ['body', 'name'], msg: 'String should have at most 64 characters' },
+          { type: 'value_error', loc: ['body', 'color'], msg: 'Invalid color' },
+        ],
+      }), { status: 422 }),
+      expected: /Could not update speaker \(String should have at most 64 characters; Invalid color\)/,
+    },
+    {
+      res: () => new Response(JSON.stringify({ detail: [{ code: 'bad_field' }] }), { status: 422 }),
+      expected: /Could not update speaker \(\{"code":"bad_field"\}\)/,
+    },
+    {
+      res: () => new Response(JSON.stringify({ detail: { reason: 'locked' } }), { status: 400 }),
+      expected: /Could not update speaker \(\{"reason":"locked"\}\)/,
+    },
+    {
+      res: () => new Response(JSON.stringify({ detail: 'Session not found' }), { status: 404 }),
+      expected: /Could not update speaker \(Session not found\)/,
+    },
+    {
+      res: () => new Response(JSON.stringify({ detail: [] }), { status: 422 }),
+      expected: /Could not update speaker \(HTTP 422\)/,
+    },
+    {
+      res: () => new Response('<html>500</html>', { status: 500 }),
+      expected: /Could not update speaker \(HTTP 500\)/,
+    },
+  ];
+
+  for (const c of cases) {
+    globalThis.fetch = (async () => c.res()) as typeof fetch;
+    await assert.rejects(
+      () => client.updateSpeaker('mic:spk_1', { name: 'Alice' }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message.includes('[object Object]'), false);
+        assert.match(err.message, c.expected);
+        return true;
+      },
+    );
+  }
+});

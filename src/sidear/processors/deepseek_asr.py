@@ -110,9 +110,7 @@ class DeepSeekASRProcessor(Processor):
         self.min_speech_ms = min_speech_ms
         self.max_utterance_ms = min(max_utterance_ms, MAX_API_DURATION_MS)
         self.emit_deltas = emit_deltas
-        self.speaker_resolver: SpeakerResolver = speaker_resolver or (
-            lambda _pcm, track: f"{track}:spk_1"
-        )
+        self.speaker_resolver: SpeakerResolver | None = speaker_resolver
         self._owns_client = http_client is None
         self._client: httpx.AsyncClient | None = http_client
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
@@ -297,17 +295,20 @@ class DeepSeekASRProcessor(Processor):
                 text = await self._transcribe_pcm(pcm, track, sample_rate=ctx.audio.sample_rate)
                 if not text or (stale_check is not None and stale_check()):
                     return
-                await ctx.emit(
-                    event_type,
+                speaker_id = (
+                    self.speaker_resolver(pcm, track)
+                    if self.speaker_resolver is not None
+                    else "spk_1"
+                )
+                await ctx.emit_transcript(
+                    seg_id=seg_id,
+                    track=track,
+                    speaker_id=speaker_id,
+                    text=text,
+                    t_start=t_start,
+                    t_end=t_end,
+                    final=(event_type == EventType.TRANSCRIPT_FINAL),
                     source=self.id,
-                    payload={
-                        "seg_id": seg_id,
-                        "track": track,
-                        "speaker_id": self.speaker_resolver(pcm, track),
-                        "text": text,
-                        "t_start": t_start,
-                        "t_end": t_end,
-                    },
                 )
             except Exception:
                 logger.exception("DeepSeekASRProcessor %s failed (%s)", event_type.value, track)

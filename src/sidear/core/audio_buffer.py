@@ -16,12 +16,12 @@ CHANNELS = 1
 SAMPLE_WIDTH = 2  # PCM16LE (16-bit signed little-endian)
 BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * SAMPLE_WIDTH
 
-_SAFE_TRACK_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
-def _safe_filename(track: str) -> str:
-    cleaned = _SAFE_TRACK_RE.sub("_", track).strip("._")
-    return cleaned or "track"
+def _safe_filename(name: str, *, default: str = "track") -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", name).strip("._")
+    return cleaned or default
 
 
 def pcm16_to_wav_bytes(

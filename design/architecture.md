@@ -120,7 +120,7 @@ class Sink(ABC):
 
 - **对称签名**：`Source.run(ctx)`、`Processor.on_event(ctx, event)`、`Sink.on_event(ctx, event)` 统一以 `SessionContext` 为入口；`SidearRuntime` 提供 `wait_sources_and_flush()`，并在 `stop()` 中严格按「停 Source → `flush_all()` → `bus.drain()` → `bus.stop()` → 逆序停 Processor/Sink → `audio.close()`」顺序释放资源。
 - **显式通配**：`subscribes = ()` 默认**不匹配任何事件**，避免插件静默消费全总线；通配订阅必须显式声明 `("*",)`。
-- **原子序号与状态投影**：`EventBus.publish()` 先执行状态校验与投影再提交单调 `seq`（失败回滚，零序号空洞）；已 `final` 的字幕段拒收迟到的 `transcript.delta` 降级覆盖。
+- **原子序号与状态投影**：`EventBus.publish()` 先执行状态校验与投影再提交单调 `seq`（失败回滚，零序号空洞）；已 `final` 的字幕段在内核边界直接丢弃迟到的 `transcript.delta`（不占 `seq`、不入日志、不广播）。
 - **冻结快照契约（`SessionContext.snapshot()`）**：返回 `{session_id, last_seq, speakers, segments, states, cards}`（自动清理已过 `ttl_sec` 的卡片）。说话人改名、角色/颜色修改、合并与解并统一经 `SessionContext.update_speaker()` 发出 `speaker.updated`。
 
 ### 4.2 核心事件集（6 组 / 8 个规范 `EventType`）

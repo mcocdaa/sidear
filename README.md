@@ -151,7 +151,7 @@ Default local endpoint: `http://127.0.0.1:8765`. In v0, unknown `session_id` ret
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE fallback event stream (`text/event-stream`, `audio.chunk` excluded by default) |
 | `WS /ws/sessions/{session_id}/audio/{track}` | Binary PCM16LE 16 kHz mono audio ingest (`mic`, `sys`, `file`, etc.; emits `audio.eos` on disconnect) |
 | `POST /api/sessions/{session_id}/speakers/{speaker_id}` | Rename, set/clear `role`, set `color`, or merge/unmerge (`merge_into`) -> emits `speaker.updated` |
-| `POST /api/sessions/{session_id}/cards` | Push a transient companion card -> emits `card.emit` |
+| `POST /api/sessions/{session_id}/cards` | Push or upsert (with optional `card_id`) a transient companion card -> emits `card.emit` |
 | `POST /mcp` (Streamable HTTP via `sidear serve`, or `sidear mcp` stdio) | `McpBridge` Live MCP tools: `session_get_transcript`, `session_get_speakers`, `session_get_state`, `session_get_context`, `session_patch_state`, `session_emit_card` |
 
 ---
