@@ -1,0 +1,76 @@
+import type { ComponentChildren } from 'preact';
+
+interface IconProps {
+  class?: string;
+}
+
+function Svg({ class: cls, children }: { class?: string; children: ComponentChildren }) {
+  return (
+    <svg
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      class={cls}
+    >
+      {children}
+    </svg>
+  );
+}
+
+export const IconMinus = (p: IconProps) => <Svg class={p.class}><path d="M5 12h14" /></Svg>;
+export const IconPlus = (p: IconProps) => <Svg class={p.class}><path d="M12 5v14M5 12h14" /></Svg>;
+export const IconClose = (p: IconProps) => <Svg class={p.class}><path d="M18 6 6 18M6 6l12 12" /></Svg>;
+export const IconStop = (p: IconProps) => <Svg class={p.class}><rect x="6" y="6" width="12" height="12" rx="2" /></Svg>;
+export const IconArrowDown = (p: IconProps) => <Svg class={p.class}><path d="M12 5v14M19 12l-7 7-7-7" /></Svg>;
+export const IconArrowRight = (p: IconProps) => <Svg class={p.class}><path d="M5 12h14M13 6l6 6-6 6" /></Svg>;
+export const IconReply = (p: IconProps) => (
+  <Svg class={p.class}>
+    <polyline points="15 10 20 15 15 20" />
+    <path d="M4 4v7a4 4 0 0 0 4 4h12" />
+  </Svg>
+);
+export const IconVolumeOn = (p: IconProps) => (
+  <Svg class={p.class}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+    <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" />
+  </Svg>
+);
+export const IconVolumeOff = (p: IconProps) => (
+  <Svg class={p.class}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+    <path d="m22 9-6 6M16 9l6 6" />
+  </Svg>
+);
+export const IconFocus = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+  </Svg>
+);
+export const IconDownload = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" />
+  </Svg>
+);
+export const IconPanelRight = (p: IconProps) => (
+  <Svg class={p.class}>
+    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <path d="M15 3v18" />
+  </Svg>
+);
+export const IconSun = (p: IconProps) => (
+  <Svg class={p.class}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+  </Svg>
+);
+export const IconMoon = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+  </Svg>
+);

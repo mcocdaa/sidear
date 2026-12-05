@@ -37,6 +37,7 @@ export interface TranscriptSegment {
   text: string;
   t_start: number;
   t_end: number;
+  t_session?: number | null;
   is_final: boolean;
 }
 
@@ -115,6 +116,11 @@ export type TransportKind = 'connecting' | 'ws' | 'sse' | 'reconnecting' | 'erro
 export type TransportState = { kind: TransportKind; detail: string };
 
 const SAFE_COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d.,%\s/]+\)|[a-z]{3,24})$/i;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_COLORS = new Set([
+  'constructor', 'prototype', '__proto__', 'tostring', 'valueof',
+  'hasownproperty', 'isprototypeof', 'propertyisenumerable', 'tolocalestring',
+]);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -122,7 +128,11 @@ const toMs = (ts: unknown): number =>
   typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? Math.round(ts < 1e12 ? ts * 1000 : ts) : Date.now();
 export const sanitizeColor = (raw: unknown, fallback: string = SPEAKER_PALETTE[0]): string => {
   const s = typeof raw === 'string' ? raw.trim() : '';
-  return SAFE_COLOR.test(s) ? s : fallback;
+  const lower = s.toLowerCase();
+  if (!SAFE_COLOR.test(s) || FORBIDDEN_COLORS.has(lower) || s in Object.prototype || lower in Object.prototype) {
+    return fallback;
+  }
+  return s;
 };
 const parseTtl = (raw: unknown): number | null =>
   typeof raw === 'number' ? (Number.isFinite(raw) ? raw : 0) : null;
@@ -131,9 +141,26 @@ export const isItemExpired = (item: { ts: number; ttl_sec?: number | null }, now
 const optTrimmed = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
 
+function sanitizeState(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(sanitizeState);
+  if (!isObj(v)) return v;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const [k, val] of Object.entries(v)) {
+    if (!UNSAFE_KEYS.has(k)) out[k] = sanitizeState(val);
+  }
+  return out;
+}
+
 function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...a };
-  for (const [k, v] of Object.entries(b)) out[k] = isObj(out[k]) && isObj(v) ? deepMerge(out[k], v) : v;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(a)) {
+    if (!UNSAFE_KEYS.has(k)) out[k] = sanitizeState(v);
+  }
+  for (const [k, v] of Object.entries(b)) {
+    if (UNSAFE_KEYS.has(k)) continue;
+    const prev = Object.hasOwn(out, k) ? out[k] : undefined;
+    out[k] = isObj(prev) && isObj(v) ? deepMerge(prev, v) : sanitizeState(v);
+  }
   return out;
 }
 
@@ -188,7 +215,7 @@ export class SidearStore {
   lastSeq = 0;
   version = 0;
   speakers: Record<string, SpeakerProfile> = Object.create(null) as Record<string, SpeakerProfile>;
-  states: Record<string, unknown> = {};
+  states: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   cards: CardItem[] = [];
   inputs: UserInput[] = [];
   activeMedia: MediaOut | null = null;
@@ -199,6 +226,7 @@ export class SidearStore {
   private segs = new Map<string, TranscriptSegment>();
   private dismissed = new Set<string>();
   private expiryTimer?: ReturnType<typeof setTimeout>;
+  private mediaExpiryTimer?: ReturnType<typeof setTimeout>;
   private listeners = new Set<() => void>();
 
   constructor(sessionId: string) { this.sessionId = sessionId; }
@@ -252,12 +280,16 @@ export class SidearStore {
     const prev = this.segs.get(raw.seg_id);
     if (prev?.is_final && !isFinal) return false;
     const sid = raw.speaker_id || 'spk_1';
+    const track = typeof raw.track === 'string' ? raw.track.trim() : (prev?.track ?? '');
     const tStart = raw.t_start ?? prev?.t_start ?? 0;
     const tEnd = raw.t_end ?? prev?.t_end ?? tStart;
+    const tSession = typeof raw.t_session === 'number' && Number.isFinite(raw.t_session)
+      ? raw.t_session
+      : (prev?.t_session ?? null);
     this.ensureSpeaker(sid);
     this.segs.set(raw.seg_id, {
-      seg_id: raw.seg_id, track: raw.track || 'file', speaker_id: sid, text: raw.text ?? '',
-      t_start: tStart, t_end: tEnd, is_final: isFinal || Boolean(prev?.is_final),
+      seg_id: raw.seg_id, track, speaker_id: sid, text: raw.text ?? '',
+      t_start: tStart, t_end: tEnd, t_session: tSession, is_final: isFinal || Boolean(prev?.is_final),
     });
     if (this.segs.size > MAX_SEGMENTS) this.segs.delete(this.segs.keys().next().value!);
     return true;
@@ -275,6 +307,7 @@ export class SidearStore {
       this.activeMedia = null;
       this.mediaQueue = [];
       this.recentMedia = [];
+      this.scheduleMediaExpiry();
     }
     this.sessionId = nextSessionId;
     this.lastSeq = snap.last_seq ?? 0;
@@ -289,7 +322,13 @@ export class SidearStore {
     }
     this.segs.clear();
     for (const s of (snap.segments ?? []).slice(-MAX_SEGMENTS)) this.upsertSegment(s, Boolean(s?.is_final));
-    this.states = isObj(snap.states) ? { ...snap.states } : {};
+    const nextStates = Object.create(null) as Record<string, unknown>;
+    if (isObj(snap.states)) {
+      for (const [ns, val] of Object.entries(snap.states)) {
+        if (ns && !UNSAFE_KEYS.has(ns)) nextStates[ns] = sanitizeState(val);
+      }
+    }
+    this.states = nextStates;
 
     const now = Date.now();
     this.inputs = [];
@@ -320,10 +359,14 @@ export class SidearStore {
       this.applySpeakerUpdated(p);
     } else if (ev.type === 'state.patch') {
       const ns = typeof p['namespace'] === 'string' ? p['namespace'] : '';
-      if (!ns) return;
-      const prev = this.states[ns];
+      if (!ns || UNSAFE_KEYS.has(ns)) return;
+      const prev = Object.hasOwn(this.states, ns) ? this.states[ns] : undefined;
       const data = p['data'];
-      this.states = { ...this.states, [ns]: p['op'] === 'merge' && isObj(prev) && isObj(data) ? deepMerge(prev, data) : data };
+      const nextStates = Object.assign(Object.create(null) as Record<string, unknown>, this.states);
+      nextStates[ns] = p['op'] === 'merge' && isObj(prev) && isObj(data)
+        ? deepMerge(prev, data)
+        : sanitizeState(data);
+      this.states = nextStates;
       this.notify();
     } else if (ev.type === 'card.emit') {
       const card = toCard(p as Partial<CardItem>, ev.ts);
@@ -373,7 +416,29 @@ export class SidearStore {
       else this.mediaQueue.splice(idx, 0, item);
       if (this.mediaQueue.length > MAX_MEDIA_QUEUE) this.mediaQueue.length = MAX_MEDIA_QUEUE;
     }
+    this.scheduleMediaExpiry(now);
     this.notify();
+  }
+
+  private scheduleMediaExpiry(now = Date.now()): void {
+    clearTimeout(this.mediaExpiryTimer);
+    this.mediaExpiryTimer = undefined;
+    const m = this.activeMedia;
+    if (!m || m.ttl_sec == null) return;
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(50, m.ts + m.ttl_sec * 1000 - now));
+    this.mediaExpiryTimer = setTimeout(() => this.pruneExpiredMedia(), delay);
+  }
+
+  pruneExpiredMedia(now = Date.now()): void {
+    const prevQueueLen = this.mediaQueue.length;
+    this.mediaQueue = this.mediaQueue.filter((q) => !isItemExpired(q, now));
+    let changed = this.mediaQueue.length !== prevQueueLen;
+    if (this.activeMedia && isItemExpired(this.activeMedia, now)) {
+      this.promoteNextMedia(now);
+      changed = true;
+    }
+    this.scheduleMediaExpiry(now);
+    if (changed) this.notify();
   }
 
   private recordRecentMedia(item: MediaOut): void {
@@ -397,6 +462,7 @@ export class SidearStore {
     if (!this.activeMedia) return;
     if (mediaId != null && this.activeMedia.media_id !== mediaId) return;
     this.promoteNextMedia(now);
+    this.scheduleMediaExpiry(now);
     this.notify();
   }
 
@@ -418,6 +484,7 @@ export class SidearStore {
       this.promoteNextMedia(now);
       changed = true;
     }
+    this.scheduleMediaExpiry(now);
     if (changed) this.notify();
   }
 
@@ -457,5 +524,5 @@ export class SidearStore {
     if (Number.isFinite(earliest)) this.expiryTimer = setTimeout(() => this.pruneExpiredCards(), Math.min(MAX_TIMEOUT_MS, Math.max(50, earliest - Date.now())));
     if (changed) this.notify();
   }
-  dispose(): void { clearTimeout(this.expiryTimer); this.listeners.clear(); }
+  dispose(): void { clearTimeout(this.expiryTimer); clearTimeout(this.mediaExpiryTimer); this.listeners.clear(); }
 }

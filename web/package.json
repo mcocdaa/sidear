@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "lint": "node scripts/check-ui.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/store.test.ts",
     "build": "tsc --noEmit && vite build",

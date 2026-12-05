@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
 import { SidearClient, resolveSinkConfig } from './client.ts';
 import {
   LIVE_EVENT_TYPES,
@@ -62,7 +63,8 @@ test('applySnapshot hydrates speakers, segments, states, and prunes/dedups cards
   assert.equal(store.speakers['sys:spk_1']?.role, null);
   assert.equal(store.segments.length, 1);
   assert.equal(store.segments[0]?.text, 'Hello team');
-  assert.deepEqual(store.states, { summary: { topic: 'Launch' } });
+  assert.equal(Object.getPrototypeOf(store.states), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(store.states)), { summary: { topic: 'Launch' } });
   assert.deepEqual(store.cards.map((c) => [c.card_id, c.title]), [
     ['c_live', 'v2'],
     ['c_perm', 'sticky'],
@@ -842,6 +844,8 @@ test('SidearClient sendUserInput, stopMedia, and mediaUrl hit L0 endpoints witho
   t.after(() => client.stop());
 
   assert.equal(client.mediaUrl('m/42'), 'http://127.0.0.1:8765/api/sessions/demo%2F1/media/m%2F42');
+  assert.equal(client.exportUrl(), 'http://127.0.0.1:8765/api/sessions/demo%2F1/export?format=md');
+  assert.equal(client.exportUrl('json'), 'http://127.0.0.1:8765/api/sessions/demo%2F1/export?format=json');
 
   await client.sendUserInput('  What changed?  ', { target: 'qa', reply_to: 's5' });
   await client.stopMedia({ channel: 'secretary' });
@@ -873,6 +877,141 @@ test('SidearClient sendUserInput, stopMedia, and mediaUrl hit L0 endpoints witho
   try { badClient.mediaUrl('m1'); } catch (err) { mediaUrlErr = err; }
   assert.ok(mediaUrlErr instanceof Error);
   assert.match(mediaUrlErr.message, /Invalid \?api=/);
+  let exportUrlErr: unknown;
+  try { badClient.exportUrl('md'); } catch (err) { exportUrlErr = err; }
+  assert.ok(exportUrlErr instanceof Error);
+  assert.match(exportUrlErr.message, /Invalid \?api=/);
   await assert.rejects(() => badClient.sendUserInput('hi'), /Invalid \?api=/);
   await assert.rejects(() => badClient.stopMedia(), /Invalid \?api=/);
+});
+
+test('states, deepMerge, and sanitizeColor block __proto__/constructor/prototype/toString pollution', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  assert.equal(Object.getPrototypeOf(store.states), null);
+  assert.equal(store.states['toString'], undefined);
+
+  // Malicious state.patch merge with JSON-parsed __proto__ and constructor payloads
+  const poison = JSON.parse('{"__proto__":{"polluted":42},"constructor":{"bad":1},"prototype":{"x":2},"nested":{"__proto__":{"deep":9},"ok":"yes"}}') as Record<string, unknown>;
+  store.applyEvent(ev(1, 'state.patch', { namespace: 'summary', op: 'replace', data: { topic: 'Sync', nested: { a: 1 } } }));
+  store.applyEvent(ev(2, 'state.patch', { namespace: 'summary', op: 'merge', data: poison }));
+  store.applyEvent(ev(3, 'state.patch', { namespace: '__proto__', op: 'replace', data: { pwned: true } }));
+  store.applyEvent(ev(4, 'state.patch', { namespace: 'constructor', op: 'replace', data: { pwned: true } }));
+  store.applyEvent(ev(5, 'state.patch', { namespace: 'prototype', op: 'replace', data: { pwned: true } }));
+  store.applyEvent(ev(6, 'state.patch', { namespace: 'toString', op: 'replace', data: { label: 'safe' } }));
+
+  const summary = store.states['summary'] as Record<string, unknown>;
+  assert.equal(Object.getPrototypeOf(store.states), null);
+  assert.equal(Object.getPrototypeOf(summary), null);
+  assert.equal((summary as { polluted?: unknown }).polluted, undefined);
+  assert.equal(({} as { polluted?: unknown }).polluted, undefined);
+  assert.equal(Object.hasOwn(summary, '__proto__'), false);
+  assert.equal(Object.hasOwn(summary, 'constructor'), false);
+  assert.equal(Object.hasOwn(summary, 'prototype'), false);
+  assert.equal(Object.hasOwn(store.states, '__proto__'), false);
+  assert.equal(Object.hasOwn(store.states, 'constructor'), false);
+  assert.equal(Object.hasOwn(store.states, 'prototype'), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary)), { topic: 'Sync', nested: { a: 1, ok: 'yes' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(store.states['toString'])), { label: 'safe' });
+
+  // Snapshot hydration also strips prototype-tampering keys
+  const rawSnap = JSON.parse('{"session_id":"demo","last_seq":10,"speakers":{},"segments":[],"states":{"__proto__":{"a":1},"summary":{"__proto__":{"polluted":99},"topic":"Clean"}},"cards":[]}') as SessionSnapshot;
+  store.applySnapshot(rawSnap);
+  assert.equal(Object.getPrototypeOf(store.states), null);
+  assert.equal(Object.getPrototypeOf(store.states['summary']), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(store.states)), { summary: { topic: 'Clean' } });
+
+  // sanitizeColor rejects JS prototype property names while allowing valid CSS colors
+  for (const bad of ['constructor', 'Constructor', 'prototype', '__proto__', 'toString', 'valueOf', 'hasOwnProperty']) {
+    assert.equal(sanitizeColor(bad, '#10b981'), '#10b981', `Expected ${bad} to be rejected`);
+  }
+  assert.equal(sanitizeColor('coral', '#10b981'), 'coral');
+  assert.equal(sanitizeColor('#3b82f6', '#10b981'), '#3b82f6');
+});
+
+test('upsertSegment stores t_session and keeps empty track instead of faking file', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  store.applyEvent(ev(1, 'transcript.delta', {
+    seg_id: 's1', track: '', speaker_id: 'spk_1', text: 'Opening', t_start: 0.5, t_end: 1.0, t_session: 3661.2,
+  }));
+  assert.equal(store.segments[0]?.track, '');
+  assert.equal(store.segments[0]?.t_session, 3661.2);
+
+  // Omitting track & t_session on final preserves prior values
+  store.applyEvent(ev(2, 'transcript.final', {
+    seg_id: 's1', speaker_id: 'spk_1', text: 'Opening remarks', t_end: 2.0,
+  }));
+  assert.equal(store.segments[0]?.track, '');
+  assert.equal(store.segments[0]?.t_session, 3661.2);
+
+  // Explicit t_session: 0 and non-empty track are preserved
+  store.applyEvent(ev(3, 'transcript.final', {
+    seg_id: 's2', track: 'mic', speaker_id: 'mic:spk_1', text: 'Start', t_start: 10, t_end: 11, t_session: 0,
+  }));
+  assert.equal(store.segments[1]?.track, 'mic');
+  assert.equal(store.segments[1]?.t_session, 0);
+
+  // Omitted track on brand new segment stays empty string
+  store.applyEvent(ev(4, 'transcript.final', {
+    seg_id: 's3', speaker_id: 'spk_2', text: 'No track', t_start: 5, t_end: 6,
+  }));
+  assert.equal(store.segments[2]?.track, '');
+  assert.equal(store.segments[2]?.t_session, null);
+});
+
+test('activeMedia TTL timer automatically expires muted utterances and promotes queued items', async (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  const nowSec = Date.now() / 1000;
+  store.applyEvent(ev(1, 'media.out', {
+    media_id: 'm_brief', action: 'play', channel: 'secretary', text: 'Brief recap', ttl_sec: 0.06,
+  }, nowSec));
+  store.applyEvent(ev(2, 'media.out', {
+    media_id: 'm_next', action: 'play', channel: 'reply', text: 'Follow up', ttl_sec: 10,
+  }, nowSec));
+
+  assert.equal(store.activeMedia?.media_id, 'm_brief');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(store.activeMedia?.media_id, 'm_next');
+
+  // Expiring the final active item clears activeMedia to null
+  store.applyEvent(ev(3, 'media.out', {
+    media_id: 'm_last', action: 'play', channel: 'secretary', interrupt: true, text: 'Last', ttl_sec: 0.06,
+  }, Date.now() / 1000));
+  assert.equal(store.activeMedia?.media_id, 'm_last');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(store.activeMedia, null);
+});
+
+test('audioPlayer PCM helpers detect MIME, parse sample rate, and decode odd-byte chunks (LE & BE)', () => {
+  assert.equal(isRawPcmMime('audio/pcm'), true);
+  assert.equal(isRawPcmMime('audio/L16; rate=16000'), true);
+  assert.equal(isRawPcmMime('audio/wav'), false);
+  assert.equal(isRawPcmMime('audio/mpeg'), false);
+
+  assert.equal(parseSampleRate('24000', 'audio/pcm', 16000), 24000);
+  assert.equal(parseSampleRate(null, 'audio/l16; rate=16000', 8000), 16000);
+  assert.equal(parseSampleRate(null, 'audio/pcm', 22050), 22050);
+  assert.equal(parseSampleRate(null, 'audio/pcm', null), 24000);
+
+  // Int16LE [16384 (0.5), -16384 (-0.5)] split across odd boundary [0x00, 0x40, 0x00] + [0xc0]
+  const c1 = decodePcmChunk(new Uint8Array([0x00, 0x40, 0x00]), null, true);
+  assert.equal(c1.samples.length, 1);
+  assert.equal(c1.samples[0], 0.5);
+  assert.equal(c1.carry, 0x00);
+
+  const c2 = decodePcmChunk(new Uint8Array([0xc0]), c1.carry, true);
+  assert.equal(c2.samples.length, 1);
+  assert.equal(c2.samples[0], -0.5);
+  assert.equal(c2.carry, null);
+
+  // Big-endian audio/l16 [16384 (0.5)] = [0x40, 0x00]
+  const be = decodePcmChunk(new Uint8Array([0x40, 0x00]), null, false);
+  assert.equal(be.samples.length, 1);
+  assert.equal(be.samples[0], 0.5);
+  assert.equal(be.carry, null);
 });

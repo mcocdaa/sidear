@@ -91,6 +91,11 @@ export class SidearClient {
     return this.url(`/media/${encodeURIComponent(mediaId)}`);
   }
 
+  exportUrl(format: 'md' | 'json' = 'md'): string {
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    return this.url(`/export?format=${encodeURIComponent(format)}`);
+  }
+
   private async postJson(path: string, body: unknown, action: string): Promise<void> {
     if (this.config.apiError) throw new Error(this.config.apiError);
     const res = await fetch(this.url(path), {
