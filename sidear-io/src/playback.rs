@@ -239,7 +239,7 @@ impl PcmFramer {
             return None;
         }
         if self.big_endian {
-            for pair in buf.chunks_exact_mut(2) {
+            for pair in buf.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
         }
