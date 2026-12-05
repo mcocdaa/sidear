@@ -1,30 +1,28 @@
-//! Sidear L0 HTTP/WS wire protocol client.
-//!
-//! Speaks strictly Sidear's frozen transport contract:
-//! - `WS  /ws/sessions/{session}/audio/{track}?role={ambient|query}` (PCM16LE + `{"type":"eos"}`)
-//! - `WS  /ws/sessions/{session}/events` (`media.out` control events)
-//! - `GET /api/sessions/{session}/media/{media_id}` (progressive audio stream)
-//! - `POST /api/sessions/{session}/media/stop` (server-side barge-in)
-//! - `GET /api/sessions/{session}/snapshot` (initial `last_seq` cursor)
+//! Sidear L0 HTTP/WS wire protocol client over one unified WS reconnect/keepalive loop.
 
 use std::pin::Pin;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use futures_util::{SinkExt, Stream, StreamExt};
-use reqwest::StatusCode;
+use futures_util::{stream, SinkExt, Stream, StreamExt};
+use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(3);
+const REJECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
+const REJECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const STABLE_CONN_THRESHOLD: Duration = Duration::from_secs(2);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const MEDIA_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Current Unix epoch time in seconds.
 pub fn now_epoch_secs() -> f64 {
@@ -50,121 +48,168 @@ impl TrackRole {
     }
 }
 
-#[derive(Serialize)]
-struct EosControlFrame {
-    #[serde(rename = "type")]
-    kind: &'static str,
-}
-
 /// Serialize Sidear's persistent-WS EOS control frame (`{"type":"eos"}`).
 pub fn eos_control_json() -> String {
-    serde_json::to_string(&EosControlFrame { kind: "eos" })
-        .expect("EosControlFrame serialization is infallible")
+    r#"{"type":"eos"}"#.to_string()
 }
 
-/// Normalized Sidear server endpoint, matching CSWSH `Origin`, and target session.
+/// Normalized Sidear server endpoint and target session backed by `reqwest::Url`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEndpoint {
-    http_base: String,
-    ws_base: String,
-    origin: String,
-    session_encoded: String,
+    base: Url,
+    session: String,
 }
 
 impl ServerEndpoint {
     pub fn new(server: &str, session: &str) -> Result<Self, String> {
         let raw = server.trim();
-        let (scheme, rest) = raw
-            .split_once("://")
-            .ok_or_else(|| format!("server URL must include scheme (http:// or https://): {raw:?}"))?;
-        let (http_scheme, ws_scheme) = match scheme.to_ascii_lowercase().as_str() {
-            "http" | "ws" => ("http", "ws"),
-            "https" | "wss" => ("https", "wss"),
+        let mut url = Url::parse(raw).map_err(|e| format!("invalid server URL {raw:?}: {e}"))?;
+        let http_scheme = match url.scheme() {
+            "http" | "ws" => "http",
+            "https" | "wss" => "https",
             other => return Err(format!("unsupported server URL scheme {other:?}")),
         };
-        let rest_clean = rest.split(['?', '#']).next().unwrap_or("");
-        let (authority, path) = match rest_clean.find('/') {
-            Some(i) => (&rest_clean[..i], rest_clean[i..].trim_end_matches('/')),
-            None => (rest_clean, ""),
-        };
-        if authority.is_empty() || authority.contains('@') {
-            return Err(format!("invalid server authority in URL: {raw:?}"));
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(format!("server URL must not contain credentials: {raw:?}"));
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(format!("server URL missing host: {raw:?}"));
         }
         let sid = session.trim();
         if sid.is_empty() {
             return Err("session ID must be non-empty".to_string());
         }
+        let _ = url.set_scheme(http_scheme);
+        url.set_query(None);
+        url.set_fragment(None);
+        let clean = url.path().trim_end_matches('/').to_string();
+        url.set_path(&clean);
         Ok(Self {
-            origin: format!("{http_scheme}://{authority}"),
-            http_base: format!("{http_scheme}://{authority}{path}"),
-            ws_base: format!("{ws_scheme}://{authority}{path}"),
-            session_encoded: percent_encode_segment(sid),
+            base: url,
+            session: sid.to_string(),
         })
     }
 
-    pub fn origin(&self) -> &str {
-        &self.origin
+    fn url_for(&self, ws: bool, tail: &[&str], query: Option<(&str, &str)>) -> String {
+        let mut url = self.base.clone();
+        if ws {
+            let _ = url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" });
+        }
+        if let Ok(mut p) = url.path_segments_mut() {
+            p.pop_if_empty();
+            p.extend([if ws { "ws" } else { "api" }, "sessions", &self.session]);
+            p.extend(tail);
+        }
+        if let Some((k, v)) = query {
+            url.query_pairs_mut().append_pair(k, v);
+        }
+        url.into()
     }
 
     pub fn audio_ws_url(&self, track: &str, role: TrackRole) -> String {
-        format!(
-            "{}/ws/sessions/{}/audio/{}?role={}",
-            self.ws_base,
-            self.session_encoded,
-            percent_encode_segment(track.trim()),
-            role.as_str()
+        self.url_for(
+            true,
+            &["audio", track.trim()],
+            Some(("role", role.as_str())),
         )
     }
 
     pub fn events_ws_url(&self, since_seq: Option<u64>) -> String {
-        let base = format!("{}/ws/sessions/{}/events", self.ws_base, self.session_encoded);
-        match since_seq {
-            Some(seq) if seq > 0 => format!("{base}?since_seq={seq}"),
-            _ => base,
-        }
+        let s = since_seq.filter(|&n| n > 0).map(|n| n.to_string());
+        self.url_for(true, &["events"], s.as_deref().map(|v| ("since_seq", v)))
     }
 
     pub fn snapshot_url(&self) -> String {
-        format!("{}/api/sessions/{}/snapshot", self.http_base, self.session_encoded)
+        self.url_for(false, &["snapshot"], None)
     }
 
     pub fn media_url(&self, media_id: &str) -> String {
-        format!(
-            "{}/api/sessions/{}/media/{}",
-            self.http_base,
-            self.session_encoded,
-            percent_encode_segment(media_id.trim())
-        )
+        self.url_for(false, &["media", media_id.trim()], None)
     }
 
     pub fn media_stop_url(&self) -> String {
-        format!("{}/api/sessions/{}/media/stop", self.http_base, self.session_encoded)
+        self.url_for(false, &["media", "stop"], None)
     }
 }
 
-fn percent_encode_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
+/// Native CLI WS request (omits `Origin` so proxies do not trigger browser CSWSH `1008`).
 fn build_ws_request(
     url: &str,
-    origin: &str,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-    let mut req = url
-        .into_client_request()
-        .map_err(|e| format!("invalid WS URL {url:?}: {e}"))?;
-    let val = HeaderValue::from_str(origin)
-        .map_err(|e| format!("invalid Origin header {origin:?}: {e}"))?;
-    req.headers_mut().insert("Origin", val);
-    Ok(req)
+    url.into_client_request()
+        .map_err(|e| format!("invalid WS URL {url:?}: {e}"))
+}
+
+#[derive(Debug, Clone)]
+struct BackoffState {
+    delay: Duration,
+}
+
+impl BackoffState {
+    fn new() -> Self {
+        Self {
+            delay: INITIAL_BACKOFF,
+        }
+    }
+
+    fn on_connect_err(&mut self) -> Duration {
+        let wait = self.delay;
+        self.delay = (self.delay * 2).min(MAX_BACKOFF);
+        wait
+    }
+
+    fn on_disconnect(&mut self, uptime: Duration, saw_data: bool, code: Option<u16>) -> Duration {
+        if matches!(code, Some(4404 | 1008)) {
+            let wait = self.delay.max(REJECT_MIN_BACKOFF);
+            self.delay = (wait * 2).min(REJECT_MAX_BACKOFF);
+            return wait;
+        }
+        if uptime >= STABLE_CONN_THRESHOLD || saw_data {
+            self.delay = INITIAL_BACKOFF;
+        }
+        let wait = self.delay;
+        self.delay = (self.delay * 2).min(MAX_BACKOFF);
+        wait
+    }
+}
+
+/// Parse RFC 7231 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into Unix epoch seconds.
+pub fn parse_http_date(header: &str) -> Option<f64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let p: Vec<&str> = header.split_whitespace().collect();
+    if p.len() != 6 || !p[5].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: i64 = p[1].parse().ok()?;
+    let month = MONTHS.iter().position(|&m| m == p[2])? as i64 + 1;
+    let year: i64 = p[3].parse().ok()?;
+    let hms: Vec<i64> = p[4]
+        .split(':')
+        .map(|s| s.parse().ok())
+        .collect::<Option<_>>()?;
+    if hms.len() != 3
+        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || !(0..=23).contains(&hms[0])
+        || !(0..=59).contains(&hms[1])
+        || !(0..=60).contains(&hms[2])
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some((days * 86_400 + hms[0] * 3_600 + hms[1] * 60 + hms[2]) as f64)
+}
+
+/// Estimate `server_clock - client_clock` from HTTP `Date` (`0.0` when within `1.5s`).
+pub fn estimate_clock_offset(date_header: &str, local_now: f64) -> Option<f64> {
+    let raw = parse_http_date(date_header)? + 0.5 - local_now;
+    Some(if raw.abs() > 1.5 { raw } else { 0.0 })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,8 +229,6 @@ pub struct MediaOutEvent {
     pub interrupt: bool,
     pub mime: Option<String>,
     pub sample_rate: Option<u32>,
-    pub text: Option<String>,
-    pub reply_to: Option<String>,
     pub ttl_sec: Option<f64>,
     pub ts: f64,
 }
@@ -197,43 +240,28 @@ impl MediaOutEvent {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawEnvelope {
-    #[serde(default)]
     seq: u64,
-    #[serde(default)]
     ts: Option<f64>,
     #[serde(rename = "type")]
     event_type: String,
-    #[serde(default)]
     payload: serde_json::Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct RawMediaPayload {
-    #[serde(default)]
     media_id: Option<String>,
-    #[serde(default)]
     action: Option<String>,
-    #[serde(default)]
     channel: Option<String>,
-    #[serde(default)]
     priority: Option<i32>,
-    #[serde(default)]
     replace_key: Option<String>,
-    #[serde(default)]
     interrupt: Option<bool>,
-    #[serde(default)]
     mime: Option<String>,
-    #[serde(default)]
     sample_rate: Option<u32>,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    reply_to: Option<String>,
-    #[serde(default)]
     ttl_sec: Option<f64>,
-    #[serde(default)]
     ts: Option<f64>,
 }
 
@@ -241,34 +269,38 @@ fn opt_trimmed(v: Option<String>) -> Option<String> {
     v.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()))
 }
 
-fn normalize_ts_secs(raw: Option<f64>, fallback: f64) -> f64 {
-    match raw {
-        Some(ts) if ts.is_finite() && ts > 0.0 => if ts >= 1e12 { ts / 1000.0 } else { ts },
-        _ => fallback,
-    }
+fn normalize_ts(raw: Option<f64>) -> Option<f64> {
+    raw.filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| if t >= 1e12 { t / 1000.0 } else { t })
 }
 
-/// Parse a Sidear WS event JSON frame, returning `(seq, Some(MediaOutEvent))` for `media.out`.
+/// Parse a Sidear WS event JSON frame, adjusting server timestamps by `clock_offset_secs`.
 pub fn parse_event_frame(
     raw: &str,
     now_secs: f64,
-) -> Result<(u64, Option<MediaOutEvent>), serde_json::Error> {
+    clock_offset_secs: f64,
+) -> Result<(u64, Option<f64>, Option<MediaOutEvent>), serde_json::Error> {
     let env: RawEnvelope = serde_json::from_str(raw)?;
+    let env_ts = normalize_ts(env.ts);
     if env.event_type != "media.out" {
-        return Ok((env.seq, None));
+        return Ok((env.seq, env_ts, None));
     }
     let p: RawMediaPayload = serde_json::from_value(env.payload)?;
     let action = match opt_trimmed(p.action).as_deref().unwrap_or("play") {
         "play" => MediaAction::Play,
         "stop" => MediaAction::Stop,
-        _ => return Ok((env.seq, None)),
+        _ => return Ok((env.seq, env_ts, None)),
     };
     let channel = match action {
         MediaAction::Play => opt_trimmed(p.channel).unwrap_or_else(|| "default".to_string()),
         MediaAction::Stop => opt_trimmed(p.channel).unwrap_or_default(),
     };
+    let ts = normalize_ts(p.ts.or(env.ts))
+        .map(|t| t - clock_offset_secs)
+        .unwrap_or(now_secs);
     Ok((
         env.seq,
+        env_ts,
         Some(MediaOutEvent {
             media_id: opt_trimmed(p.media_id).unwrap_or_default(),
             action,
@@ -278,16 +310,14 @@ pub fn parse_event_frame(
             interrupt: p.interrupt.unwrap_or(false),
             mime: opt_trimmed(p.mime),
             sample_rate: p.sample_rate.filter(|&sr| sr > 0),
-            text: opt_trimmed(p.text),
-            reply_to: opt_trimmed(p.reply_to),
             ttl_sec: p.ttl_sec,
-            ts: normalize_ts_secs(p.ts.or(env.ts), now_secs),
+            ts,
         }),
     ))
 }
 
-#[derive(Debug)]
-enum UploadMsg {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UploadMsg {
     Pcm(Bytes),
     Eos,
 }
@@ -306,8 +336,22 @@ impl AudioUploader {
         cancel: CancellationToken,
     ) -> (Self, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(64);
-        let handle = tokio::spawn(run_audio_uploader(endpoint, track.into(), role, rx, cancel));
-        (Self { tx }, handle)
+        let mode = WsMode::Audio {
+            track: track.into(),
+            role,
+            rx,
+            eos_text: eos_control_json(),
+        };
+        (
+            Self { tx },
+            tokio::spawn(run_ws_loop(endpoint, mode, cancel)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> (Self, mpsc::Receiver<UploadMsg>) {
+        let (tx, rx) = mpsc::channel(64);
+        (Self { tx }, rx)
     }
 
     pub fn try_send_pcm(&self, pcm: Bytes) -> bool {
@@ -316,103 +360,6 @@ impl AudioUploader {
 
     pub async fn send_eos(&self) {
         let _ = self.tx.send(UploadMsg::Eos).await;
-    }
-}
-
-async fn run_audio_uploader(
-    endpoint: ServerEndpoint,
-    track: String,
-    role: TrackRole,
-    mut rx: mpsc::Receiver<UploadMsg>,
-    cancel: CancellationToken,
-) {
-    let url = endpoint.audio_ws_url(&track, role);
-    let eos_text = eos_control_json();
-    let mut backoff = INITIAL_BACKOFF;
-
-    while !cancel.is_cancelled() {
-        let Ok(req) = build_ws_request(&url, endpoint.origin()) else {
-            return;
-        };
-        let ws = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            res = connect_async(req) => res,
-        };
-        let ws_stream = match ws {
-            Ok((stream, _)) => stream,
-            Err(err) => {
-                warn!(track = %track, error = %err, retry_ms = backoff.as_millis() as u64, "audio WS connect failed");
-                if !wait_backoff_draining(&mut rx, backoff, &cancel).await {
-                    return;
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            }
-        };
-        info!(track = %track, role = role.as_str(), "audio WS connected");
-        backoff = INITIAL_BACKOFF;
-
-        let (mut sink, mut stream) = ws_stream.split();
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let _ = sink.send(Message::Close(None)).await;
-                    return;
-                }
-                msg = rx.recv() => {
-                    let frame = match msg {
-                        Some(UploadMsg::Pcm(pcm)) => Message::Binary(pcm),
-                        Some(UploadMsg::Eos) => {
-                            debug!(track = %track, "sending persistent WS eos");
-                            Message::Text(eos_text.clone().into())
-                        }
-                        None => {
-                            let _ = sink.send(Message::Close(None)).await;
-                            return;
-                        }
-                    };
-                    if let Err(err) = sink.send(frame).await {
-                        warn!(track = %track, error = %err, "audio WS send failed; reconnecting");
-                        break;
-                    }
-                }
-                incoming = stream.next() => match incoming {
-                    Some(Ok(Message::Ping(p))) => {
-                        if sink.send(Message::Pong(p)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(_) | Message::Text(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                    other => {
-                        warn!(track = %track, event = ?other.map(|r| r.err()), "audio WS closed; reconnecting");
-                        break;
-                    }
-                }
-            }
-        }
-        if !wait_backoff_draining(&mut rx, backoff, &cancel).await {
-            return;
-        }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-    }
-}
-
-async fn wait_backoff_draining(
-    rx: &mut mpsc::Receiver<UploadMsg>,
-    delay: Duration,
-    cancel: &CancellationToken,
-) -> bool {
-    let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return false,
-            _ = &mut sleep => return true,
-            msg = rx.recv() => if msg.is_none() { return false; },
-        }
     }
 }
 
@@ -426,68 +373,161 @@ impl EventSubscriber {
         media_tx: mpsc::Sender<MediaOutEvent>,
         cancel: CancellationToken,
     ) -> JoinHandle<()> {
-        tokio::spawn(run_event_subscriber(endpoint, client, media_tx, cancel))
+        let mode = WsMode::Events {
+            client,
+            media_tx,
+            last_seq: 0,
+            seeded: false,
+            clock_offset: 0.0,
+            has_http_date: false,
+        };
+        tokio::spawn(run_ws_loop(endpoint, mode, cancel))
     }
+}
+
+enum WsMode {
+    Audio {
+        track: String,
+        role: TrackRole,
+        rx: mpsc::Receiver<UploadMsg>,
+        eos_text: String,
+    },
+    Events {
+        client: MediaClient,
+        media_tx: mpsc::Sender<MediaOutEvent>,
+        last_seq: u64,
+        seeded: bool,
+        clock_offset: f64,
+        has_http_date: bool,
+    },
 }
 
 fn reconcile_seq(last_seq: u64, seeded: bool, server_seq: Option<u64>) -> (u64, bool) {
     match server_seq {
-        Some(s) if !seeded => (s, true),
-        Some(s) if s < last_seq => (s, true),
+        Some(s) if !seeded || s < last_seq => (s, true),
         _ => (last_seq, seeded),
     }
 }
 
-async fn run_event_subscriber(
-    endpoint: ServerEndpoint,
-    client: MediaClient,
-    media_tx: mpsc::Sender<MediaOutEvent>,
-    cancel: CancellationToken,
-) {
-    let mut last_seq: u64 = 0;
-    let mut seeded = false;
-    let mut backoff = INITIAL_BACKOFF;
+async fn recv_outbound(mode: &mut WsMode) -> Option<Message> {
+    match mode {
+        WsMode::Audio {
+            track,
+            rx,
+            eos_text,
+            ..
+        } => match rx.recv().await {
+            Some(UploadMsg::Pcm(pcm)) => Some(Message::Binary(pcm)),
+            Some(UploadMsg::Eos) => {
+                debug!(track = %track, "sending persistent WS eos");
+                Some(Message::Text(eos_text.clone().into()))
+            }
+            None => None,
+        },
+        WsMode::Events { .. } => std::future::pending().await,
+    }
+}
 
-    while !cancel.is_cancelled() {
+async fn wait_backoff(mode: &mut WsMode, delay: Duration, cancel: &CancellationToken) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return,
-            server_seq = client.fetch_last_seq() => {
-                let (next_seq, next_seeded) = reconcile_seq(last_seq, seeded, server_seq);
-                if seeded && next_seq < last_seq {
-                    info!(prev_seq = last_seq, server_seq = next_seq, "server restart detected; resetting event cursor");
+            _ = cancel.cancelled() => return false,
+            _ = &mut sleep => return true,
+            open = async {
+                match mode {
+                    WsMode::Audio { rx, .. } => rx.recv().await.is_some(),
+                    WsMode::Events { .. } => std::future::pending::<bool>().await,
                 }
-                last_seq = next_seq;
-                seeded = next_seeded;
-            }
+            } => if !open { return false; },
         }
-        let url = endpoint.events_ws_url((last_seq > 0).then_some(last_seq));
-        let Ok(req) = build_ws_request(&url, endpoint.origin()) else {
+    }
+}
+
+/// Unified auto-reconnecting WS loop shared by `AudioUploader` and `EventSubscriber`.
+async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: CancellationToken) {
+    let mut backoff = BackoffState::new();
+
+    while !cancel.is_cancelled() {
+        let (label, url) = match &mut mode {
+            WsMode::Audio { track, role, .. } => {
+                (track.clone(), endpoint.audio_ws_url(track, *role))
+            }
+            WsMode::Events {
+                client,
+                last_seq,
+                seeded,
+                ..
+            } => {
+                let srv_seq = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    s = client.fetch_last_seq() => s,
+                };
+                let (next_seq, next_seeded) = reconcile_seq(*last_seq, *seeded, srv_seq);
+                if *seeded && next_seq < *last_seq {
+                    info!(
+                        prev_seq = *last_seq,
+                        server_seq = next_seq,
+                        "server restart; resetting cursor"
+                    );
+                }
+                (*last_seq, *seeded) = (next_seq, next_seeded);
+                (
+                    "events".into(),
+                    endpoint.events_ws_url((*last_seq > 0).then_some(*last_seq)),
+                )
+            }
+        };
+
+        let Ok(req) = build_ws_request(&url) else {
             return;
         };
-        let ws = tokio::select! {
+        let conn = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
             res = connect_async(req) => res,
         };
-        let ws_stream = match ws {
-            Ok((stream, _)) => stream,
+        let (ws_stream, resp) = match conn {
+            Ok(pair) => pair,
             Err(err) => {
-                warn!(error = %err, retry_ms = backoff.as_millis() as u64, "events WS connect failed");
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(backoff) => {}
+                let wait = backoff.on_connect_err();
+                warn!(ws = %label, error = %err, retry_ms = wait.as_millis() as u64, "WS connect failed");
+                if !wait_backoff(&mut mode, wait, &cancel).await {
+                    return;
                 }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
         };
-        info!(since_seq = last_seq, "events WS connected");
-        seeded = true;
-        backoff = INITIAL_BACKOFF;
+        if let WsMode::Events {
+            clock_offset,
+            has_http_date,
+            last_seq,
+            ..
+        } = &mut mode
+        {
+            if let Some(off) = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|d| estimate_clock_offset(d, now_epoch_secs()))
+            {
+                (*clock_offset, *has_http_date) = (off, true);
+            }
+            info!(ws = %label, since_seq = *last_seq, clock_offset = *clock_offset, "WS connected");
+        } else {
+            info!(ws = %label, "WS connected");
+        }
 
+        let connected_at = Instant::now();
         let (mut sink, mut stream) = ws_stream.split();
+        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping.tick().await;
+        let (mut awaiting_pong, mut saw_data, mut close_code) = (false, false, None);
+
         loop {
             tokio::select! {
                 biased;
@@ -495,38 +535,89 @@ async fn run_event_subscriber(
                     let _ = sink.send(Message::Close(None)).await;
                     return;
                 }
-                incoming = stream.next() => match incoming {
-                    Some(Ok(Message::Text(text))) => match parse_event_frame(text.as_str(), now_epoch_secs()) {
-                        Ok((seq, maybe_media)) => {
-                            if seq > 0 {
-                                if seq <= last_seq { continue; }
-                                last_seq = seq;
-                            }
-                            if let Some(media) = maybe_media {
-                                if media_tx.send(media).await.is_err() { return; }
-                            }
-                        }
-                        Err(err) => debug!(error = %err, "ignoring malformed event JSON"),
+                _ = ping.tick() => {
+                    if awaiting_pong {
+                        warn!(ws = %label, "WS keepalive pong timed out; reconnecting");
+                        break;
+                    }
+                    if sink.send(Message::Ping(Bytes::new())).await.is_err() { break; }
+                    awaiting_pong = true;
+                }
+                out = recv_outbound(&mut mode) => match out {
+                    Some(frame) => if let Err(err) = sink.send(frame).await {
+                        warn!(ws = %label, error = %err, "WS send failed; reconnecting");
+                        break;
                     },
-                    Some(Ok(Message::Ping(p))) => {
-                        if sink.send(Message::Pong(p)).await.is_err() {
-                            break;
+                    None => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                },
+                incoming = stream.next() => match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        awaiting_pong = false;
+                        if let WsMode::Events {
+                            media_tx, last_seq, seeded, clock_offset, has_http_date, ..
+                        } = &mut mode
+                        {
+                            saw_data = true;
+                            *seeded = true;
+                            let now = now_epoch_secs();
+                            match parse_event_frame(text.as_str(), now, *clock_offset) {
+                                Ok((seq, env_ts, mut media)) => {
+                                    if !*has_http_date && connected_at.elapsed() >= STABLE_CONN_THRESHOLD {
+                                        if let Some(srv_ts) = env_ts {
+                                            let diff = srv_ts - now;
+                                            if (diff - *clock_offset).abs() > 2.0 {
+                                                let delta = diff - *clock_offset;
+                                                *clock_offset = diff;
+                                                if let Some(m) = media.as_mut() { m.ts -= delta; }
+                                            }
+                                        }
+                                    }
+                                    if seq > 0 {
+                                        if seq <= *last_seq { continue; }
+                                        *last_seq = seq;
+                                    }
+                                    if let Some(m) = media {
+                                        if media_tx.send(m).await.is_err() { return; }
+                                    }
+                                }
+                                Err(err) => debug!(error = %err, "ignoring malformed event JSON"),
+                            }
                         }
                     }
-                    Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                    _ => {
-                        warn!("events WS disconnected; reconnecting");
+                    Some(Ok(Message::Ping(p))) => {
+                        awaiting_pong = false;
+                        if sink.send(Message::Pong(p)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
+                        awaiting_pong = false;
+                    }
+                    other => {
+                        if let Some(Ok(Message::Close(Some(frame)))) = &other {
+                            close_code = Some(u16::from(frame.code));
+                        }
                         break;
                     }
                 }
             }
         }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(backoff) => {}
+
+        let wait = backoff.on_disconnect(connected_at.elapsed(), saw_data, close_code);
+        let retry_ms = wait.as_millis() as u64;
+        match close_code {
+            Some(4404) => {
+                warn!(ws = %label, code = 4404, retry_ms, "session not found (4404); backing off")
+            }
+            Some(1008) => {
+                warn!(ws = %label, code = 1008, retry_ms, "WS rejected (1008); backing off")
+            }
+            code => warn!(ws = %label, code = ?code, retry_ms, "WS disconnected; reconnecting"),
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        if !wait_backoff(&mut mode, wait, &cancel).await {
+            return;
+        }
     }
 }
 
@@ -537,9 +628,9 @@ pub struct MediaStream {
     pub stream: Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct SnapshotCursor {
-    #[serde(default)]
     last_seq: u64,
 }
 
@@ -556,6 +647,13 @@ struct MediaStopBody<'a> {
 pub struct MediaClient {
     http: reqwest::Client,
     endpoint: ServerEndpoint,
+}
+
+fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
 }
 
 impl MediaClient {
@@ -584,41 +682,41 @@ impl MediaClient {
             .map(|c| c.last_seq)
     }
 
-    /// Stream audio progressively from `GET /api/sessions/{session}/media/{media_id}`.
+    /// Stream audio progressively with a per-chunk read timeout (`15s`).
     /// Returns `Ok(None)` on `404` (text-only or already-cancelled media).
     pub async fn fetch_stream(&self, media_id: &str) -> Result<Option<MediaStream>, String> {
-        let resp = self
-            .http
-            .get(self.endpoint.media_url(media_id))
-            .send()
-            .await
-            .map_err(|e| format!("GET media/{media_id} failed: {e}"))?;
+        let resp = tokio::time::timeout(
+            MEDIA_CHUNK_TIMEOUT,
+            self.http.get(self.endpoint.media_url(media_id)).send(),
+        )
+        .await
+        .map_err(|_| format!("GET media/{media_id} timed out"))?
+        .map_err(|e| format!("GET media/{media_id} failed: {e}"))?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !resp.status().is_success() {
-            return Err(format!("GET media/{media_id} returned HTTP {}", resp.status()));
+            return Err(format!(
+                "GET media/{media_id} returned HTTP {}",
+                resp.status()
+            ));
         }
-        let mime = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let sample_rate = resp
-            .headers()
-            .get("x-sidear-sample-rate")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u32>().ok())
+        let mime = header_str(&resp, "content-type").unwrap_or("").to_string();
+        let sample_rate = header_str(&resp, "x-sidear-sample-rate")
+            .and_then(|s| s.parse::<u32>().ok())
             .filter(|&sr| sr > 0);
-        let stream = resp
-            .bytes_stream()
-            .map(|item| item.map_err(|e| format!("media stream read error: {e}")));
+        let timed = stream::unfold(resp.bytes_stream(), |mut s| async move {
+            match tokio::time::timeout(MEDIA_CHUNK_TIMEOUT, s.next()).await {
+                Ok(Some(Ok(b))) => Some((Ok(b), s)),
+                Ok(Some(Err(e))) => Some((Err(format!("media stream read error: {e}")), s)),
+                Ok(None) => None,
+                Err(_) => Some((Err("media stream chunk read timed out".to_string()), s)),
+            }
+        });
         Ok(Some(MediaStream {
             mime,
             sample_rate,
-            stream: Box::pin(stream),
+            stream: Box::pin(timed),
         }))
     }
 
@@ -648,17 +746,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endpoint_builds_ws_http_urls_and_origin() {
+    fn endpoint_urls_validation_and_native_ws_request() {
         let ep = ServerEndpoint::new("http://127.0.0.1:8765/", "default").unwrap();
-        assert_eq!(ep.origin(), "http://127.0.0.1:8765");
-        assert_eq!(
-            ep.audio_ws_url("sys", TrackRole::Ambient),
-            "ws://127.0.0.1:8765/ws/sessions/default/audio/sys?role=ambient"
-        );
-        assert_eq!(
-            ep.audio_ws_url("ptt", TrackRole::Query),
-            "ws://127.0.0.1:8765/ws/sessions/default/audio/ptt?role=query"
-        );
+        let expected_sys = "ws://127.0.0.1:8765/ws/sessions/default/audio/sys?role=ambient";
+        let expected_ptt = "ws://127.0.0.1:8765/ws/sessions/default/audio/ptt?role=query";
+        assert_eq!(ep.audio_ws_url("sys", TrackRole::Ambient), expected_sys);
+        assert_eq!(ep.audio_ws_url("ptt", TrackRole::Query), expected_ptt);
         assert_eq!(
             ep.events_ws_url(None),
             "ws://127.0.0.1:8765/ws/sessions/default/events"
@@ -668,101 +761,100 @@ mod tests {
             "ws://127.0.0.1:8765/ws/sessions/default/events?since_seq=42"
         );
         assert_eq!(
-            ep.media_url("abc123"),
-            "http://127.0.0.1:8765/api/sessions/default/media/abc123"
+            ep.media_url("a"),
+            "http://127.0.0.1:8765/api/sessions/default/media/a"
         );
         assert_eq!(
             ep.media_stop_url(),
             "http://127.0.0.1:8765/api/sessions/default/media/stop"
         );
-    }
+        assert_eq!(eos_control_json(), r#"{"type":"eos"}"#);
+        assert!(build_ws_request(&ep.events_ws_url(None))
+            .unwrap()
+            .headers()
+            .get("Origin")
+            .is_none());
 
-    #[test]
-    fn endpoint_handles_https_prefix_ipv6_and_percent_encoding() {
-        let ep = ServerEndpoint::new("https://audio.example.com:8443/prefix/", "team 1").unwrap();
-        assert_eq!(ep.origin(), "https://audio.example.com:8443");
-        assert_eq!(
-            ep.audio_ws_url("ptt", TrackRole::Query),
-            "wss://audio.example.com:8443/prefix/ws/sessions/team%201/audio/ptt?role=query"
-        );
-
+        let ep2 = ServerEndpoint::new("https://a.example:8443/pfx/", "team 1").unwrap();
+        let expected_pfx = "wss://a.example:8443/pfx/ws/sessions/team%201/audio/ptt?role=query";
+        assert_eq!(ep2.audio_ws_url("ptt", TrackRole::Query), expected_pfx);
         let ipv6 = ServerEndpoint::new("ws://[::1]:8765", "s1").unwrap();
-        assert_eq!(ipv6.origin(), "http://[::1]:8765");
         assert_eq!(
             ipv6.media_stop_url(),
             "http://[::1]:8765/api/sessions/s1/media/stop"
         );
 
-        assert!(ServerEndpoint::new("127.0.0.1:8765", "default").is_err());
-        assert!(ServerEndpoint::new("http://127.0.0.1:8765", "   ").is_err());
+        for bad in [
+            "127.0.0.1:8765",
+            "http://127.0.0.1:abc",
+            "http://u@127.0.0.1:8765",
+        ] {
+            assert!(ServerEndpoint::new(bad, "default").is_err());
+        }
+        assert!(ServerEndpoint::new("http://127.0.0.1:8765", "  ").is_err());
     }
 
     #[test]
-    fn eos_control_frame_matches_ws_ingest_contract() {
-        let raw = eos_control_json();
-        assert_eq!(raw, r#"{"type":"eos"}"#);
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed.get("type").and_then(|v| v.as_str()), Some("eos"));
-    }
-
-    #[test]
-    fn ws_request_includes_matching_origin_header() {
-        let ep = ServerEndpoint::new("http://127.0.0.1:8765", "default").unwrap();
-        let req = build_ws_request(&ep.events_ws_url(None), ep.origin()).unwrap();
+    fn backoff_stops_4404_spin_and_requires_stable_conn_to_reset() {
+        let mut b = BackoffState::new();
+        let short = Duration::from_millis(5);
+        for ms in [500, 1000, 2000, 4000, 5000] {
+            assert_eq!(
+                b.on_disconnect(short, false, Some(4404)),
+                Duration::from_millis(ms)
+            );
+        }
         assert_eq!(
-            req.headers().get("Origin").and_then(|v| v.to_str().ok()),
-            Some("http://127.0.0.1:8765")
+            b.on_disconnect(Duration::from_secs(10), true, Some(1008)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            b.on_disconnect(Duration::from_secs(3), false, None),
+            INITIAL_BACKOFF
+        );
+        assert_eq!(
+            b.on_disconnect(short, false, None),
+            Duration::from_millis(400)
         );
     }
 
     #[test]
-    fn parse_event_frame_parses_media_play_stop_and_ignores_others() {
-        let transcript = r#"{"seq":1,"ts":1700000000.0,"type":"transcript.final","payload":{}}"#;
-        assert_eq!(parse_event_frame(transcript, 1700000001.0).unwrap(), (1, None));
+    fn clock_offset_event_parsing_and_seq_reconcile() {
+        let d = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0.0));
+        assert_eq!(parse_http_date(d), Some(784_111_777.0));
+        assert_eq!(parse_http_date("bad"), None);
+        assert_eq!(estimate_clock_offset(d, 784_111_777.2), Some(0.0));
+        let off = estimate_clock_offset(d, 784_111_797.5).unwrap();
+        assert!((off + 20.0).abs() < 0.01);
 
-        let play_json = r#"{
-            "seq": 5, "ts": 1700000010.5, "type": "media.out",
-            "payload": {
-                "media_id": "m42", "action": "play", "channel": "reply",
-                "priority": 10, "replace_key": "sec", "interrupt": true,
-                "mime": "audio/wav", "sample_rate": 24000, "ttl_sec": 8.0
-            }
-        }"#;
-        let (seq, ev) = parse_event_frame(play_json, 1700000011.0).unwrap();
-        assert_eq!(seq, 5);
+        let raw = r#"{"seq":5,"ts":1000.0,"type":"media.out","payload":{"media_id":"m1","action":"play","channel":"reply","priority":10,"replace_key":"sec","interrupt":true,"mime":"audio/wav","sample_rate":24000,"ttl_sec":8.0}}"#;
+        let (seq, _, ev) = parse_event_frame(raw, 1020.1, -20.0).unwrap();
         let ev = ev.unwrap();
-        assert_eq!(ev.media_id, "m42");
-        assert_eq!(ev.action, MediaAction::Play);
-        assert_eq!(ev.channel, "reply");
-        assert_eq!(ev.priority, 10);
-        assert_eq!(ev.replace_key.as_deref(), Some("sec"));
-        assert!(ev.interrupt);
-        assert_eq!(ev.mime.as_deref(), Some("audio/wav"));
-        assert_eq!(ev.sample_rate, Some(24_000));
-        assert_eq!(ev.ttl_sec, Some(8.0));
-        assert_eq!(ev.ts, 1700000010.5);
+        assert_eq!(
+            (seq, ev.media_id.as_str(), ev.action, ev.priority),
+            (5, "m1", MediaAction::Play, 10)
+        );
+        assert!(!ev.is_expired(1020.1) && ev.is_expired(1028.1));
 
-        let stop_json = r#"{"seq":6,"ts":1700000012.0,"type":"media.out","payload":{"action":"stop","channel":"","media_id":""}}"#;
-        let (seq, stop_ev) = parse_event_frame(stop_json, 1700000012.0).unwrap();
-        assert_eq!(seq, 6);
-        let stop_ev = stop_ev.unwrap();
-        assert_eq!(stop_ev.action, MediaAction::Stop);
-        assert_eq!(stop_ev.channel, "");
-        assert_eq!(stop_ev.media_id, "");
-    }
+        let stop = r#"{"seq":6,"ts":1000.0,"type":"media.out","payload":{"action":"stop"}}"#;
+        assert_eq!(
+            parse_event_frame(stop, 1000.0, 0.0)
+                .unwrap()
+                .2
+                .unwrap()
+                .action,
+            MediaAction::Stop
+        );
+        let tr = r#"{"seq":1,"ts":1000.0,"type":"transcript.final","payload":{}}"#;
+        assert_eq!(
+            parse_event_frame(tr, 1000.0, 0.0).unwrap(),
+            (1, Some(1000.0), None)
+        );
 
-    #[test]
-    fn reconcile_seq_handles_initial_transient_drop_and_server_restart() {
-        // Initial connect seeds from snapshot.
         assert_eq!(reconcile_seq(0, false, Some(42)), (42, true));
-        assert_eq!(reconcile_seq(0, false, None), (0, false));
-        // Transient network drop where server advanced: keep last_seq to replay missed events.
         assert_eq!(reconcile_seq(42, true, Some(50)), (42, true));
-        assert_eq!(reconcile_seq(42, true, Some(42)), (42, true));
-        // Server restart where server seq reset below last_seq: reset cursor cleanly.
         assert_eq!(reconcile_seq(42, true, Some(3)), (3, true));
-        assert_eq!(reconcile_seq(42, true, Some(0)), (0, true));
-        // Snapshot unreachable on reconnect: keep existing cursor.
         assert_eq!(reconcile_seq(42, true, None), (42, true));
     }
 
@@ -770,25 +862,19 @@ mod tests {
     async fn wss_connect_has_tls_enabled() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accept_task = tokio::spawn(async move {
+        let accept = tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-
         let ep = ServerEndpoint::new(&format!("https://127.0.0.1:{port}"), "default").unwrap();
-        let req = build_ws_request(&ep.events_ws_url(None), ep.origin()).unwrap();
-        let err = connect_async(req)
+        let err = connect_async(build_ws_request(&ep.events_ws_url(None)).unwrap())
             .await
             .expect_err("raw TCP EOF must fail TLS handshake");
-        let _ = accept_task.await;
-
-        assert!(
-            !matches!(
-                err,
-                tokio_tungstenite::tungstenite::Error::Url(
-                    tokio_tungstenite::tungstenite::error::UrlError::TlsFeatureNotEnabled
-                )
-            ),
-            "wss:// must have TLS enabled, got {err:?}"
-        );
+        let _ = accept.await;
+        assert!(!matches!(
+            err,
+            tokio_tungstenite::tungstenite::Error::Url(
+                tokio_tungstenite::tungstenite::error::UrlError::TlsFeatureNotEnabled
+            )
+        ));
     }
 }

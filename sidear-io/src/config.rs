@@ -6,7 +6,7 @@ pub const DEFAULT_CHUNK_MS: u32 = 20;
 
 fn default_ptt_key() -> String {
     if cfg!(target_os = "windows") {
-        "RightAlt".to_string()
+        "F9".to_string()
     } else {
         "Enter".to_string()
     }
@@ -94,7 +94,7 @@ struct Cli {
     #[arg(long = "no-ptt", action = ArgAction::SetTrue, overrides_with = "ptt")]
     no_ptt: bool,
 
-    /// PTT trigger key (default: RightAlt on Windows, Enter toggle on Linux).
+    /// PTT trigger key (default: F9 on Windows, Enter toggle on Linux).
     #[arg(long, default_value_t = default_ptt_key(), value_parser = parse_non_empty)]
     ptt_key: String,
 
@@ -173,6 +173,14 @@ mod tests {
         assert!(cfg.ptt);
         assert_eq!(cfg.duck, None);
         assert_eq!(cfg.chunk_ms, 20);
+        assert_eq!(
+            cfg.ptt_key,
+            if cfg!(target_os = "windows") {
+                "F9"
+            } else {
+                "Enter"
+            }
+        );
     }
 
     #[test]

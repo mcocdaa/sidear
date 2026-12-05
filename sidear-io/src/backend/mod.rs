@@ -1,37 +1,76 @@
 //! OS-agnostic platform audio & PTT backend boundary.
 //!
-//! Platform implementations live in `linux.rs` and `windows.rs` and expose the
-//! exact same four primitives (`spawn_capture`, `play_pcm_stream`, `spawn_ptt`,
-//! `start_duck`) plus RAII `DuckGuard`.
+//! Platform implementations (`linux.rs`, `windows.rs`) expose the same primitives:
+//! `spawn_capture`, `play_pcm_stream`, `spawn_ptt`, `start_duck`, `recover_stale_duck`,
+//! and RAII `DuckGuard`.
 
-use bytes::Bytes;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Default capture sample rate (16 kHz mono PCM16LE, matching Sidear Core `AudioRingBuffer`).
 pub const CAPTURE_SAMPLE_RATE: u32 = 16_000;
+/// Safe upper bounds for PCM playback/capture (prevents integer overflow / OOM).
+pub const MAX_PCM_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_PCM_CHANNELS: u16 = 2;
+/// Post-playback tail suppression window for Linux half-duplex default-monitor loopback.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub const PLAYBACK_TAIL_GUARD: Duration = Duration::from_millis(150);
+
+/// Validate PCM16LE `(sample_rate, channels)` against shared bounds (`1..=192000`, `1..=2`).
+pub fn validate_pcm_format(sample_rate: u32, channels: u16) -> Result<(), String> {
+    if sample_rate == 0 || sample_rate > MAX_PCM_SAMPLE_RATE {
+        return Err(format!(
+            "invalid PCM sample_rate {sample_rate} (expected 1..={MAX_PCM_SAMPLE_RATE})"
+        ));
+    }
+    if channels == 0 || channels > MAX_PCM_CHANNELS {
+        return Err(format!(
+            "invalid PCM channels {channels} (expected 1..={MAX_PCM_CHANNELS})"
+        ));
+    }
+    Ok(())
+}
+
+/// Half-duplex capture suppression state machine: drops frames while `playing` is true
+/// and for `tail` after playback ends so output pipeline latency never feeds back.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub fn should_suppress_capture(
+    playing: bool,
+    tail_until: &mut Option<Instant>,
+    now: Instant,
+    tail: Duration,
+) -> bool {
+    if playing {
+        *tail_until = Some(now + tail);
+        true
+    } else if tail_until.is_some_and(|until| now < until) {
+        true
+    } else {
+        *tail_until = None;
+        false
+    }
+}
 
 /// Physical or virtual audio capture source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CaptureKind {
-    /// System loopback capture.
-    ///
-    /// - `exclude_self`: exclude this process tree (Windows `EXCLUDE_TARGET_PROCESS_TREE(self_pid)`,
-    ///   Linux isolated sink monitor). Ignored when `include_pid` is `Some`.
-    /// - `include_pid`: optional Windows per-process loopback mode (`INCLUDE_TARGET_PROCESS_TREE`).
-    /// - `device`: optional OS device/source name override (e.g. Linux PulseAudio monitor source).
+    /// System loopback capture (`exclude_self`: Windows `EXCLUDE_TARGET_PROCESS_TREE`,
+    /// `mute_gate`: Linux half-duplex playback gate when default monitor shares playback sink).
     Loopback {
+        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
         exclude_self: bool,
         include_pid: Option<u32>,
         device: Option<String>,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        mute_gate: Option<Arc<AtomicBool>>,
     },
     /// Microphone capture.
     Mic { device: Option<String> },
 }
 
 /// Configuration for a mono PCM16LE capture stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct CaptureConfig {
     pub kind: CaptureKind,
     pub sample_rate: u32,
@@ -40,19 +79,19 @@ pub struct CaptureConfig {
 
 impl CaptureConfig {
     /// Expected mono PCM16LE chunk size in bytes (always 2-byte sample-aligned).
-    #[allow(dead_code)] // Called by platform backends (Wave 2 linux.rs / windows.rs).
     pub fn chunk_bytes(&self) -> usize {
         let frames = ((self.sample_rate as u64) * (self.chunk_ms as u64) / 1000).max(1) as usize;
         frames * 2
     }
 }
 
-/// Push-to-Talk edge event emitted by global hotkey or terminal toggle.
+/// Push-to-Talk edge event emitted by global hotkey (`Pressed`/`Released`) or terminal (`Toggle`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Constructed by platform backends (Wave 2 linux.rs / windows.rs).
+#[allow(dead_code)] // Variants are platform-specific (Toggle on Linux, Pressed/Released on Windows).
 pub enum PttEvent {
     Pressed,
     Released,
+    Toggle,
 }
 
 #[cfg(target_os = "linux")]
@@ -68,102 +107,83 @@ use windows as imp;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod imp {
     use super::*;
+    use bytes::Bytes;
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
 
     pub struct DuckGuard;
-
-    pub fn spawn_capture(
-        _cfg: CaptureConfig,
-        _tx: mpsc::Sender<Bytes>,
-        _cancel: CancellationToken,
+    pub async fn spawn_capture(
+        _: CaptureConfig,
+        _: mpsc::Sender<Bytes>,
+        _: CancellationToken,
     ) -> Result<JoinHandle<()>, String> {
-        Err("audio capture is not implemented on this platform".to_string())
+        Err("audio capture is not implemented on this platform".into())
     }
-
     pub async fn play_pcm_stream(
-        _sample_rate: u32,
-        _channels: u16,
-        _rx: mpsc::Receiver<Bytes>,
-        _cancel: CancellationToken,
+        _: u32,
+        _: u16,
+        _: mpsc::Receiver<Bytes>,
+        _: CancellationToken,
     ) -> Result<(), String> {
-        Err("audio playback is not implemented on this platform".to_string())
+        Err("audio playback is not implemented on this platform".into())
     }
-
     pub fn spawn_ptt(
-        _ptt_key: &str,
-        _tx: mpsc::Sender<PttEvent>,
-        _cancel: CancellationToken,
+        _: &str,
+        _: mpsc::Sender<PttEvent>,
+        _: CancellationToken,
     ) -> Result<JoinHandle<()>, String> {
-        Err("PTT is not implemented on this platform".to_string())
+        Err("PTT is not implemented on this platform".into())
     }
-
-    pub fn start_duck(_level: f32, _include_pid: Option<u32>) -> Result<DuckGuard, String> {
-        Err("audio ducking is not implemented on this platform".to_string())
+    pub fn start_duck(_: f32, _: Option<u32>) -> Result<DuckGuard, String> {
+        Err("audio ducking is not implemented on this platform".into())
     }
+    pub fn recover_stale_duck() {}
 }
 
-/// RAII guard that restores ducked OS audio session volumes when dropped.
-pub struct DuckGuard {
-    _inner: imp::DuckGuard,
-}
-
-/// Spawn a mono PCM16LE capture worker pushing chunks into `tx` until `cancel` fires.
-pub fn spawn_capture(
-    cfg: CaptureConfig,
-    tx: mpsc::Sender<Bytes>,
-    cancel: CancellationToken,
-) -> Result<JoinHandle<()>, String> {
-    imp::spawn_capture(cfg, tx, cancel)
-}
-
-/// Play an interleaved PCM16LE audio stream from `rx` at `(sample_rate, channels)`.
-///
-/// Implementations MUST stop and flush hardware audio buffers within `<25ms`
-/// when `cancel` is triggered.
-pub async fn play_pcm_stream(
-    sample_rate: u32,
-    channels: u16,
-    rx: mpsc::Receiver<Bytes>,
-    cancel: CancellationToken,
-) -> Result<(), String> {
-    imp::play_pcm_stream(sample_rate, channels, rx, cancel).await
-}
-
-/// Spawn the OS Push-to-Talk listener emitting `Pressed`/`Released` edges until `cancel` fires.
-pub fn spawn_ptt(
-    ptt_key: &str,
-    tx: mpsc::Sender<PttEvent>,
-    cancel: CancellationToken,
-) -> Result<JoinHandle<()>, String> {
-    imp::spawn_ptt(ptt_key, tx, cancel)
-}
-
-/// Duck non-self (or `include_pid`) OS audio sessions to `level` (`0.0..=1.0`), restoring on drop.
-pub fn start_duck(level: f32, include_pid: Option<u32>) -> Result<DuckGuard, String> {
-    imp::start_duck(level, include_pid).map(|inner| DuckGuard { _inner: inner })
-}
+pub use imp::{play_pcm_stream, recover_stale_duck, spawn_capture, spawn_ptt, start_duck};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn chunk_bytes_is_sample_aligned() {
-        let cfg = CaptureConfig {
+    fn chunk_bytes_format_and_half_duplex_gate() {
+        let mic = CaptureConfig {
             kind: CaptureKind::Mic { device: None },
             sample_rate: CAPTURE_SAMPLE_RATE,
             chunk_ms: 20,
         };
-        assert_eq!(cfg.chunk_bytes(), 640);
-
-        let cfg32 = CaptureConfig {
+        assert_eq!(mic.chunk_bytes(), 640);
+        let sys = CaptureConfig {
             kind: CaptureKind::Loopback {
                 exclude_self: true,
                 include_pid: None,
                 device: None,
+                mute_gate: None,
             },
             sample_rate: CAPTURE_SAMPLE_RATE,
             chunk_ms: 32,
         };
-        assert_eq!(cfg32.chunk_bytes(), 1024);
+        assert_eq!(sys.chunk_bytes(), 1024);
+
+        assert!(validate_pcm_format(16_000, 1).is_ok());
+        assert!(validate_pcm_format(192_000, 2).is_ok());
+        assert!(validate_pcm_format(0, 1).is_err());
+        assert!(validate_pcm_format(192_001, 1).is_err());
+        assert!(validate_pcm_format(16_000, 0).is_err());
+        assert!(validate_pcm_format(16_000, 3).is_err());
+
+        let (t0, tail, mut until) = (Instant::now(), PLAYBACK_TAIL_GUARD, None);
+        assert!(!should_suppress_capture(false, &mut until, t0, tail));
+        assert!(should_suppress_capture(true, &mut until, t0, tail));
+        assert!(should_suppress_capture(
+            false,
+            &mut until,
+            t0 + Duration::from_millis(50),
+            tail
+        ));
+        assert!(!should_suppress_capture(false, &mut until, t0 + tail, tail));
+        assert!(until.is_none());
     }
 }

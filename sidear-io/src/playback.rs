@@ -1,16 +1,18 @@
 //! Preemptible `media.out` playback scheduler and progressive WAV/PCM stream decoder.
 //!
 //! Mirrors Sidear L0 (`web/src/store.ts`) identically:
-//! - `action="play"`: drop expired (`ttl_sec`), `replace_key` supersedes queued item on the
-//!   same slot, priority descending with FIFO tiebreak, `interrupt=true` preempts active item.
+//! - `action="play"`: skip text-only (`mime=None`), drop while PTT is held or expired (`ttl_sec`),
+//!   `replace_key` supersedes queued item on the same slot, priority descending with FIFO tiebreak,
+//!   `interrupt=true` preempts active item.
 //! - `action="stop"`: exact L0 precedence (`media_id` > `channel` > all/`*`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -42,6 +44,7 @@ pub enum ScheduleDecision {
 #[derive(Debug, Default)]
 pub struct PlaybackScheduler {
     next_gen: u64,
+    suppressed: bool,
     active: Option<ScheduledMedia>,
     queue: Vec<MediaOutEvent>,
 }
@@ -59,6 +62,16 @@ impl PlaybackScheduler {
     #[cfg(test)]
     pub fn queue(&self) -> &[MediaOutEvent] {
         &self.queue
+    }
+
+    /// Suppress playback for the entire duration PTT is held (stops active & clears queue).
+    pub fn set_suppressed(&mut self, suppressed: bool, now_secs: f64) -> ScheduleDecision {
+        self.suppressed = suppressed;
+        if suppressed {
+            self.stop_all(now_secs)
+        } else {
+            ScheduleDecision::Noop
+        }
     }
 
     pub fn apply(&mut self, event: MediaOutEvent, now_secs: f64) -> ScheduleDecision {
@@ -86,8 +99,8 @@ impl PlaybackScheduler {
             (None, Some(c)) if c != "*" => item.channel == c,
             _ => true,
         };
-
-        self.queue.retain(|q| !matches(q) && !q.is_expired(now_secs));
+        self.queue
+            .retain(|q| !matches(q) && !q.is_expired(now_secs));
         if self.active.as_ref().is_some_and(|a| matches(&a.event)) {
             return match self.promote_next(now_secs) {
                 Some(next) => ScheduleDecision::Start(next),
@@ -105,22 +118,23 @@ impl PlaybackScheduler {
         if self.active.as_ref().map(|a| a.gen_id) != Some(gen_id) {
             return ScheduleDecision::Noop;
         }
-        match self.promote_next(now_secs) {
-            Some(next) => ScheduleDecision::Start(next),
-            None => ScheduleDecision::Noop,
-        }
+        self.promote_next(now_secs)
+            .map_or(ScheduleDecision::Noop, ScheduleDecision::Start)
     }
 
     fn on_play(&mut self, item: MediaOutEvent, now_secs: f64) -> ScheduleDecision {
         self.queue.retain(|q| !q.is_expired(now_secs));
-        if item.is_expired(now_secs) {
+        if self.suppressed
+            || item.mime.is_none()
+            || item.media_id.is_empty()
+            || item.is_expired(now_secs)
+        {
             return ScheduleDecision::Noop;
         }
         self.queue.retain(|q| {
             q.media_id != item.media_id
                 && (item.replace_key.is_none() || q.replace_key != item.replace_key)
         });
-
         let should_start = self
             .active
             .as_ref()
@@ -141,6 +155,10 @@ impl PlaybackScheduler {
 
     fn promote_next(&mut self, now_secs: f64) -> Option<ScheduledMedia> {
         self.active = None;
+        if self.suppressed {
+            self.queue.clear();
+            return None;
+        }
         while !self.queue.is_empty() {
             let next = self.queue.remove(0);
             if !next.is_expired(now_secs) {
@@ -185,18 +203,20 @@ pub fn parse_mime(raw: &str) -> (String, Option<u32>, Option<u16>) {
     (base, rate, channels)
 }
 
-/// Keeps interleaved PCM16LE chunks aligned to `channels * 2` bytes across splits.
+/// Aligns interleaved PCM16 chunks to `channels * 2` bytes; byte-swaps RFC 2586 `audio/l16`.
 #[derive(Debug)]
 struct PcmFramer {
     frame_bytes: usize,
+    big_endian: bool,
     carry: Vec<u8>,
 }
 
 impl PcmFramer {
-    fn new(channels: u16) -> Self {
+    fn new(channels: u16, big_endian: bool) -> Self {
         let frame_bytes = (channels.max(1) as usize) * 2;
         Self {
             frame_bytes,
+            big_endian,
             carry: Vec::with_capacity(frame_bytes),
         }
     }
@@ -215,7 +235,15 @@ impl PcmFramer {
             self.carry.extend_from_slice(&buf[split..]);
             buf.truncate(split);
         }
-        (!buf.is_empty()).then(|| buf.freeze())
+        if buf.is_empty() {
+            return None;
+        }
+        if self.big_endian {
+            for pair in buf.chunks_exact_mut(2) {
+                pair.swap(0, 1);
+            }
+        }
+        Some(buf.freeze())
     }
 }
 
@@ -228,8 +256,7 @@ pub struct WavStreamDecoder {
 #[derive(Debug)]
 enum WavState {
     Header {
-        buf: Vec<u8>,
-        offset: usize,
+        buf: BytesMut,
         riff_checked: bool,
         skip_remaining: usize,
         format: Option<AudioFormat>,
@@ -255,8 +282,7 @@ impl WavStreamDecoder {
     pub fn new() -> Self {
         Self {
             state: WavState::Header {
-                buf: Vec::new(),
-                offset: 0,
+                buf: BytesMut::new(),
                 riff_checked: false,
                 skip_remaining: 0,
                 format: None,
@@ -264,14 +290,26 @@ impl WavStreamDecoder {
         }
     }
 
-    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(Option<AudioFormat>, Option<Bytes>), String> {
-        if let WavState::Data { format, remaining, framer } = &mut self.state {
+    pub fn push(
+        &mut self,
+        mut chunk: &[u8],
+    ) -> Result<(Option<AudioFormat>, Option<Bytes>), String> {
+        if let WavState::Data {
+            format,
+            remaining,
+            framer,
+        } = &mut self.state
+        {
             return Ok((Some(*format), emit_data(chunk, remaining, framer)));
         }
         let (format, remaining, leftover) = {
             let WavState::Header {
-                buf, offset, riff_checked, skip_remaining, format,
-            } = &mut self.state else {
+                buf,
+                riff_checked,
+                skip_remaining,
+                format,
+            } = &mut self.state
+            else {
                 unreachable!()
             };
             if *skip_remaining > 0 {
@@ -280,66 +318,63 @@ impl WavStreamDecoder {
                 chunk = &chunk[take..];
             }
             if !chunk.is_empty() {
-                if buf.len() - *offset + chunk.len() > MAX_WAV_HEADER_BYTES {
+                if buf.len() + chunk.len() > MAX_WAV_HEADER_BYTES {
                     return Err("WAV header exceeded 64 KiB limit".to_string());
-                }
-                if *offset > 0 && *offset == buf.len() {
-                    buf.clear();
-                    *offset = 0;
                 }
                 buf.extend_from_slice(chunk);
             }
             if !*riff_checked {
-                if buf.len() - *offset < 12 {
+                if buf.len() < 12 {
                     return Ok((None, None));
                 }
-                let hdr = &buf[*offset..*offset + 12];
-                if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+                if &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
                     return Err("invalid WAV header: missing RIFF/WAVE signature".to_string());
                 }
-                *offset += 12;
+                buf.advance(12);
                 *riff_checked = true;
             }
             loop {
-                if buf.len() - *offset < 8 {
+                if buf.len() < 8 {
                     return Ok((None, None));
                 }
-                let id: [u8; 4] = buf[*offset..*offset + 4].try_into().unwrap();
-                let size = u32::from_le_bytes(buf[*offset + 4..*offset + 8].try_into().unwrap());
+                let id: [u8; 4] = buf[0..4].try_into().unwrap();
+                let size = u32::from_le_bytes(buf[4..8].try_into().unwrap());
                 if &id == b"data" {
                     let fmt = format.ok_or_else(|| "WAV 'data' before 'fmt '".to_string())?;
-                    *offset += 8;
+                    buf.advance(8);
                     let rem = (size > 0 && size < 0xFFFF_FFF0).then_some(size as u64);
-                    break (fmt, rem, buf[*offset..].to_vec());
+                    break (fmt, rem, buf.split().freeze());
                 }
                 let padded = (size as usize).saturating_add((size as usize) & 1);
                 if &id == b"fmt " {
                     if size < 16 {
                         return Err(format!("invalid WAV 'fmt ' chunk size: {size}"));
                     }
-                    if buf.len() - *offset < 8 + padded {
+                    if buf.len() < 8 + padded {
                         return Ok((None, None));
                     }
-                    *format = Some(parse_wav_fmt(&buf[*offset + 8..*offset + 8 + size as usize])?);
-                    *offset += 8 + padded;
+                    *format = Some(parse_wav_fmt(&buf[8..8 + size as usize])?);
+                    buf.advance(8 + padded);
                 } else {
-                    *offset += 8;
-                    let avail = buf.len() - *offset;
-                    if avail >= padded {
-                        *offset += padded;
+                    buf.advance(8);
+                    if buf.len() >= padded {
+                        buf.advance(padded);
                     } else {
-                        *skip_remaining = padded - avail;
+                        *skip_remaining = padded - buf.len();
                         buf.clear();
-                        *offset = 0;
                         return Ok((None, None));
                     }
                 }
             }
         };
-        let mut framer = PcmFramer::new(format.channels);
+        let mut framer = PcmFramer::new(format.channels, false);
         let mut rem = remaining;
         let first_pcm = emit_data(&leftover, &mut rem, &mut framer);
-        self.state = WavState::Data { format, remaining: rem, framer };
+        self.state = WavState::Data {
+            format,
+            remaining: rem,
+            framer,
+        };
         Ok((Some(format), first_pcm))
     }
 }
@@ -351,12 +386,16 @@ fn parse_wav_fmt(body: &[u8]) -> Result<AudioFormat, String> {
     let bits = u16::from_le_bytes([body[14], body[15]]);
     let is_pcm = audio_fmt == 1
         || (audio_fmt == 0xFFFE && body.len() >= 40 && body[24..40] == PCM_SUBFORMAT_GUID);
-    if !is_pcm || bits != 16 || channels == 0 || sample_rate == 0 {
+    if !is_pcm || bits != 16 {
         return Err(format!(
-            "unsupported WAV format (fmt=0x{audio_fmt:04x}, bits={bits}, sr={sample_rate}, ch={channels})"
+            "unsupported WAV format (fmt=0x{audio_fmt:04x}, bits={bits})"
         ));
     }
-    Ok(AudioFormat { sample_rate, channels })
+    backend::validate_pcm_format(sample_rate, channels)?;
+    Ok(AudioFormat {
+        sample_rate,
+        channels,
+    })
 }
 
 fn emit_data(chunk: &[u8], remaining: &mut Option<u64>, framer: &mut PcmFramer) -> Option<Bytes> {
@@ -377,7 +416,10 @@ fn emit_data(chunk: &[u8], remaining: &mut Option<u64>, framer: &mut PcmFramer) 
 
 enum StreamDecoder {
     Wav(WavStreamDecoder),
-    Raw { format: AudioFormat, framer: PcmFramer },
+    Raw {
+        format: AudioFormat,
+        framer: PcmFramer,
+    },
 }
 
 impl StreamDecoder {
@@ -387,10 +429,17 @@ impl StreamDecoder {
             "audio/wav" | "audio/x-wav" | "audio/wave" => Ok(Self::Wav(WavStreamDecoder::new())),
             "audio/pcm" | "audio/l16" | "audio/raw" => {
                 let format = AudioFormat {
-                    sample_rate: hdr_sr.or(ev_sr).or(mime_rate).unwrap_or(DEFAULT_PCM_SAMPLE_RATE),
+                    sample_rate: hdr_sr
+                        .or(ev_sr)
+                        .or(mime_rate)
+                        .unwrap_or(DEFAULT_PCM_SAMPLE_RATE),
                     channels: mime_ch.unwrap_or(1),
                 };
-                Ok(Self::Raw { format, framer: PcmFramer::new(format.channels) })
+                backend::validate_pcm_format(format.sample_rate, format.channels)?;
+                Ok(Self::Raw {
+                    format,
+                    framer: PcmFramer::new(format.channels, base == "audio/l16"),
+                })
             }
             other => Err(format!("unsupported media.out MIME type {other:?}")),
         }
@@ -404,11 +453,36 @@ impl StreamDecoder {
     }
 }
 
+struct PlayingGuard(Option<Arc<AtomicBool>>);
+impl PlayingGuard {
+    fn activate(flag: Option<Arc<AtomicBool>>) -> Self {
+        if let Some(f) = &flag {
+            f.store(true, Ordering::Release);
+        }
+        Self(flag)
+    }
+}
+impl Drop for PlayingGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            f.store(false, Ordering::Release);
+        }
+    }
+}
+
+async fn stop_active_handle(active: &mut Option<(CancellationToken, JoinHandle<()>)>) {
+    if let Some((tok, handle)) = active.take() {
+        tok.cancel();
+        let _ = tokio::time::timeout(PREEMPT_JOIN_TIMEOUT, handle).await;
+    }
+}
+
 /// Run the preemptible playback loop until `cancel` triggers or `media_rx` closes.
 pub async fn run_playback_loop(
     client: MediaClient,
     mut media_rx: mpsc::Receiver<MediaOutEvent>,
-    local_stop: Arc<Notify>,
+    mut ptt_hold_rx: Option<mpsc::Receiver<bool>>,
+    playing_flag: Option<Arc<AtomicBool>>,
     cancel: CancellationToken,
 ) {
     let mut scheduler = PlaybackScheduler::new();
@@ -419,47 +493,56 @@ pub async fn run_playback_loop(
         let decision = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                if let Some((tok, handle)) = active.take() {
-                    tok.cancel();
-                    let _ = tokio::time::timeout(PREEMPT_JOIN_TIMEOUT, handle).await;
-                }
+                stop_active_handle(&mut active).await;
                 return;
             }
-            _ = local_stop.notified() => scheduler.stop_all(now_epoch_secs()),
-            Some(ev) = media_rx.recv() => scheduler.apply(ev, now_epoch_secs()),
+            held = async {
+                match ptt_hold_rx.as_mut() {
+                    Some(r) => match r.recv().await {
+                        Some(v) => v,
+                        None => { ptt_hold_rx = None; std::future::pending().await }
+                    },
+                    None => std::future::pending().await,
+                }
+            } => scheduler.set_suppressed(held, now_epoch_secs()),
             Some(gen_id) = done_rx.recv() => scheduler.complete(gen_id, now_epoch_secs()),
-            else => {
-                if let Some((tok, _)) = active.take() {
-                    tok.cancel();
+            ev = media_rx.recv() => match ev {
+                Some(ev) => scheduler.apply(ev, now_epoch_secs()),
+                None => {
+                    stop_active_handle(&mut active).await;
+                    return;
                 }
-                return;
-            }
+            },
         };
 
         match decision {
             ScheduleDecision::Noop => {}
-            ScheduleDecision::StopActive => {
-                if let Some((tok, _)) = active.take() {
-                    tok.cancel();
-                }
-            }
+            ScheduleDecision::StopActive => stop_active_handle(&mut active).await,
             ScheduleDecision::Start(sched) => {
                 let prev = active.take().map(|(tok, h)| {
                     tok.cancel();
                     h
                 });
                 let utter_cancel = cancel.child_token();
-                let tc = utter_cancel.clone();
-                let c = client.clone();
-                let dtx = done_tx.clone();
+                let (tc, lc, c, dtx, pf) = (
+                    utter_cancel.clone(),
+                    cancel.clone(),
+                    client.clone(),
+                    done_tx.clone(),
+                    playing_flag.clone(),
+                );
                 let handle = tokio::spawn(async move {
                     if let Some(p) = prev {
                         let _ = tokio::time::timeout(PREEMPT_JOIN_TIMEOUT, p).await;
                     }
                     if !tc.is_cancelled() {
-                        stream_and_play(&c, &sched.event, tc).await;
+                        stream_and_play(&c, &sched.event, pf, tc).await;
                     }
-                    let _ = dtx.try_send(sched.gen_id);
+                    tokio::select! {
+                        biased;
+                        _ = lc.cancelled() => {}
+                        _ = dtx.send(sched.gen_id) => {}
+                    }
                 });
                 active = Some((utter_cancel, handle));
             }
@@ -467,8 +550,13 @@ pub async fn run_playback_loop(
     }
 }
 
-async fn stream_and_play(client: &MediaClient, event: &MediaOutEvent, cancel: CancellationToken) {
-    if event.media_id.is_empty() {
+async fn stream_and_play(
+    client: &MediaClient,
+    event: &MediaOutEvent,
+    playing_flag: Option<Arc<AtomicBool>>,
+    cancel: CancellationToken,
+) {
+    if event.media_id.is_empty() || event.mime.is_none() {
         return;
     }
     let media = tokio::select! {
@@ -504,29 +592,36 @@ async fn stream_and_play(client: &MediaClient, event: &MediaOutEvent, cancel: Ca
     let mut stream = media.stream;
     let mut pcm_tx: Option<mpsc::Sender<Bytes>> = None;
     let mut play_handle: Option<JoinHandle<Result<(), String>>> = None;
+    let mut _playing_guard: Option<PlayingGuard> = None;
 
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            item = stream.next() => item,
-        };
+    while let Some(next) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        item = stream.next() => item,
+    } {
         match next {
-            Some(Ok(bytes)) => match decoder.push(&bytes) {
+            Ok(bytes) => match decoder.push(&bytes) {
                 Ok((Some(fmt), pcm)) => {
                     if pcm_tx.is_none() {
+                        _playing_guard = Some(PlayingGuard::activate(playing_flag.clone()));
                         let (tx, rx) = mpsc::channel(32);
                         let pc = cancel.clone();
-                        play_handle = Some(tokio::spawn(async move {
-                            backend::play_pcm_stream(fmt.sample_rate, fmt.channels, rx, pc).await
-                        }));
+                        play_handle = Some(tokio::spawn(backend::play_pcm_stream(
+                            fmt.sample_rate,
+                            fmt.channels,
+                            rx,
+                            pc,
+                        )));
                         pcm_tx = Some(tx);
                     }
                     if let (Some(tx), Some(chunk)) = (&pcm_tx, pcm) {
-                        tokio::select! {
+                        let sent = tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => break,
-                            res = tx.send(chunk) => if res.is_err() { break; }
+                            _ = cancel.cancelled() => false,
+                            res = tx.send(chunk) => res.is_ok(),
+                        };
+                        if !sent {
+                            break;
                         }
                     }
                 }
@@ -536,11 +631,10 @@ async fn stream_and_play(client: &MediaClient, event: &MediaOutEvent, cancel: Ca
                     break;
                 }
             },
-            Some(Err(err)) => {
+            Err(err) => {
                 warn!(media_id = %event.media_id, error = %err, "media HTTP stream error");
                 break;
             }
-            None => break,
         }
     }
 
@@ -550,186 +644,139 @@ async fn stream_and_play(client: &MediaClient, event: &MediaOutEvent, cancel: Ca
             warn!(media_id = %event.media_id, error = %err, "audio playback failed");
         }
     }
+    drop(_playing_guard);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn play_event(id: &str) -> MediaOutEvent {
+    fn play_ev(id: &str) -> MediaOutEvent {
         MediaOutEvent {
-            media_id: id.to_string(),
+            media_id: id.into(),
             action: MediaAction::Play,
-            channel: "default".to_string(),
+            channel: "default".into(),
             priority: 0,
             replace_key: None,
             interrupt: false,
-            mime: Some("audio/pcm".to_string()),
+            mime: Some("audio/pcm".into()),
             sample_rate: Some(24_000),
-            text: None,
-            reply_to: None,
             ttl_sec: None,
             ts: 1000.0,
         }
     }
 
-    fn stop_event(media_id: Option<&str>, channel: Option<&str>) -> MediaOutEvent {
-        MediaOutEvent {
-            media_id: media_id.unwrap_or("").to_string(),
-            action: MediaAction::Stop,
-            channel: channel.unwrap_or("").to_string(),
-            priority: 0,
-            replace_key: None,
-            interrupt: false,
-            mime: None,
-            sample_rate: None,
-            text: None,
-            reply_to: None,
-            ttl_sec: None,
-            ts: 1000.0,
-        }
+    fn with(mut ev: MediaOutEvent, f: impl FnOnce(&mut MediaOutEvent)) -> MediaOutEvent {
+        f(&mut ev);
+        ev
+    }
+
+    fn stop_ev(media_id: Option<&str>, channel: Option<&str>) -> MediaOutEvent {
+        with(play_ev(""), |e| {
+            e.action = MediaAction::Stop;
+            e.media_id = media_id.unwrap_or("").into();
+            e.channel = channel.unwrap_or("").into();
+            e.mime = None;
+        })
     }
 
     #[test]
-    fn priority_ordering_and_fifo_tiebreak() {
-        let mut sched = PlaybackScheduler::new();
-        let gen1 = match sched.apply(play_event("m1"), 1000.0) {
-            ScheduleDecision::Start(s) => s.gen_id,
-            other => panic!("expected Start, got {other:?}"),
+    fn priority_replace_interrupt_and_stale_complete() {
+        let mut s = PlaybackScheduler::new();
+        let ScheduleDecision::Start(a) = s.apply(play_ev("m1"), 1000.0) else {
+            panic!()
         };
-
-        let mut low = play_event("low");
-        low.priority = 1;
-        let mut high1 = play_event("high1");
-        high1.priority = 10;
-        let mut high2 = play_event("high2");
-        high2.priority = 10;
-        let mut mid = play_event("mid");
-        mid.priority = 5;
-
-        assert_eq!(sched.apply(low, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(high1, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(high2, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(mid, 1000.0), ScheduleDecision::Noop);
-
-        let order: Vec<&str> = sched.queue().iter().map(|m| m.media_id.as_str()).collect();
-        assert_eq!(order, vec!["high1", "high2", "mid", "low"]);
-
-        match sched.complete(gen1, 1001.0) {
-            ScheduleDecision::Start(s) => assert_eq!(s.event.media_id, "high1"),
-            other => panic!("expected Start(high1), got {other:?}"),
+        let items = [
+            with(play_ev("low"), |e| e.priority = 1),
+            with(play_ev("h1"), |e| e.priority = 10),
+            with(play_ev("h2"), |e| e.priority = 10),
+            with(play_ev("s1"), |e| {
+                e.priority = 5;
+                e.replace_key = Some("sec".into());
+            }),
+            with(play_ev("s2"), |e| {
+                e.priority = 5;
+                e.replace_key = Some("sec".into());
+            }),
+        ];
+        for ev in items {
+            assert_eq!(s.apply(ev, 1000.0), ScheduleDecision::Noop);
         }
+        let order: Vec<&str> = s.queue().iter().map(|m| m.media_id.as_str()).collect();
+        assert_eq!(order, vec!["h1", "h2", "s2", "low"]);
+
+        let urg = with(play_ev("urg"), |e| e.interrupt = true);
+        let ScheduleDecision::Start(b) = s.apply(urg, 1001.0) else {
+            panic!()
+        };
+        assert_eq!(b.event.media_id, "urg");
+        assert_eq!(s.complete(a.gen_id, 1001.5), ScheduleDecision::Noop);
+        let ScheduleDecision::Start(c) = s.complete(b.gen_id, 1002.0) else {
+            panic!()
+        };
+        assert_eq!(c.event.media_id, "h1");
     }
 
     #[test]
-    fn replace_key_supersedes_queued_slot_only() {
-        let mut sched = PlaybackScheduler::new();
+    fn ptt_suppression_and_text_only_skip() {
+        let mut s = PlaybackScheduler::new();
         assert!(matches!(
-            sched.apply(play_event("active"), 1000.0),
+            s.apply(play_ev("a"), 1000.0),
             ScheduleDecision::Start(_)
         ));
-        let mut s1 = play_event("sec_1");
-        s1.replace_key = Some("secretary".to_string());
-        let mut s2 = play_event("sec_2");
-        s2.replace_key = Some("secretary".to_string());
+        let txt = with(play_ev("txt"), |e| {
+            e.mime = None;
+            e.interrupt = true;
+        });
+        assert_eq!(s.apply(txt, 1000.2), ScheduleDecision::Noop);
+        assert_eq!(s.active().unwrap().event.media_id, "a");
 
-        assert_eq!(sched.apply(s1, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(s2, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.queue().len(), 1);
-        assert_eq!(sched.queue()[0].media_id, "sec_2");
-        assert_eq!(sched.active().unwrap().event.media_id, "active");
+        assert_eq!(s.apply(play_ev("q"), 1000.3), ScheduleDecision::Noop);
+        assert_eq!(s.set_suppressed(true, 1001.0), ScheduleDecision::StopActive);
+        assert!(s.active().is_none() && s.queue().is_empty());
+        let bleed = with(play_ev("bleed"), |e| e.interrupt = true);
+        assert_eq!(s.apply(bleed, 1002.0), ScheduleDecision::Noop);
+        assert_eq!(s.set_suppressed(false, 1003.0), ScheduleDecision::Noop);
+        let ScheduleDecision::Start(r) = s.apply(play_ev("reply"), 1003.5) else {
+            panic!()
+        };
+        assert_eq!(r.event.media_id, "reply");
     }
 
     #[test]
-    fn interrupt_preempts_active_immediately_and_ignores_stale_complete() {
-        let mut sched = PlaybackScheduler::new();
-        let gen1 = match sched.apply(play_event("m1"), 1000.0) {
-            ScheduleDecision::Start(s) => s.gen_id,
-            _ => panic!("expected Start"),
-        };
-        let mut urgent = play_event("urgent");
-        urgent.interrupt = true;
-        let gen2 = match sched.apply(urgent, 1001.0) {
-            ScheduleDecision::Start(s) => {
-                assert_eq!(s.event.media_id, "urgent");
-                s.gen_id
-            }
-            other => panic!("expected preemptive Start, got {other:?}"),
-        };
-        assert_ne!(gen1, gen2);
-        assert_eq!(sched.complete(gen1, 1001.5), ScheduleDecision::Noop);
-        assert_eq!(sched.active().unwrap().event.media_id, "urgent");
-    }
-
-    #[test]
-    fn stop_precedence_media_id_over_channel_over_all() {
-        let mut sched = PlaybackScheduler::new();
-        let mut a = play_event("a1");
-        a.channel = "secretary".to_string();
-        let mut b = play_event("b1");
-        b.channel = "secretary".to_string();
-        let mut c = play_event("c1");
-        c.channel = "reply".to_string();
-
-        assert!(matches!(sched.apply(a, 1000.0), ScheduleDecision::Start(_)));
-        assert_eq!(sched.apply(b, 1000.0), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(c, 1000.0), ScheduleDecision::Noop);
-
-        // media_id overrides channel.
+    fn stop_precedence_and_ttl_expiry() {
+        let mut s = PlaybackScheduler::new();
+        let a1 = with(play_ev("a1"), |e| e.channel = "sec".into());
+        let b1 = with(play_ev("b1"), |e| e.channel = "sec".into());
+        let c1 = with(play_ev("c1"), |e| {
+            e.channel = "reply".into();
+            e.ttl_sec = Some(10.0);
+        });
+        let exp = with(play_ev("exp"), |e| e.ttl_sec = Some(2.0));
+        let stale = with(play_ev("stale"), |e| e.ttl_sec = Some(1.0));
+        assert!(matches!(s.apply(a1, 1000.0), ScheduleDecision::Start(_)));
+        for ev in [b1, c1, exp] {
+            assert_eq!(s.apply(ev, 1000.0), ScheduleDecision::Noop);
+        }
+        assert_eq!(s.apply(stale, 1001.0), ScheduleDecision::Noop);
         assert_eq!(
-            sched.apply(stop_event(Some("b1"), Some("reply")), 1001.0),
+            s.apply(stop_ev(Some("b1"), Some("reply")), 1001.0),
             ScheduleDecision::Noop
         );
-        assert_eq!(sched.active().unwrap().event.media_id, "a1");
-        assert_eq!(sched.queue().len(), 1);
-        assert_eq!(sched.queue()[0].media_id, "c1");
-
-        // Channel stop cancels active a1 and promotes c1.
-        match sched.apply(stop_event(None, Some("secretary")), 1002.0) {
-            ScheduleDecision::Start(s) => assert_eq!(s.event.media_id, "c1"),
-            other => panic!("expected promotion of c1, got {other:?}"),
-        }
-
-        // Wildcard "*" stops everything.
+        let ScheduleDecision::Start(p) = s.apply(stop_ev(None, Some("sec")), 1003.0) else {
+            panic!()
+        };
+        assert_eq!(p.event.media_id, "c1");
         assert_eq!(
-            sched.apply(stop_event(None, Some("*")), 1003.0),
+            s.apply(stop_ev(None, Some("*")), 1004.0),
             ScheduleDecision::StopActive
         );
-        assert!(sched.active().is_none());
-        assert!(sched.queue().is_empty());
-    }
-
-    #[test]
-    fn ttl_drops_expired_incoming_and_queued_items() {
-        let mut sched = PlaybackScheduler::new();
-        let mut expired = play_event("stale");
-        expired.ttl_sec = Some(5.0);
-        assert_eq!(sched.apply(expired, 1005.0), ScheduleDecision::Noop);
-        assert!(sched.active().is_none());
-
-        let gen1 = match sched.apply(play_event("active"), 1000.0) {
-            ScheduleDecision::Start(s) => s.gen_id,
-            _ => panic!("expected Start"),
-        };
-        let mut short_lived = play_event("short");
-        short_lived.ttl_sec = Some(2.0);
-        let mut fresh = play_event("fresh");
-        fresh.ttl_sec = Some(10.0);
-
-        assert_eq!(sched.apply(short_lived, 1000.5), ScheduleDecision::Noop);
-        assert_eq!(sched.apply(fresh, 1000.5), ScheduleDecision::Noop);
-
-        match sched.complete(gen1, 1003.0) {
-            ScheduleDecision::Start(s) => assert_eq!(s.event.media_id, "fresh"),
-            other => panic!("expected Start(fresh), got {other:?}"),
-        }
+        assert!(s.active().is_none() && s.queue().is_empty());
     }
 
     fn build_wav(sample_rate: u32, channels: u16, extra_junk: bool, pcm: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"RIFF\0\0\0\0WAVE");
         if extra_junk {
             out.extend_from_slice(b"JUNK");
             out.extend_from_slice(&5u32.to_le_bytes());
@@ -746,51 +793,58 @@ mod tests {
         out.extend_from_slice(b"data");
         out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
         out.extend_from_slice(pcm);
-        out.extend_from_slice(b"LIST");
-        out.extend_from_slice(&4u32.to_le_bytes());
-        out.extend_from_slice(b"INFO");
+        out.extend_from_slice(b"LIST\x04\0\0\0INFO");
         out
     }
 
     #[test]
-    fn wav_decoder_handles_fragmented_chunks_and_extra_subchunks() {
+    fn wav_and_l16_decoders_validate_and_decode_correctly() {
         let pcm: Vec<u8> = (0u16..16).flat_map(|s| s.to_le_bytes()).collect();
         let wav = build_wav(24_000, 1, true, &pcm);
-        let mut dec = WavStreamDecoder::new();
-        let mut collected = Vec::new();
-        let mut detected = None;
-
+        let (mut dec, mut collected, mut detected) = (WavStreamDecoder::new(), Vec::new(), None);
         for piece in wav.chunks(3) {
             let (fmt, out) = dec.push(piece).unwrap();
-            if fmt.is_some() {
-                detected = fmt;
-            }
+            detected = fmt.or(detected);
             if let Some(b) = out {
                 assert_eq!(b.len() % 2, 0);
                 collected.extend_from_slice(&b);
             }
         }
-        assert_eq!(detected, Some(AudioFormat { sample_rate: 24_000, channels: 1 }));
+        assert_eq!(
+            detected,
+            Some(AudioFormat {
+                sample_rate: 24_000,
+                channels: 1
+            })
+        );
         assert_eq!(collected, pcm);
-    }
 
-    #[test]
-    fn wav_decoder_rejects_non_riff_and_non_16bit() {
-        let mut bad = WavStreamDecoder::new();
-        assert!(bad.push(b"OggS000000000000").is_err());
+        assert!(WavStreamDecoder::new().push(b"OggS000000000000").is_err());
+        let mut bad_bits = build_wav(16_000, 1, false, &[0, 0, 0, 0]);
+        bad_bits[34..36].copy_from_slice(&8u16.to_le_bytes());
+        assert!(WavStreamDecoder::new().push(&bad_bits).is_err());
+        assert!(WavStreamDecoder::new()
+            .push(&build_wav(500_000, 1, false, &[0, 0]))
+            .is_err());
+        assert!(WavStreamDecoder::new()
+            .push(&build_wav(16_000, 6, false, &[0, 0]))
+            .is_err());
 
-        let mut wav = build_wav(16_000, 1, false, &[0, 0, 0, 0]);
-        wav[34..36].copy_from_slice(&8u16.to_le_bytes());
-        let mut dec = WavStreamDecoder::new();
-        assert!(dec.push(&wav).is_err());
-    }
-
-    #[test]
-    fn parse_mime_extracts_rate_and_channels() {
+        let mut l16 =
+            StreamDecoder::for_media("audio/L16; rate=24000; channels=1", None, None).unwrap();
+        assert_eq!(
+            l16.push(&[0x12, 0x34, 0xAB]).unwrap().1.unwrap().as_ref(),
+            &[0x34, 0x12]
+        );
+        assert_eq!(
+            l16.push(&[0xCD]).unwrap().1.unwrap().as_ref(),
+            &[0xCD, 0xAB]
+        );
+        assert!(StreamDecoder::for_media("audio/pcm; rate=999999", None, None).is_err());
+        assert!(StreamDecoder::for_media("audio/pcm; channels=4", None, None).is_err());
         assert_eq!(
             parse_mime("audio/L16; rate=24000; channels=2"),
-            ("audio/l16".to_string(), Some(24_000), Some(2))
+            ("audio/l16".into(), Some(24_000), Some(2))
         );
-        assert_eq!(parse_mime("Audio/WAV"), ("audio/wav".to_string(), None, None));
     }
 }

@@ -9,11 +9,12 @@ mod config;
 mod playback;
 mod protocol;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -24,7 +25,10 @@ use crate::config::Config;
 use crate::playback::run_playback_loop;
 use crate::protocol::{AudioUploader, EventSubscriber, MediaClient, ServerEndpoint, TrackRole};
 
-const PTT_MIC_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+/// Must exceed Linux `CAPTURE_STOP_GRACE` (250ms) so in-flight capture finishes before EOS.
+const PTT_MIC_JOIN_TIMEOUT: Duration = Duration::from_millis(400);
+/// Shared safety auto-release ceiling for both Linux Enter-toggle and Windows global PTT.
+const PTT_MAX_HOLD: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -44,19 +48,37 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let _duck_guard = cfg.duck.and_then(|level| match backend::start_duck(level, cfg.include_pid) {
-        Ok(guard) => {
-            info!(duck = level, include_pid = ?cfg.include_pid, "audio ducking active");
-            Some(guard)
-        }
-        Err(err) => {
-            warn!(duck = level, error = %err, "audio ducking unavailable; continuing");
-            None
-        }
-    });
+    // Always recover stale crash duck snapshots on startup, even when `--duck` is not passed.
+    backend::recover_stale_duck();
+    let _duck_guard =
+        cfg.duck
+            .and_then(|level| match backend::start_duck(level, cfg.include_pid) {
+                Ok(guard) => {
+                    info!(duck = level, include_pid = ?cfg.include_pid, "audio ducking active");
+                    Some(guard)
+                }
+                Err(err) => {
+                    warn!(duck = level, error = %err, "audio ducking unavailable; continuing");
+                    None
+                }
+            });
 
     let cancel = CancellationToken::new();
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+    let explicit_sys_device = cfg
+        .sys_device
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    // Linux default monitor shares the playback sink; gate `sys` while playing (+150ms tail).
+    let linux_half_duplex_gate =
+        (cfg!(target_os = "linux") && cfg.sys && cfg.play && !explicit_sys_device)
+            .then(|| Arc::new(AtomicBool::new(false)));
+    if linux_half_duplex_gate.is_some() {
+        warn!(
+            "Linux default loopback shares playback sink; enabling half-duplex playback gate (150ms tail) to prevent TTS->ASR feedback loop (pass --sys-device <isolated-monitor> for full-duplex)"
+        );
+    }
 
     info!(
         server = %cfg.server, session = %cfg.session,
@@ -65,9 +87,14 @@ async fn main() {
     );
 
     // 1. Preemptible Single Playback Authority (`media.out` -> MediaStore -> OS playback).
-    let local_stop = if cfg.play {
+    let ptt_hold_tx = if cfg.play {
         let (media_tx, media_rx) = mpsc::channel(64);
-        let notify = Arc::new(Notify::new());
+        let (hold_tx, hold_rx) = if cfg.ptt {
+            let (tx, rx) = mpsc::channel::<bool>(16);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         tasks.push(EventSubscriber::spawn(
             endpoint.clone(),
             media_client.clone(),
@@ -77,10 +104,11 @@ async fn main() {
         tasks.push(tokio::spawn(run_playback_loop(
             media_client.clone(),
             media_rx,
-            notify.clone(),
+            hold_rx,
+            linux_half_duplex_gate.clone(),
             cancel.clone(),
         )));
-        Some(notify)
+        hold_tx
     } else {
         None
     };
@@ -89,15 +117,16 @@ async fn main() {
     if cfg.sys {
         let cap_cfg = CaptureConfig {
             kind: CaptureKind::Loopback {
-                exclude_self: cfg.include_pid.is_none(),
+                exclude_self: cfg.include_pid.is_none() && !explicit_sys_device,
                 include_pid: cfg.include_pid,
                 device: cfg.sys_device.clone(),
+                mute_gate: linux_half_duplex_gate,
             },
             sample_rate: CAPTURE_SAMPLE_RATE,
             chunk_ms: cfg.chunk_ms,
         };
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Bytes>(64);
-        match backend::spawn_capture(cap_cfg, pcm_tx, cancel.clone()) {
+        match backend::spawn_capture(cap_cfg, pcm_tx, cancel.clone()).await {
             Ok(cap_handle) => {
                 let (uploader, up_handle) = AudioUploader::spawn(
                     endpoint.clone(),
@@ -110,15 +139,12 @@ async fn main() {
                     cap_handle,
                     up_handle,
                     tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = fc.cancelled() => return,
-                                chunk = pcm_rx.recv() => match chunk {
-                                    Some(pcm) => { let _ = uploader.try_send_pcm(pcm); }
-                                    None => return,
-                                }
-                            }
+                        while let Some(pcm) = tokio::select! {
+                            biased;
+                            _ = fc.cancelled() => None,
+                            c = pcm_rx.recv() => c,
+                        } {
+                            let _ = uploader.try_send_pcm(pcm);
                         }
                     }),
                 ]);
@@ -137,12 +163,14 @@ async fn main() {
 
     let mic_ptt_gate_tx = if cfg.mic {
         let cap_cfg = CaptureConfig {
-            kind: CaptureKind::Mic { device: cfg.mic_device.clone() },
+            kind: CaptureKind::Mic {
+                device: cfg.mic_device.clone(),
+            },
             sample_rate: CAPTURE_SAMPLE_RATE,
             chunk_ms: cfg.chunk_ms,
         };
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<Bytes>(64);
-        match backend::spawn_capture(cap_cfg, pcm_tx, cancel.clone()) {
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(64);
+        match backend::spawn_capture(cap_cfg, pcm_tx, cancel.clone()).await {
             Ok(cap_handle) => {
                 let (mic_up, up_handle) = AudioUploader::spawn(
                     endpoint.clone(),
@@ -150,40 +178,17 @@ async fn main() {
                     TrackRole::Ambient,
                     cancel.clone(),
                 );
-                let (gate_tx, mut gate_rx) = mpsc::channel::<bool>(16);
-                let ptt_up = ptt_uploader.clone();
-                let fc = cancel.clone();
+                let (gate_tx, gate_rx) = mpsc::channel::<bool>(16);
                 tasks.extend([
                     cap_handle,
                     up_handle,
-                    tokio::spawn(async move {
-                        let mut ptt_active = false;
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = fc.cancelled() => {
-                                    if ptt_active {
-                                        if let Some(up) = &ptt_up { up.send_eos().await; }
-                                    }
-                                    return;
-                                }
-                                gate = gate_rx.recv() => match gate {
-                                    Some(true) => ptt_active = true,
-                                    Some(false) => if std::mem::take(&mut ptt_active) {
-                                        if let Some(up) = &ptt_up { up.send_eos().await; }
-                                    },
-                                    None => ptt_active = false,
-                                },
-                                chunk = pcm_rx.recv() => match chunk {
-                                    Some(pcm) if ptt_active => {
-                                        if let Some(up) = &ptt_up { let _ = up.try_send_pcm(pcm); }
-                                    }
-                                    Some(pcm) => { let _ = mic_up.try_send_pcm(pcm); }
-                                    None => return,
-                                }
-                            }
-                        }
-                    }),
+                    tokio::spawn(run_mic_router(
+                        pcm_rx,
+                        gate_rx,
+                        mic_up,
+                        ptt_uploader.clone(),
+                        cancel.clone(),
+                    )),
                 ]);
                 Some(gate_tx)
             }
@@ -196,7 +201,7 @@ async fn main() {
         None
     };
 
-    // 4. Push-to-Talk listener: Pressed -> barge-in + gate mic; Released -> send EOS.
+    // 4. Push-to-Talk listener: Pressed -> suppress playback + gate mic; Released -> flush EOS.
     if let Some(ptt_up) = ptt_uploader {
         let (ptt_tx, ptt_rx) = mpsc::channel::<PttEvent>(32);
         match backend::spawn_ptt(&cfg.ptt_key, ptt_tx, cancel.clone()) {
@@ -206,10 +211,11 @@ async fn main() {
                     ptt_rx,
                     ptt_up,
                     mic_ptt_gate_tx,
-                    local_stop,
+                    ptt_hold_tx,
                     media_client,
                     cfg.mic_device,
                     cfg.chunk_ms,
+                    PTT_MAX_HOLD,
                     cancel.clone(),
                 )),
             ]),
@@ -217,13 +223,77 @@ async fn main() {
         }
     }
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        warn!(error = %err, "failed to listen for Ctrl-C");
-    }
+    wait_for_shutdown_signal().await;
     info!("shutting down sidear-io");
     cancel.cancel();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     for handle in tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        let _ = tokio::time::timeout_at(deadline, handle).await;
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => if let Err(e) = res { warn!(error = %e, "Ctrl-C error"); },
+            _ = async { if let Some(s) = sigterm.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close};
+        let (mut cb, mut cc) = (ctrl_break().ok(), ctrl_close().ok());
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => if let Err(e) = res { warn!(error = %e, "Ctrl-C error"); },
+            _ = async { if let Some(s) = cb.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+            _ = async { if let Some(s) = cc.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        warn!(error = %e, "Ctrl-C error");
+    }
+}
+
+/// Routes continuous mic capture between public `mic` (`ambient`) and private `ptt` (`query`),
+/// strictly draining buffered chunks to the outgoing track before flipping `ptt_active`.
+async fn run_mic_router(
+    mut pcm_rx: mpsc::Receiver<Bytes>,
+    mut gate_rx: mpsc::Receiver<bool>,
+    mic_up: AudioUploader,
+    ptt_up: Option<AudioUploader>,
+    cancel: CancellationToken,
+) {
+    let mut ptt_active = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            gate = gate_rx.recv() => match gate {
+                Some(true) if !ptt_active => {
+                    while let Ok(pcm) = pcm_rx.try_recv() { let _ = mic_up.try_send_pcm(pcm); }
+                    ptt_active = true;
+                }
+                Some(false) | None if ptt_active => {
+                    while let Ok(pcm) = pcm_rx.try_recv() {
+                        if let Some(up) = &ptt_up { let _ = up.try_send_pcm(pcm); }
+                    }
+                    ptt_active = false;
+                    if let Some(up) = &ptt_up { up.send_eos().await; }
+                }
+                _ => {}
+            },
+            chunk = pcm_rx.recv() => match chunk {
+                Some(pcm) if ptt_active => {
+                    if let Some(up) = &ptt_up { let _ = up.try_send_pcm(pcm); }
+                }
+                Some(pcm) => { let _ = mic_up.try_send_pcm(pcm); }
+                None => return,
+            }
+        }
     }
 }
 
@@ -232,55 +302,82 @@ async fn run_ptt_controller(
     mut ptt_rx: mpsc::Receiver<PttEvent>,
     ptt_uploader: AudioUploader,
     mic_gate_tx: Option<mpsc::Sender<bool>>,
-    local_stop: Option<Arc<Notify>>,
+    ptt_hold_tx: Option<mpsc::Sender<bool>>,
     media_client: MediaClient,
     mic_device: Option<String>,
     chunk_ms: u32,
+    max_hold: Duration,
     cancel: CancellationToken,
 ) {
     let mut pressed = false;
     let mut on_demand_mic: Option<(CancellationToken, JoinHandle<()>)> = None;
+    let max_hold_timer = tokio::time::sleep(max_hold);
+    tokio::pin!(max_hold_timer);
 
     loop {
-        let ev = tokio::select! {
+        let should_press = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            ev = ptt_rx.recv() => match ev { Some(e) => e, None => break },
+            _ = &mut max_hold_timer, if pressed => {
+                warn!(max_hold_sec = max_hold.as_secs(), "PTT max-hold reached; auto-releasing");
+                false
+            }
+            ev = ptt_rx.recv() => match ev {
+                Some(PttEvent::Pressed) if !pressed => true,
+                Some(PttEvent::Released) if pressed => false,
+                Some(PttEvent::Toggle) => !pressed,
+                Some(_) => continue,
+                None => break,
+            },
         };
-        match ev {
-            PttEvent::Pressed if !pressed => {
-                pressed = true;
-                debug!("PTT pressed: barge-in + opening query stream");
-                if let Some(stop) = &local_stop {
-                    stop.notify_one();
-                }
-                let stop_client = media_client.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = stop_client.stop_media(None, None).await {
-                        debug!(error = %err, "server media/stop on PTT press failed");
-                    }
-                });
-                if let Some(gate_tx) = &mic_gate_tx {
-                    let _ = gate_tx.send(true).await;
-                } else {
-                    on_demand_mic = spawn_on_demand_ptt_mic(
-                        mic_device.clone(),
-                        chunk_ms,
-                        ptt_uploader.clone(),
-                        cancel.child_token(),
-                    );
-                }
+
+        if should_press {
+            pressed = true;
+            max_hold_timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + max_hold);
+            info!(max_hold_sec = max_hold.as_secs(), "PTT active — speaking");
+            if let Some(tx) = &ptt_hold_tx {
+                let _ = tx.send(true).await;
             }
-            PttEvent::Released if pressed => {
-                pressed = false;
-                debug!("PTT released: flushing query stream with eos");
-                release_ptt(&mic_gate_tx, &mut on_demand_mic, &ptt_uploader).await;
+            let stop_client = media_client.clone();
+            tokio::spawn(async move {
+                if let Err(err) = stop_client.stop_media(None, None).await {
+                    debug!(error = %err, "server media/stop on PTT press failed");
+                }
+            });
+            if let Some(gate_tx) = &mic_gate_tx {
+                let _ = gate_tx.send(true).await;
+            } else {
+                on_demand_mic = spawn_on_demand_ptt_mic(
+                    mic_device.clone(),
+                    chunk_ms,
+                    ptt_uploader.clone(),
+                    cancel.child_token(),
+                )
+                .await;
             }
-            _ => {}
+        } else {
+            pressed = false;
+            info!("PTT released");
+            release_ptt(
+                &mic_gate_tx,
+                &mut on_demand_mic,
+                &ptt_uploader,
+                &ptt_hold_tx,
+            )
+            .await;
         }
     }
+
     if pressed {
-        release_ptt(&mic_gate_tx, &mut on_demand_mic, &ptt_uploader).await;
+        release_ptt(
+            &mic_gate_tx,
+            &mut on_demand_mic,
+            &ptt_uploader,
+            &ptt_hold_tx,
+        )
+        .await;
     }
 }
 
@@ -288,19 +385,27 @@ async fn release_ptt(
     mic_gate_tx: &Option<mpsc::Sender<bool>>,
     on_demand_mic: &mut Option<(CancellationToken, JoinHandle<()>)>,
     ptt_uploader: &AudioUploader,
+    ptt_hold_tx: &Option<mpsc::Sender<bool>>,
 ) {
     if let Some(gate_tx) = mic_gate_tx {
         let _ = gate_tx.send(false).await;
-    } else {
-        if let Some((tok, handle)) = on_demand_mic.take() {
-            tok.cancel();
-            let _ = tokio::time::timeout(PTT_MIC_JOIN_TIMEOUT, handle).await;
+    } else if let Some((tok, mut handle)) = on_demand_mic.take() {
+        tok.cancel();
+        if tokio::time::timeout(PTT_MIC_JOIN_TIMEOUT, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
         }
         ptt_uploader.send_eos().await;
     }
+    if let Some(tx) = ptt_hold_tx {
+        let _ = tx.send(false).await;
+    }
 }
 
-fn spawn_on_demand_ptt_mic(
+async fn spawn_on_demand_ptt_mic(
     device: Option<String>,
     chunk_ms: u32,
     uploader: AudioUploader,
@@ -312,7 +417,7 @@ fn spawn_on_demand_ptt_mic(
         chunk_ms,
     };
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<Bytes>(64);
-    match backend::spawn_capture(cap_cfg, pcm_tx, cap_cancel.clone()) {
+    match backend::spawn_capture(cap_cfg, pcm_tx, cap_cancel.clone()).await {
         Ok(cap_handle) => {
             let fwd = tokio::spawn(async move {
                 while let Some(pcm) = pcm_rx.recv().await {
@@ -326,5 +431,128 @@ fn spawn_on_demand_ptt_mic(
             warn!(track = "ptt", error = %err, "failed to open on-demand PTT mic");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::UploadMsg;
+
+    #[tokio::test]
+    async fn mic_router_drains_buffered_chunks_before_gate_flip_preventing_privacy_leak() {
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Bytes>(16);
+        let (gate_tx, gate_rx) = mpsc::channel::<bool>(16);
+        let (mic_up, mut mic_out) = AudioUploader::test_pair();
+        let (ptt_up, mut ptt_out) = AudioUploader::test_pair();
+        let cancel = CancellationToken::new();
+
+        pcm_tx.send(Bytes::from_static(b"amb1")).await.unwrap();
+        gate_tx.send(true).await.unwrap();
+        let router = tokio::spawn(run_mic_router(
+            pcm_rx,
+            gate_rx,
+            mic_up,
+            Some(ptt_up),
+            cancel.clone(),
+        ));
+        assert_eq!(
+            mic_out.recv().await,
+            Some(UploadMsg::Pcm(Bytes::from_static(b"amb1")))
+        );
+
+        pcm_tx.send(Bytes::from_static(b"priv1")).await.unwrap();
+        pcm_tx.send(Bytes::from_static(b"priv2")).await.unwrap();
+        gate_tx.send(false).await.unwrap();
+        assert_eq!(
+            ptt_out.recv().await,
+            Some(UploadMsg::Pcm(Bytes::from_static(b"priv1")))
+        );
+        assert_eq!(
+            ptt_out.recv().await,
+            Some(UploadMsg::Pcm(Bytes::from_static(b"priv2")))
+        );
+        assert_eq!(ptt_out.recv().await, Some(UploadMsg::Eos));
+
+        pcm_tx.send(Bytes::from_static(b"amb2")).await.unwrap();
+        assert_eq!(
+            mic_out.recv().await,
+            Some(UploadMsg::Pcm(Bytes::from_static(b"amb2")))
+        );
+        cancel.cancel();
+        router.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ptt_controller_handles_toggle_max_hold_and_playback_suppression() {
+        let (ptt_tx, ptt_rx) = mpsc::channel::<PttEvent>(8);
+        let (gate_tx, mut gate_rx) = mpsc::channel::<bool>(8);
+        let (hold_tx, mut hold_rx) = mpsc::channel::<bool>(8);
+        let (ptt_up, _) = AudioUploader::test_pair();
+        let client =
+            MediaClient::new(ServerEndpoint::new("http://127.0.0.1:9", "default").unwrap())
+                .unwrap();
+        let cancel = CancellationToken::new();
+
+        let ctrl = tokio::spawn(run_ptt_controller(
+            ptt_rx,
+            ptt_up,
+            Some(gate_tx),
+            Some(hold_tx),
+            client,
+            None,
+            20,
+            Duration::from_millis(50),
+            cancel.clone(),
+        ));
+
+        ptt_tx.send(PttEvent::Toggle).await.unwrap();
+        assert_eq!(
+            (hold_rx.recv().await, gate_rx.recv().await),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(300), gate_rx.recv())
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(hold_rx.recv().await, Some(false));
+
+        ptt_tx.send(PttEvent::Toggle).await.unwrap();
+        assert_eq!(
+            (hold_rx.recv().await, gate_rx.recv().await),
+            (Some(true), Some(true))
+        );
+        ptt_tx.send(PttEvent::Released).await.unwrap();
+        assert_eq!(
+            (gate_rx.recv().await, hold_rx.recv().await),
+            (Some(false), Some(false))
+        );
+        cancel.cancel();
+        ctrl.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_ptt_skips_eos_when_mic_failed_and_aborts_stuck_forwarder() {
+        let (ptt_up, mut ptt_out) = AudioUploader::test_pair();
+        let (hold_tx, mut hold_rx) = mpsc::channel::<bool>(4);
+        let hold_opt = Some(hold_tx);
+
+        let mut none_mic = None;
+        release_ptt(&None, &mut none_mic, &ptt_up, &hold_opt).await;
+        assert_eq!(hold_rx.recv().await, Some(false));
+        assert!(ptt_out.try_recv().is_err());
+
+        let tok = CancellationToken::new();
+        let up_clone = ptt_up.clone();
+        let stuck = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            let _ = up_clone.try_send_pcm(Bytes::from_static(b"after_eos"));
+        });
+        let mut some_mic = Some((tok, stuck));
+        release_ptt(&None, &mut some_mic, &ptt_up, &hold_opt).await;
+        assert_eq!(ptt_out.recv().await, Some(UploadMsg::Eos));
+        assert_eq!(hold_rx.recv().await, Some(false));
     }
 }
