@@ -106,11 +106,15 @@ class SpeakerRegistry:
             target = self._create_raw(self.resolve(src.speaker_id))
 
         if name is not None:
-            target.name = name
+            cleaned_name = name.strip()
+            if cleaned_name:
+                target.name = cleaned_name
         if role is not None:
             target.role = role.strip() or None
         if color is not None:
-            target.color = color
+            cleaned_color = color.strip()
+            if cleaned_color:
+                target.color = cleaned_color
         return target
 
     def all_profiles(self) -> dict[str, SpeakerProfile]:
@@ -163,15 +167,21 @@ class SessionContext:
         final_only: bool = False,
         limit: int | None = None,
         speaker_id: str | None = None,
+        resolve_speakers: bool = True,
     ) -> list[TranscriptSegment]:
         """Query transcript segments with optional final-only, alias-aware speaker, and limit."""
         target_spk = self.speakers.resolve(speaker_id) if speaker_id is not None else None
-        result = [
-            seg
-            for seg in self._segments.values()
-            if (not final_only or seg.is_final)
-            and (target_spk is None or self.speakers.resolve(seg.speaker_id) == target_spk)
-        ]
+        result: list[TranscriptSegment] = []
+        for seg in self._segments.values():
+            if final_only and not seg.is_final:
+                continue
+            resolved_spk = self.speakers.resolve(seg.speaker_id)
+            if target_spk is not None and resolved_spk != target_spk:
+                continue
+            if resolve_speakers and resolved_spk != seg.speaker_id:
+                result.append(seg.model_copy(update={"speaker_id": resolved_spk}))
+            else:
+                result.append(seg.model_copy())
         if limit is not None and limit >= 0:
             return result[-limit:] if limit > 0 else []
         return result
@@ -186,18 +196,17 @@ class SessionContext:
             existing = self._segments.get(seg_id)
             if event.type == EventType.TRANSCRIPT_DELTA and existing and existing.is_final:
                 payload["seg_id"] = seg_id
-                payload["speaker_id"] = self.speakers.resolve(existing.speaker_id)
+                payload["speaker_id"] = existing.speaker_id
                 return
 
-            canonical = self.speakers.ensure(
-                str(payload.get("speaker_id", "spk_1")), track=track
-            ).speaker_id
-            payload["speaker_id"] = canonical
+            raw_speaker_id = self.speakers.qualify(track, str(payload.get("speaker_id", "spk_1")))
+            self.speakers.ensure(raw_speaker_id)
+            payload["speaker_id"] = raw_speaker_id
             payload["seg_id"] = seg_id
             self._segments[seg_id] = TranscriptSegment(
                 seg_id=seg_id,
                 track=track,
-                speaker_id=canonical,
+                speaker_id=raw_speaker_id,
                 text=str(payload.get("text", "")),
                 t_start=float(payload.get("t_start", existing.t_start if existing else 0.0)),
                 t_end=float(payload.get("t_end", existing.t_end if existing else 0.0)),
@@ -208,17 +217,13 @@ class SessionContext:
             speaker_id = str(payload["speaker_id"])
             if not speaker_id:
                 raise ValueError("speaker_id must be non-empty")
-            merge_into = payload.get("merge_into")
             self.speakers.update(
                 speaker_id,
                 name=payload.get("name"),
                 role=payload.get("role"),
                 color=payload.get("color"),
-                merge_into=merge_into,
+                merge_into=payload.get("merge_into"),
             )
-            if isinstance(merge_into, str) and merge_into.strip():
-                for seg in self._segments.values():
-                    seg.speaker_id = self.speakers.resolve(seg.speaker_id)
 
         elif event.type == EventType.STATE_PATCH:
             namespace = str(payload["namespace"])
@@ -247,9 +252,11 @@ class SessionContext:
             )
             payload["card_id"] = card_id
             self._prune_expired_cards(now=event.ts)
-            self.cards.append(card)
-            if len(self.cards) > self._max_cards:
-                del self.cards[: len(self.cards) - self._max_cards]
+            self.cards[:] = [c for c in self.cards if c.card_id != card_id]
+            if card.ttl_sec is None or card.ttl_sec > 0:
+                self.cards.append(card)
+                if len(self.cards) > self._max_cards:
+                    del self.cards[: len(self.cards) - self._max_cards]
 
     async def emit(
         self, event_type: EventType | str, source: str, payload: dict[str, Any]

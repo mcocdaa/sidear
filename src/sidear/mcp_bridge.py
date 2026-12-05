@@ -61,12 +61,19 @@ class McpBridge:
         ) -> dict[str, Any]:
             """Read recent transcript segments from a live Sidear session."""
             ctx = self._get_session(session_id)
-            segments = ctx.get_segments(final_only=final_only, limit=limit, speaker_id=speaker_id)
+            segments = ctx.get_segments(
+                final_only=final_only,
+                limit=limit,
+                speaker_id=speaker_id,
+                resolve_speakers=True,
+            )
             enriched: list[dict[str, Any]] = []
             for seg in segments:
+                resolved_id = ctx.speakers.resolve(seg.speaker_id)
                 row = seg.model_dump()
-                profile = ctx.speakers.get(seg.speaker_id, resolve_alias=True)
-                row["speaker_name"] = profile.name if profile is not None else seg.speaker_id
+                row["speaker_id"] = resolved_id
+                profile = ctx.speakers.get(resolved_id, resolve_alias=True)
+                row["speaker_name"] = profile.name if profile is not None else resolved_id
                 row["speaker_role"] = profile.role if profile is not None else None
                 enriched.append(row)
             return {"session_id": ctx.session_id, "count": len(enriched), "segments": enriched}

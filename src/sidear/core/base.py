@@ -79,6 +79,9 @@ class SidearRuntime:
         self._processors: list[Processor] = []
         self._sinks: list[Sink] = []
         self._source_tasks: list[asyncio.Task[None]] = []
+        self._started_processors: list[Processor] = []
+        self._started_sinks: list[Sink] = []
+        self._sources_started = False
         self._started = False
         self._flushed_seq: int | None = None
 
@@ -123,27 +126,37 @@ class SidearRuntime:
             return
         self._started = True
         self._flushed_seq = None
+        self._started_processors.clear()
+        self._started_sinks.clear()
+        self._sources_started = False
 
-        for processor in self._processors:
-            self._wire_subscriber(processor, gate=processor.gate, prefix="proc")
-        for sink in self._sinks:
-            self._wire_subscriber(sink, gate=GatePolicy(), prefix="sink")
+        try:
+            for processor in self._processors:
+                self._wire_subscriber(processor, gate=processor.gate, prefix="proc")
+            for sink in self._sinks:
+                self._wire_subscriber(sink, gate=GatePolicy(), prefix="sink")
 
-        self.ctx.bus.start()
+            self.ctx.bus.start()
 
-        for processor in self._processors:
-            await processor.start(self.ctx)
-        for sink in self._sinks:
-            await sink.start(self.ctx)
+            for processor in self._processors:
+                await processor.start(self.ctx)
+                self._started_processors.append(processor)
+            for sink in self._sinks:
+                await sink.start(self.ctx)
+                self._started_sinks.append(sink)
 
-        self._source_tasks = [
-            asyncio.create_task(source.run(self.ctx), name=f"sidear-src-{source.id}")
-            for source in self._sources
-        ]
+            self._sources_started = True
+            self._source_tasks = [
+                asyncio.create_task(source.run(self.ctx), name=f"sidear-src-{source.id}")
+                for source in self._sources
+            ]
+        except BaseException:
+            await self.stop()
+            raise
 
     async def flush_all(self) -> None:
-        """Flush all processors while the EventBus and sinks are still live."""
-        for processor in self._processors:
+        """Flush all started processors while the EventBus and sinks are still live."""
+        for processor in list(self._started_processors):
             try:
                 await processor.flush(self.ctx)
             except Exception:
@@ -157,8 +170,8 @@ class SidearRuntime:
         """
         if self._source_tasks:
             tasks = list(self._source_tasks)
-            self._source_tasks.clear()
             await asyncio.gather(*tasks)
+            self._source_tasks = [task for task in self._source_tasks if not task.done()]
         await self.ctx.bus.drain(timeout=drain_timeout)
         await self.flush_all()
         await self.ctx.bus.drain(timeout=drain_timeout)
@@ -177,20 +190,24 @@ class SidearRuntime:
         self._started = False
 
         # (1) Stop sources and cancel/await source tasks.
-        for source in self._sources:
-            try:
-                await source.stop()
-            except Exception:
-                logger.exception("Error stopping source %s", source.id)
+        sources_started = self._sources_started
+        self._sources_started = False
+        if sources_started:
+            for source in self._sources:
+                try:
+                    await source.stop()
+                except Exception:
+                    logger.exception("Error stopping source %s", source.id)
 
         for task in self._source_tasks:
-            task.cancel()
+            if not task.done():
+                task.cancel()
         if self._source_tasks:
             await asyncio.gather(*self._source_tasks, return_exceptions=True)
         self._source_tasks.clear()
 
         # (2) Flush processors while EventBus and sinks are still live, then drain.
-        if self._flushed_seq != self.ctx.bus.last_seq:
+        if sources_started and self._flushed_seq != self.ctx.bus.last_seq:
             await self._drain_quietly(drain_timeout, "before flush")
             await self.flush_all()
         await self._drain_quietly(drain_timeout, "after flush")
@@ -198,25 +215,27 @@ class SidearRuntime:
         # (3) Stop EventBus so no GateRunner can invoke stopped processors/sinks.
         await self.ctx.bus.stop()
 
-        # (4) Stop processors and sinks after all event delivery has ceased.
-        for processor in reversed(self._processors):
+        # (4) Stop started processors and sinks after all event delivery has ceased.
+        for processor in reversed(self._started_processors):
             try:
                 await processor.stop(self.ctx)
             except Exception:
                 logger.exception("Error stopping processor %s", processor.id)
-        for sink in reversed(self._sinks):
+        self._started_processors.clear()
+        for sink in reversed(self._started_sinks):
             try:
                 await sink.stop(self.ctx)
             except Exception:
                 logger.exception("Error stopping sink %s", sink.id)
+        self._started_sinks.clear()
 
         # (5) Clear/close AudioRingBuffer and opt-in WAV writers.
         self.ctx.audio.close()
 
     async def run_until_complete(self, *, drain_timeout: float = 30.0) -> None:
         """Start runtime, wait for all sources to finish, flush, drain bus, and shut down."""
-        await self.start()
         try:
+            await self.start()
             await self.wait_sources_and_flush(drain_timeout=drain_timeout)
         finally:
             await self.stop(drain_timeout=drain_timeout)

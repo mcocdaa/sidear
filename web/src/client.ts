@@ -1,17 +1,36 @@
 import type { SessionSnapshot, SidearEvent, SidearStore, SpeakerUpdateRequest } from './store.ts';
 
 const SSE_EVENTS = ['transcript.delta', 'transcript.final', 'speaker.updated', 'state.patch', 'card.emit', 'media.out'];
-export type SinkConfig = { apiBase: string; sessionId: string };
+export type SinkConfig = { apiBase: string; sessionId: string; apiError?: string };
 
-export function resolveSinkConfig(search = window.location.search): SinkConfig {
+const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
+
+function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
+  const s = raw.trim();
+  if (!s) return { apiBase: '' };
+  if (/[\s\u0000-\u001f\u007f]/.test(s)) return { apiBase: '', apiError: badApi(s) };
+  if (s.startsWith('/')) {
+    return /^\/[/\\]/.test(s) || /[?#]/.test(s) ? { apiBase: '', apiError: badApi(s) } : { apiBase: s.replace(/\/+$/, '') };
+  }
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.search && !u.hash && !u.username && !u.password) {
+        return { apiBase: `${u.origin}${u.pathname}`.replace(/\/+$/, '') };
+      }
+    } catch { /* fall through */ }
+  }
+  return { apiBase: '', apiError: badApi(s) };
+}
+
+export function resolveSinkConfig(search = globalThis.location?.search ?? ''): SinkConfig {
   const params = new URLSearchParams(search);
-  return {
-    apiBase: (params.get('api') ?? '').trim().replace(/\/+$/, ''),
-    sessionId: (params.get('session') ?? 'default').trim() || 'default',
-  };
+  return { ...parseApiBase(params.get('api') ?? ''), sessionId: (params.get('session') ?? 'default').trim() || 'default' };
 }
 
 export class SidearClient {
+  private readonly config: SinkConfig;
+  private readonly store: SidearStore;
   private ws?: WebSocket;
   private sse?: EventSource;
   private abort?: AbortController;
@@ -19,13 +38,16 @@ export class SidearClient {
   private gen = 0;
   private attempt = 0;
 
-  constructor(private readonly config: SinkConfig, private readonly store: SidearStore) {}
+  constructor(config: SinkConfig, store: SidearStore) {
+    this.config = config.apiError ? config : { ...config, ...parseApiBase(config.apiBase) };
+    this.store = store;
+  }
 
   private url(path: string, ws = false): string {
     const api = this.config.apiBase;
-    const wsRoot = /^https?:\/\//.test(api)
-      ? api.replace(/^http/, 'ws')
-      : api || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
+    const loc = globalThis.location;
+    const wsOrigin = `${loc?.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc?.host || 'localhost'}`;
+    const wsRoot = /^https?:\/\//.test(api) ? api.replace(/^http/, 'ws') : `${wsOrigin}${api}`;
     return `${ws ? wsRoot : api}${ws ? '/ws' : '/api'}/sessions/${encodeURIComponent(this.config.sessionId)}${path}`;
   }
 
@@ -46,10 +68,9 @@ export class SidearClient {
 
   // Returns void intentionally: ordered WS/SSE delivers speaker.updated so lastSeq never skips ahead.
   async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
+    if (this.config.apiError) throw new Error(this.config.apiError);
     const res = await fetch(this.url(`/speakers/${encodeURIComponent(speakerId)}`), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => null)) as { detail?: string; message?: string } | null;
@@ -60,6 +81,7 @@ export class SidearClient {
   private async connect(): Promise<void> {
     this.stop();
     const gen = this.gen;
+    if (this.config.apiError) return this.store.setTransport('error', this.config.apiError);
     this.store.setTransport(
       this.attempt === 0 ? 'connecting' : 'reconnecting',
       this.attempt === 0 ? 'Connecting…' : `Reconnecting (attempt ${this.attempt})…`,
@@ -68,9 +90,7 @@ export class SidearClient {
     try {
       const res = await fetch(this.url('/snapshot'), { signal: this.abort.signal });
       if (gen !== this.gen) return;
-      if (res.status === 404) {
-        return this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
-      }
+      if (res.status === 404) return this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
       if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
       const snap = (await res.json()) as SessionSnapshot;
       if (gen === this.gen) this.store.applySnapshot(snap);
@@ -86,14 +106,14 @@ export class SidearClient {
     try {
       const ev = JSON.parse(raw) as Partial<SidearEvent>;
       if (typeof ev?.type === 'string') this.store.applyEvent(ev as SidearEvent);
-    } catch {
-      // Ignore keepalive frames
-    }
+    } catch { /* Ignore keepalive frames */ }
   }
 
   private openWs(gen: number): void {
     let opened = false;
-    const socket = new WebSocket(this.url(`/events?since_seq=${this.store.lastSeq}`, true));
+    let socket: WebSocket;
+    try { socket = new WebSocket(this.url(`/events?since_seq=${this.store.lastSeq}`, true)); }
+    catch { return this.openSse(gen); }
     this.ws = socket;
     socket.onopen = () => {
       if (gen !== this.gen) return;
@@ -112,7 +132,9 @@ export class SidearClient {
   }
 
   private openSse(gen: number): void {
-    const src = new EventSource(this.url(`/events?since_seq=${this.store.lastSeq}`));
+    let src: EventSource;
+    try { src = new EventSource(this.url(`/events?since_seq=${this.store.lastSeq}`)); }
+    catch (err) { return this.retry(err instanceof Error ? err.message : 'Unable to open event stream'); }
     this.sse = src;
     const onMsg = (ev: MessageEvent<string>) => this.onFrame(gen, ev.data);
     src.onopen = () => {

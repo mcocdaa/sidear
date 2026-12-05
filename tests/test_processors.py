@@ -8,14 +8,24 @@ import io
 import json
 import math
 import os
+import socket
 import wave
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 
-from sidear.cli import build_parser, build_serve_app, load_dotenv, main
+from sidear.cli import (
+    _managed_runtime,
+    _resolve_port,
+    _SidearUvicornServer,
+    build_parser,
+    build_serve_app,
+    load_dotenv,
+    main,
+)
 from sidear.core import (
     SAMPLE_RATE,
     SPEAKER_PALETTE,
@@ -1099,3 +1109,165 @@ def test_cli_mcp_with_bg_replay_wires_runtime_without_fake_processor(
     )
     assert rc == 0
     assert any("Welcome to Sidear live captioning" in t for t in observed_segments)
+
+
+async def test_mcp_session_get_transcript_lossless_merge_unmerge() -> None:
+    sessions = SessionManager()
+    ctx = sessions.create("merge-unmerge")
+    await ctx.emit(
+        EventType.TRANSCRIPT_FINAL,
+        source="asr",
+        payload={"seg_id": "m1", "track": "mic", "speaker_id": "spk_1", "text": "Host intro"},
+    )
+    await ctx.emit(
+        EventType.TRANSCRIPT_FINAL,
+        source="asr",
+        payload={"seg_id": "s1", "track": "sys", "speaker_id": "spk_1", "text": "Guest reply"},
+    )
+    await ctx.update_speaker("mic:spk_1", name="Host", role="Interviewer")
+    await ctx.update_speaker("sys:spk_1", name="Guest", role="Candidate")
+
+    bridge = McpBridge(sessions, default_session_id="merge-unmerge")
+
+    # Merge sys:spk_1 -> mic:spk_1 and emit another sys segment while merged
+    await ctx.update_speaker("sys:spk_1", merge_into="mic:spk_1")
+    await ctx.emit(
+        EventType.TRANSCRIPT_FINAL,
+        source="asr",
+        payload={"seg_id": "s2", "track": "sys", "speaker_id": "spk_1", "text": "Guest detail"},
+    )
+
+    merged_tr = _decode_tool_json(
+        await bridge.mcp.call_tool("session_get_transcript", {"final_only": True})
+    )
+    assert [s["speaker_id"] for s in merged_tr["segments"]] == [
+        "mic:spk_1",
+        "mic:spk_1",
+        "mic:spk_1",
+    ]
+    assert [s["speaker_name"] for s in merged_tr["segments"]] == ["Host", "Host", "Host"]
+
+    # Unmerge sys:spk_1 -> MCP dynamically restores sys:spk_1 identity & name
+    await ctx.update_speaker("sys:spk_1", merge_into="")
+    unmerged_tr = _decode_tool_json(
+        await bridge.mcp.call_tool("session_get_transcript", {"final_only": True})
+    )
+    assert [s["speaker_id"] for s in unmerged_tr["segments"]] == [
+        "mic:spk_1",
+        "sys:spk_1",
+        "sys:spk_1",
+    ]
+    assert [s["speaker_name"] for s in unmerged_tr["segments"]] == ["Host", "Guest", "Guest"]
+    await sessions.close_all()
+
+
+def test_cli_sidear_port_empty_and_invalid_handling(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Empty SIDEAR_PORT="" falls back to 8765 and never breaks --version
+    monkeypatch.setenv("SIDEAR_PORT", "")
+    assert _resolve_port(None) == 8765
+    with pytest.raises(SystemExit) as ver_exc:
+        main(["--version"], load_env=False)
+    assert ver_exc.value.code == 0
+
+    # Invalid SIDEAR_PORT never breaks --version and fails cleanly inside main() on serve
+    monkeypatch.setenv("SIDEAR_PORT", "not-a-port")
+    with pytest.raises(SystemExit) as ver_exc2:
+        main(["--version"], load_env=False)
+    assert ver_exc2.value.code == 0
+
+    rc = main(["serve", "--asr", "none"], load_env=False)
+    assert rc == 1
+    assert "Invalid SIDEAR_PORT" in capsys.readouterr().err
+
+
+async def test_managed_runtime_cleans_up_on_start_failure() -> None:
+    sessions = SessionManager()
+    ctx = sessions.create("fail-start")
+
+    class _ExplodingProc(Processor):
+        id = "exploding"
+        subscribes = (EventType.AUDIO_CHUNK,)
+
+        async def start(self, _ctx: SessionContext) -> None:
+            raise RuntimeError("boom during start")
+
+        async def on_event(self, _ctx: SessionContext, _event: Event) -> None:
+            return None
+
+    rt = SidearRuntime(ctx).add_processor(_ExplodingProc())
+    with pytest.raises(RuntimeError, match="boom during start"):
+        async with _managed_runtime(sessions, rt):
+            pass
+
+    assert ctx.bus._closed is True
+    assert sessions.list_ids() == []
+
+
+async def test_cli_uvicorn_graceful_shutdown_with_active_sse_client() -> None:
+    app, _runtime = build_serve_app(
+        session_id="default",
+        asr_mode="none",
+        enable_mcp=False,
+        enable_cli_sink=False,
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="error",
+        timeout_graceful_shutdown=2,
+    )
+    server = _SidearUvicornServer(config, app)
+    serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+
+        sse_ready = asyncio.Event()
+        received: list[str] = []
+
+        async def _hold_sse() -> None:
+            async with (
+                httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5.0) as client,
+                client.stream("GET", "/api/sessions/default/events?since_seq=0") as resp,
+            ):
+                assert resp.status_code == 200
+                sse_ready.set()
+                async for line in resp.aiter_lines():
+                    received.append(line)
+
+        sse_task = asyncio.create_task(_hold_sse())
+        await asyncio.wait_for(sse_ready.wait(), timeout=2.0)
+
+        # Trigger shutdown while SSE client is actively connected (no deadlock!)
+        server.should_exit = True
+        await asyncio.wait_for(asyncio.gather(serve_task, sse_task), timeout=2.0)
+        assert app.state.shutdown_event.is_set()
+    finally:
+        sock.close()
+        if not serve_task.done():
+            server.should_exit = True
+            await asyncio.wait_for(serve_task, timeout=3.0)
+
+    # Also verify handle_exit wakes app.state.shutdown_event on signal receipt
+    app2, _ = build_serve_app(
+        session_id="sig-test", asr_mode="none", enable_mcp=False, enable_cli_sink=False
+    )
+    srv2 = _SidearUvicornServer(uvicorn.Config(app2, host="127.0.0.1", port=0), app2)
+    assert not app2.state.shutdown_event.is_set()
+    srv2.handle_exit(2, None)
+    await asyncio.sleep(0)
+    assert srv2.should_exit is True
+    assert app2.state.shutdown_event.is_set()

@@ -7,6 +7,7 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,6 +43,62 @@ class CardCreateRequest(BaseModel):
     ttl_sec: float | None = None
 
 
+def _normalize_origin(raw: str) -> str | None:
+    """Normalize an HTTP(S) origin to lowercase ``scheme://host[:port]``, or None if invalid."""
+    text = raw.strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_str = f"[{host}]" if ":" in host else host
+    default_port = 80 if scheme == "http" else 443
+    port_str = "" if port is None or port == default_port else f":{port}"
+    return f"{scheme}://{host_str}{port_str}"
+
+
+def _is_allowed_ws_origin(
+    origin: str,
+    host: str | None,
+    allowed_origins: set[str],
+    *,
+    allow_all: bool = False,
+) -> bool:
+    if allow_all:
+        return True
+    normalized = _normalize_origin(origin)
+    if normalized is None:
+        return False
+    if normalized in allowed_origins:
+        return True
+    if host:
+        cleaned_host = host.strip()
+        for scheme in ("http", "https"):
+            same_origin = _normalize_origin(f"{scheme}://{cleaned_host}")
+            if same_origin is not None and normalized == same_origin:
+                return True
+    return False
+
+
+def signal_shutdown(app: FastAPI) -> None:
+    """Wake active SSE streams so ASGI servers can finish graceful shutdown promptly."""
+    event = getattr(app.state, "shutdown_event", None)
+    if isinstance(event, asyncio.Event):
+        event.set()
+
+
 def create_app(
     sessions: SessionManager | SessionContext | None = None,
     *,
@@ -52,12 +109,19 @@ def create_app(
     """Build the Sidear HTTP/SSE/WS FastAPI application (strict session lookup)."""
     manager = coerce_session_manager(sessions, default_session_id="default")
     dist_dir = Path(web_dist_dir) if web_dist_dir is not None else DEFAULT_WEB_DIST
+    resolved_cors = list(cors_origins) if cors_origins is not None else list(DEFAULT_CORS_ORIGINS)
+    allow_all_ws_origins = "*" in resolved_cors
+    allowed_ws_origins = {
+        norm for orig in resolved_cors if (norm := _normalize_origin(orig)) is not None
+    }
+    shutdown_event = asyncio.Event()
 
     app = FastAPI(title="Sidear", version=__version__)
     app.state.sessions = manager
+    app.state.shutdown_event = shutdown_event
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=cors_origins if cors_origins is not None else DEFAULT_CORS_ORIGINS,
+        allow_origins=resolved_cors,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -70,6 +134,15 @@ def create_app(
         return ctx
 
     async def _require_ws_session(websocket: WebSocket, session_id: str) -> SessionContext | None:
+        origin = websocket.headers.get("origin")
+        if origin is not None and not _is_allowed_ws_origin(
+            origin,
+            websocket.headers.get("host"),
+            allowed_ws_origins,
+            allow_all=allow_all_ws_origins,
+        ):
+            await websocket.close(code=1008, reason="Origin not allowed")
+            return None
         ctx = manager.get(session_id)
         if ctx is None:
             await websocket.accept()
@@ -96,11 +169,20 @@ def create_app(
             stream = ctx.bus.subscribe_stream(since_seq=since_seq)
             iterator = stream.__aiter__()
             next_task: asyncio.Task[Any] | None = None
+            shutdown_task: asyncio.Task[Any] | None = None
             try:
-                while not await request.is_disconnected():
+                while not shutdown_event.is_set() and not await request.is_disconnected():
                     if next_task is None:
                         next_task = asyncio.create_task(iterator.__anext__())
-                    done, _ = await asyncio.wait({next_task}, timeout=sse_heartbeat_sec)
+                    if shutdown_task is None:
+                        shutdown_task = asyncio.create_task(shutdown_event.wait())
+                    done, _ = await asyncio.wait(
+                        {next_task, shutdown_task},
+                        timeout=sse_heartbeat_sec,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if shutdown_task in done or shutdown_event.is_set():
+                        break
                     if not done:
                         yield ": keepalive\n\n"
                         continue
@@ -116,10 +198,12 @@ def create_app(
                         f"data: {event.model_dump_json()}\n\n"
                     )
             finally:
-                if next_task is not None and not next_task.done():
-                    next_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await next_task
+                for task in (next_task, shutdown_task):
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                            await task
                 await stream.aclose()
 
         return StreamingResponse(

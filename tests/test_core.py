@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import array
 import asyncio
+import gc
 import io
 import json
 import math
 import time
 import wave
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -36,7 +38,7 @@ from sidear.core import (
     coerce_session_manager,
     pcm16_to_wav_bytes,
 )
-from sidear.server import create_app
+from sidear.server import create_app, signal_shutdown
 from sidear.sources import FileReplaySource, load_wav_as_pcm16
 
 
@@ -626,13 +628,19 @@ async def test_speaker_track_isolation_rename_and_retroactive_merge() -> None:
     merge_ev = await ctx.update_speaker("sys:spk_1", merge_into="mic:spk_1", name="Alice (Unified)")
     assert merge_ev.type == EventType.SPEAKER_UPDATED
 
-    # Transitive path compression & retroactive segment resolution
+    # Transitive path compression & alias-aware segment resolution (raw speaker_id stays lossless)
     assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
     assert ctx.speakers.resolve("file:spk_2") == "mic:spk_1"
-    assert all(seg.speaker_id == "mic:spk_1" for seg in ctx.segments)
+    assert [seg.speaker_id for seg in ctx.segments] == ["mic:spk_1", "sys:spk_1", "file:spk_2"]
+    assert all(seg.speaker_id == "mic:spk_1" for seg in ctx.get_segments())
+    assert [seg.speaker_id for seg in ctx.get_segments(resolve_speakers=False)] == [
+        "mic:spk_1",
+        "sys:spk_1",
+        "file:spk_2",
+    ]
     assert len(ctx.get_segments(speaker_id="file:spk_2")) == 3
 
-    # Future segments using merged alias auto-resolve to canonical speaker
+    # Future segments using merged alias preserve raw speaker_id and resolve dynamically
     await ctx.emit(
         EventType.TRANSCRIPT_FINAL,
         source="asr",
@@ -643,8 +651,27 @@ async def test_speaker_track_isolation_rename_and_retroactive_merge() -> None:
             "text": "Follow up line",
         },
     )
-    assert ctx.segments[-1].speaker_id == "mic:spk_1"
+    assert ctx.segments[-1].speaker_id == "sys:spk_1"
+    assert ctx.get_segments()[-1].speaker_id == "mic:spk_1"
     assert ctx.speakers.get("mic:spk_1").name == "Alice (Unified)"  # type: ignore[union-attr]
+
+    # Lossless unmerge restores both prior and post-merge sys:spk_1 segments cleanly
+    await ctx.update_speaker("sys:spk_1", merge_into="")
+    assert ctx.speakers.resolve("sys:spk_1") == "sys:spk_1"
+    assert [seg.speaker_id for seg in ctx.get_segments()] == [
+        "mic:spk_1",
+        "sys:spk_1",
+        "mic:spk_1",
+        "sys:spk_1",
+    ]
+    snap_after_unmerge = ctx.snapshot()
+    assert [seg["speaker_id"] for seg in snap_after_unmerge["segments"]] == [
+        "mic:spk_1",
+        "sys:spk_1",
+        "file:spk_2",
+        "sys:spk_1",
+    ]
+    assert snap_after_unmerge["speakers"]["sys:spk_1"]["merged_into"] is None
 
     # State patches: replace + deep merge
     await ctx.patch_state("profile", {"name": "Bob", "skills": {"python": 4}}, op="replace")
@@ -917,10 +944,12 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
 
         snap2 = client.get("/api/sessions/s1/snapshot").json()
         assert len(snap2["cards"]) == 1
-        assert all(seg["speaker_id"] == "mic:spk_1" for seg in snap2["segments"])
+        # Snapshot preserves raw speaker_id + alias graph; get_segments() resolves aliases
+        assert [seg["speaker_id"] for seg in snap2["segments"]] == ["mic:spk_1", "sys:spk_1"]
         assert snap2["speakers"]["sys:spk_1"]["merged_into"] == "mic:spk_1"
+        assert [seg.speaker_id for seg in ctx.get_segments()] == ["mic:spk_1", "mic:spk_1"]
 
-        # Unmerge via merge_into=""
+        # Unmerge via merge_into="" restores sys:spk_1 losslessly
         unmerge_res = client.post(
             "/api/sessions/s1/speakers/sys%3Aspk_1",
             json={"merge_into": ""},
@@ -929,6 +958,9 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
         assert unmerge_res.json()["speaker"]["merged_into"] is None
 
         snap3 = client.get("/api/sessions/s1/snapshot").json()
+        assert snap3["speakers"]["sys:spk_1"]["merged_into"] is None
+        assert [seg["speaker_id"] for seg in snap3["segments"]] == ["mic:spk_1", "sys:spk_1"]
+        assert [seg.speaker_id for seg in ctx.get_segments()] == ["mic:spk_1", "sys:spk_1"]
 
         # WS event stream: replay since_seq=0 excludes audio.chunk + pushes live events
         with client.websocket_connect("/ws/sessions/s1/events?since_seq=0") as ws_ev:
@@ -1043,3 +1075,389 @@ async def test_server_sse_stream_and_static_serving(tmp_path: Path) -> None:
         json.loads(ln.removeprefix("data: ")) for ln in lines if ln.startswith("data: ")
     ]
     assert [p["payload"]["title"] for p in data_payloads] == ["Hello SSE", "After Keepalive"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Hardening regressions: CSWSH, SSE shutdown, runtime leaks, parity & WAV
+# ---------------------------------------------------------------------------
+
+
+async def test_speaker_cycle_guard_and_empty_name_color_ignored() -> None:
+    ctx = SessionContext("spk-guard")
+    await ctx.update_speaker("mic:spk_1", name="Alice", color="#3b82f6")
+    await ctx.update_speaker("sys:spk_1", name="Bob", color="#10b981")
+
+    # Whitespace-only name and color must be ignored (matching web/src/store.ts)
+    await ctx.update_speaker("mic:spk_1", name="   ", color="   ")
+    alice = ctx.speakers.get("mic:spk_1")
+    assert alice is not None
+    assert alice.name == "Alice"
+    assert alice.color == "#3b82f6"
+
+    # Trimmed non-empty values apply cleanly
+    await ctx.update_speaker("mic:spk_1", name="  Alice Chen  ", color="  #f59e0b  ")
+    alice = ctx.speakers.get("mic:spk_1")
+    assert alice is not None
+    assert alice.name == "Alice Chen"
+    assert alice.color == "#f59e0b"
+
+    # Merge A -> B, then attempt cycle B -> A: must NOT form a cycle
+    await ctx.update_speaker("sys:spk_1", merge_into="mic:spk_1")
+    assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
+
+    await ctx.update_speaker("mic:spk_1", merge_into="sys:spk_1")
+    raw_b = ctx.speakers.get("mic:spk_1", resolve_alias=False)
+    raw_a = ctx.speakers.get("sys:spk_1", resolve_alias=False)
+    assert raw_b is not None and raw_b.merged_into is None
+    assert raw_a is not None and raw_a.merged_into == "mic:spk_1"
+    assert ctx.speakers.resolve("mic:spk_1") == "mic:spk_1"
+    assert ctx.speakers.resolve("sys:spk_1") == "mic:spk_1"
+    await ctx.close()
+
+
+async def test_card_duplicate_id_upsert_and_nonpositive_ttl() -> None:
+    ctx = SessionContext("card-upsert")
+    await ctx.emit_card(plugin="p", kind="info", title="v1", body="first", card_id="dup-1")
+    await ctx.emit_card(plugin="p", kind="info", title="other", body="stay", card_id="keep-1")
+    await ctx.emit_card(plugin="p", kind="warn", title="v2", body="updated", card_id="dup-1")
+
+    assert [c.card_id for c in ctx.cards] == ["keep-1", "dup-1"]
+    assert ctx.get_card("dup-1") is not None
+    assert ctx.get_card("dup-1").title == "v2"  # type: ignore[union-attr]
+    assert [c["card_id"] for c in ctx.snapshot()["cards"]] == ["keep-1", "dup-1"]
+
+    # ttl_sec <= 0 expires immediately (never retained in cards or snapshot)
+    await ctx.emit_card(
+        plugin="p", kind="hint", title="zero", body="gone", card_id="z0", ttl_sec=0.0
+    )
+    await ctx.emit_card(
+        plugin="p", kind="hint", title="neg", body="gone", card_id="z-neg", ttl_sec=-5.0
+    )
+    assert ctx.get_card("z0") is None
+    assert ctx.get_card("z-neg") is None
+    assert [c["card_id"] for c in ctx.snapshot()["cards"]] == ["keep-1", "dup-1"]
+
+    # Upserting an existing card_id with ttl_sec <= 0 removes it immediately
+    await ctx.emit_card(
+        plugin="p", kind="warn", title="expired", body="bye", card_id="dup-1", ttl_sec=0.0
+    )
+    assert ctx.get_card("dup-1") is None
+    assert [c["card_id"] for c in ctx.snapshot()["cards"]] == ["keep-1"]
+    await ctx.close()
+
+
+def test_wav_decoding_8_24_32_bit_and_invalid_width(tmp_path: Path) -> None:
+    # 8-bit unsigned PCM
+    wav8 = _write_wav(tmp_path / "pcm8.wav", bytes([0, 128, 255]), sampwidth=1)
+    out8 = array.array("h")
+    out8.frombytes(load_wav_as_pcm16(wav8))
+    assert list(out8) == [-32768, 0, 32512]
+
+    # 24-bit signed little-endian PCM
+    vals24 = [-0x800000, 0, 0x123456, 0x7FFFFF]
+    raw24 = b"".join(v.to_bytes(3, "little", signed=True) for v in vals24)
+    wav24 = _write_wav(tmp_path / "pcm24.wav", raw24, sampwidth=3)
+    out24 = array.array("h")
+    out24.frombytes(load_wav_as_pcm16(wav24))
+    assert list(out24) == [-32768, 0, 0x1234, 32767]
+
+    # 32-bit signed little-endian PCM
+    vals32 = [-0x80000000, 0, 0x12345678, 0x7FFFFFFF]
+    raw32 = b"".join(v.to_bytes(4, "little", signed=True) for v in vals32)
+    wav32 = _write_wav(tmp_path / "pcm32.wav", raw32, sampwidth=4)
+    out32 = array.array("h")
+    out32.frombytes(load_wav_as_pcm16(wav32))
+    assert list(out32) == [-32768, 0, 0x1234, 32767]
+
+    # Unsupported sample width raises ValueError cleanly
+    from sidear.sources.file_replay import _decode_to_int16
+
+    with pytest.raises(ValueError, match="Unsupported WAV sample width"):
+        _decode_to_int16(b"\x00" * 5, 5)
+
+
+async def test_bus_subscription_unsubscribe() -> None:
+    bus = EventBus()
+    seen_a: list[int] = []
+    seen_b: list[int] = []
+
+    async def _on_a(ev: Event) -> None:
+        seen_a.append(ev.seq)
+
+    async def _on_b(ev: Event) -> None:
+        seen_b.append(ev.seq)
+
+    sub_a = bus.subscribe((EventType.CARD_EMIT,), _on_a, name="a")
+    bus.subscribe((EventType.CARD_EMIT,), _on_b, name="b")
+
+    bus.publish(Event(type=EventType.CARD_EMIT, source="t", payload={"title": "1"}))
+    await bus.drain(timeout=2.0)
+    assert seen_a == [1]
+    assert seen_b == [1]
+
+    await sub_a.unsubscribe()
+    await sub_a.unsubscribe()  # idempotent
+
+    bus.publish(Event(type=EventType.CARD_EMIT, source="t", payload={"title": "2"}))
+    await bus.drain(timeout=2.0)
+    await bus.stop()
+
+    assert seen_a == [1]
+    assert seen_b == [1, 2]
+    assert sub_a.runner._closed is True
+
+
+async def test_runtime_multi_source_failure_cancels_siblings() -> None:
+    ctx = SessionContext("multi-src-fail")
+    sibling_cancelled = False
+    sibling_stopped = False
+
+    class _FailingSource(Source):
+        id = "fail-src"
+
+        async def run(self, run_ctx: SessionContext) -> None:
+            await run_ctx.push_audio("mic", _make_sine_pcm16(0.05), source=self.id)
+            await asyncio.sleep(0.01)
+            raise RuntimeError("mic capture died")
+
+    class _HangingSource(Source):
+        id = "hang-src"
+
+        async def run(self, run_ctx: SessionContext) -> None:
+            nonlocal sibling_cancelled
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                sibling_cancelled = True
+                raise
+
+        async def stop(self) -> None:
+            nonlocal sibling_stopped
+            sibling_stopped = True
+
+    rt = SidearRuntime(ctx).add_source(_FailingSource()).add_source(_HangingSource())
+    with pytest.raises(RuntimeError, match="mic capture died"):
+        await rt.run_until_complete()
+
+    assert sibling_stopped is True
+    assert sibling_cancelled is True
+    assert rt._source_tasks == []
+    assert ctx.bus._closed is True
+    assert ctx.audio.tracks() == []
+
+
+async def test_runtime_partial_start_rollback_cleans_up_bus_and_started_plugins() -> None:
+    events: list[str] = []
+
+    class _GoodProc(Processor):
+        id = "good-proc"
+        subscribes = (EventType.AUDIO_CHUNK,)
+
+        async def start(self, ctx: SessionContext) -> None:
+            events.append("good.start")
+
+        async def on_event(self, ctx: SessionContext, event: Event) -> None:
+            return None
+
+        async def stop(self, ctx: SessionContext) -> None:
+            events.append("good.stop")
+
+    class _BadProc(Processor):
+        id = "bad-proc"
+        subscribes = (EventType.AUDIO_CHUNK,)
+
+        async def start(self, ctx: SessionContext) -> None:
+            events.append("bad.start")
+            raise RuntimeError("bad proc init failed")
+
+        async def on_event(self, ctx: SessionContext, event: Event) -> None:
+            return None
+
+        async def stop(self, ctx: SessionContext) -> None:
+            events.append("bad.stop")
+
+    class _NeverStartedSink(Sink):
+        id = "late-sink"
+        subscribes = (EventType.CARD_EMIT,)
+
+        async def start(self, ctx: SessionContext) -> None:
+            events.append("sink.start")
+
+        async def on_event(self, ctx: SessionContext, event: Event) -> None:
+            return None
+
+        async def stop(self, ctx: SessionContext) -> None:
+            events.append("sink.stop")
+
+    ctx = SessionContext("partial-start")
+    rt = (
+        SidearRuntime(ctx)
+        .add_processor(_GoodProc())
+        .add_processor(_BadProc())
+        .add_sink(_NeverStartedSink())
+    )
+    with pytest.raises(RuntimeError, match="bad proc init failed"):
+        await rt.run_until_complete()
+
+    assert events == ["good.start", "bad.start", "good.stop"]
+    assert rt._started is False
+    assert ctx.bus._closed is True
+    assert ctx.bus._subs == []
+
+
+def test_server_ws_cswsh_origin_validation(tmp_path: Path) -> None:
+    manager = SessionManager()
+    manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    with TestClient(app) as client:
+        # Disallowed external Origin rejected pre-accept (1008) on both WS routes
+        for path in ("/ws/sessions/s1/events", "/ws/sessions/s1/audio/mic"):
+            with (
+                pytest.raises(WebSocketDisconnect) as exc_info,
+                client.websocket_connect(path, headers={"Origin": "https://evil.example"}),
+            ):
+                pass
+            assert exc_info.value.code == 1008
+
+        # Origin: null (sandboxed iframe / file://) rejected pre-accept
+        with (
+            pytest.raises(WebSocketDisconnect) as null_exc,
+            client.websocket_connect("/ws/sessions/s1/events", headers={"Origin": "null"}),
+        ):
+            pass
+        assert null_exc.value.code == 1008
+
+        # Disallowed Origin on unknown session is rejected with 1008 (no 4404 session oracle)
+        with (
+            pytest.raises(WebSocketDisconnect) as ghost_exc,
+            client.websocket_connect(
+                "/ws/sessions/ghost/events", headers={"Origin": "https://evil.example"}
+            ),
+        ):
+            pass
+        assert ghost_exc.value.code == 1008
+
+        # Allowed CORS origins (including uppercase + trailing slash normalization) succeed
+        with client.websocket_connect(
+            "/ws/sessions/s1/events", headers={"Origin": "http://localhost:5173"}
+        ):
+            pass
+        with client.websocket_connect(
+            "/ws/sessions/s1/events", headers={"Origin": "HTTP://LOCALHOST:5173/"}
+        ):
+            pass
+
+        # Same-origin with Host header succeeds
+        with client.websocket_connect(
+            "/ws/sessions/s1/events",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+        ):
+            pass
+
+        # Native non-browser clients omitting Origin remain allowed
+        with client.websocket_connect("/ws/sessions/s1/events"):
+            pass
+
+
+def test_ws_ingest_rejects_text_frame_with_1003_and_handles_closed_bus(tmp_path: Path) -> None:
+    manager = SessionManager()
+    ctx = manager.create("s1")
+    app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio:
+            ws_audio.send_text("unexpected text frame")
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws_audio.receive_text()
+            assert exc_info.value.code == 1003
+
+        eos_events = [ev for ev in ctx.bus.history() if ev.type == EventType.AUDIO_EOS]
+        assert len(eos_events) == 1
+
+        # Closed bus mid-stream closes cleanly with 1001 instead of crashing ASGI handler
+        with client.websocket_connect("/ws/sessions/s1/audio/mic") as ws_audio2:
+            asyncio.run(ctx.close())
+            ws_audio2.send_bytes(_make_sine_pcm16(0.05))
+            with pytest.raises(WebSocketDisconnect) as closed_exc:
+                ws_audio2.receive_text()
+            assert closed_exc.value.code == 1001
+
+
+async def test_server_serve_asset_blocks_path_traversal(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    (dist_dir / "assets").mkdir(parents=True)
+    (dist_dir / "assets" / "ok.js").write_text("console.log('safe');", encoding="utf-8")
+    (dist_dir / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+    (tmp_path / "outside.txt").write_text("OUTSIDE SECRET", encoding="utf-8")
+
+    app = create_app(SessionContext("assets"), web_dist_dir=dist_dir)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        ok = await client.get("/assets/ok.js")
+        assert ok.status_code == 200
+        assert "safe" in ok.text
+
+        for bad_path in (
+            "/assets/../secret.txt",
+            "/assets/..%2Fsecret.txt",
+            "/assets/../../outside.txt",
+            "/assets/sub/../../secret.txt",
+        ):
+            resp = await client.get(bad_path)
+            assert resp.status_code == 404, f"Expected 404 for {bad_path}, got {resp.status_code}"
+
+
+async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_exceptions() -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+
+    try:
+        ctx = SessionContext("sse-shutdown")
+        await ctx.emit_card(plugin="p", kind="k", title="Before Shutdown", body="Body")
+        app = create_app(ctx, sse_heartbeat_sec=0.05)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            async def _trigger_shutdown() -> None:
+                await asyncio.sleep(0.08)
+                # Wake SSE strictly via signal_shutdown (bus still open!)
+                signal_shutdown(app)
+
+            driver = asyncio.create_task(_trigger_shutdown())
+            resp = await asyncio.wait_for(
+                client.get("/api/sessions/sse-shutdown/events?since_seq=0"),
+                timeout=2.0,
+            )
+            await driver
+
+        assert resp.status_code == 200
+        assert "Before Shutdown" in resp.text
+        assert ": keepalive" in resp.text
+
+        # Also test bus stop completing next_task with StopAsyncIteration during shutdown
+        ctx2 = SessionContext("sse-stop-race")
+        app2 = create_app(ctx2, sse_heartbeat_sec=0.03)
+        transport2 = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport2, base_url="http://test") as client2:
+            async def _close_and_shutdown() -> None:
+                await asyncio.sleep(0.05)
+                await ctx2.close()
+                signal_shutdown(app2)
+
+            driver2 = asyncio.create_task(_close_and_shutdown())
+            resp2 = await asyncio.wait_for(
+                client2.get("/api/sessions/sse-stop-race/events?since_seq=0"),
+                timeout=2.0,
+            )
+            await driver2
+
+        assert resp2.status_code == 200
+        await ctx.close()
+        gc.collect()
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)

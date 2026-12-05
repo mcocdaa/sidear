@@ -74,10 +74,10 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .speaker-pill {
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 99px;
   border: 1px solid color-mix(in srgb, var(--spk) 38%, var(--border));
-  background: color-mix(in srgb, var(--spk) 12%, transparent);
+  background-color: color-mix(in srgb, var(--spk) 12%, transparent);
   font-size: 13px; font-weight: 600; cursor: pointer;
 }
-.spk-dot { width: 8px; height: 8px; border-radius: 99px; background: var(--spk); }
+.spk-dot { width: 8px; height: 8px; border-radius: 99px; background-color: var(--spk); }
 .spk-role { font-weight: 400; color: var(--muted); font-size: 12px; }
 .track-badge { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--elevated); color: var(--muted); text-transform: capitalize; }
 .turn-time { font-size: 12px; color: var(--muted); margin-left: auto; }
@@ -132,7 +132,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .swatches { display: flex; gap: 8px; flex-wrap: wrap; }
 .swatch { cursor: pointer; display: inline-flex; }
 .swatch input { position: absolute; opacity: 0; pointer-events: none; }
-.swatch-dot { width: 24px; height: 24px; border-radius: 99px; background: var(--sw); border: 2px solid transparent; transition: transform 0.1s; }
+.swatch-dot { width: 24px; height: 24px; border-radius: 99px; background-color: var(--sw); border: 2px solid transparent; transition: transform 0.1s; }
 .swatch input:checked + .swatch-dot { border-color: var(--text); transform: scale(1.12); }
 .form-error { margin: 0; font-size: 13px; color: var(--err-fg); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }

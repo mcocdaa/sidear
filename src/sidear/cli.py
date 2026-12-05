@@ -10,6 +10,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -18,7 +19,7 @@ from sidear import __version__
 from sidear.core import SessionManager, SidearRuntime, Source
 from sidear.mcp_bridge import McpBridge
 from sidear.processors import DeepSeekASRProcessor, MockASRProcessor
-from sidear.server import create_app
+from sidear.server import create_app, signal_shutdown
 from sidear.sinks import CliSubtitleSink
 from sidear.sources import FileReplaySource
 
@@ -115,20 +116,20 @@ async def _managed_runtime(
     on_sources_done: Callable[[], None] | None = None,
 ) -> AsyncIterator[None]:
     """Start runtime, optionally flush replay sources in background, and cleanly tear down."""
-    await runtime.start()
     watcher: asyncio.Task[None] | None = None
-    if watch_sources:
-
-        async def _watch() -> None:
-            try:
-                await runtime.wait_sources_and_flush(drain_timeout=30.0)
-            except Exception:
-                logger.exception("Replay source task failed")
-            if on_sources_done is not None:
-                on_sources_done()
-
-        watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
     try:
+        await runtime.start()
+        if watch_sources:
+
+            async def _watch() -> None:
+                try:
+                    await runtime.wait_sources_and_flush(drain_timeout=30.0)
+                except Exception:
+                    logger.exception("Replay source task failed")
+                if on_sources_done is not None:
+                    on_sources_done()
+
+            watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
         yield
     finally:
         if watcher is not None and not watcher.done():
@@ -178,19 +179,58 @@ def build_serve_app(
     return app, runtime
 
 
+class _SidearUvicornServer(uvicorn.Server):
+    """Uvicorn server subclass that wakes active Sidear SSE streams before shutdown."""
+
+    def __init__(self, config: uvicorn.Config, app: FastAPI) -> None:
+        super().__init__(config)
+        self._sidear_app = app
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        super().handle_exit(sig, frame)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(signal_shutdown, self._sidear_app)
+        except RuntimeError:
+            signal_shutdown(self._sidear_app)
+
+    async def shutdown(self, sockets: list[Any] | None = None) -> None:
+        signal_shutdown(self._sidear_app)
+        await super().shutdown(sockets=sockets)
+
+
+def _resolve_port(cli_port: int | None) -> int:
+    if cli_port is not None:
+        port = cli_port
+    else:
+        raw = os.environ.get("SIDEAR_PORT", "").strip() or "8765"
+        try:
+            port = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid SIDEAR_PORT: {raw!r}") from exc
+    if not (0 <= port <= 65535):
+        raise ValueError(f"Port must be between 0 and 65535, got {port}")
+    return port
+
+
 async def _run_serve(args: argparse.Namespace) -> int:
+    port = _resolve_port(args.port)
     sources: tuple[Source, ...] = ()
     if args.replay is not None:
         sources = (
             _make_replay(args.replay, track=args.track, chunk_ms=args.chunk_ms, fast=args.fast),
         )
-    server: uvicorn.Server | None = None
+    server: _SidearUvicornServer | None = None
+    app: FastAPI | None = None
 
     def _on_done() -> None:
         if args.hold:
             print("Replay finished. Server staying live (Ctrl+C to stop).", file=sys.stderr)
-        elif server is not None:
-            server.should_exit = True
+        else:
+            if app is not None:
+                signal_shutdown(app)
+            if server is not None:
+                server.should_exit = True
 
     resolved_asr = _resolve_asr_mode(args.asr)
     app, _ = build_serve_app(
@@ -200,11 +240,17 @@ async def _run_serve(args: argparse.Namespace) -> int:
         sources=sources, on_sources_done=_on_done if sources else None,
     )
     print(
-        f"Sidear v{__version__} serving http://{args.host}:{args.port} "
+        f"Sidear v{__version__} serving http://{args.host}:{port} "
         f"(session={args.session}, asr={resolved_asr}, mcp={'off' if args.no_mcp else '/mcp'})",
         file=sys.stderr,
     )
-    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=port,
+        timeout_graceful_shutdown=2,
+    )
+    server = _SidearUvicornServer(config, app)
     await server.serve()
     return 0
 
@@ -243,8 +289,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="Run the HTTP / SSE / WS / Web Sink / MCP server.")
-    p_serve.add_argument("--host", default=os.environ.get("SIDEAR_HOST", "127.0.0.1"))
-    p_serve.add_argument("--port", type=int, default=int(os.environ.get("SIDEAR_PORT", "8765")))
+    p_serve.add_argument(
+        "--host", default=os.environ.get("SIDEAR_HOST", "").strip() or "127.0.0.1"
+    )
+    p_serve.add_argument(
+        "--port", type=int, default=None, help="Bind port (default: $SIDEAR_PORT or 8765)."
+    )
     p_serve.add_argument("--asr", choices=["auto", "deepseek", "mock", "none"], default="auto")
     p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
     p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")

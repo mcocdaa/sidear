@@ -53,10 +53,18 @@ export type SpeakerUpdateRequest = Partial<Pick<SpeakerProfile, 'name' | 'role' 
 export type TransportKind = 'connecting' | 'ws' | 'sse' | 'reconnecting' | 'error' | 'not_found';
 export type TransportState = { kind: TransportKind; detail: string };
 
+const SAFE_COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d.,%\s/]+\)|[a-z]{3,24})$/i;
+
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const toMs = (ts: unknown): number =>
   typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? Math.round(ts < 1e12 ? ts * 1000 : ts) : Date.now();
+export const sanitizeColor = (raw: unknown, fallback: string = SPEAKER_PALETTE[0]): string => {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return SAFE_COLOR.test(s) ? s : fallback;
+};
+const isCardExpired = (c: CardItem, now: number): boolean =>
+  c.ttl_sec != null && (c.ttl_sec <= 0 || c.ts + c.ttl_sec * 1000 <= now);
 
 function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...a };
@@ -64,19 +72,15 @@ function deepMerge(a: Record<string, unknown>, b: Record<string, unknown>): Reco
   return out;
 }
 
-function toCard(raw: Partial<CardItem>, fallbackTs: number): CardItem {
-  return {
-    card_id: raw.card_id || `card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    plugin: raw.plugin || 'plugin',
-    kind: raw.kind || 'info',
-    title: raw.title || 'Note',
-    body: raw.body ?? '',
-    ts: toMs(raw.ts ?? fallbackTs),
-    ttl_sec: typeof raw.ttl_sec === 'number' && raw.ttl_sec > 0 ? raw.ttl_sec : null,
-  };
-}
+const toCard = (raw: Partial<CardItem>, fallbackTs: number): CardItem => ({
+  card_id: raw.card_id || `card_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+  plugin: raw.plugin || 'plugin', kind: raw.kind || 'info', title: raw.title || 'Note', body: raw.body ?? '',
+  ts: toMs(raw.ts ?? fallbackTs),
+  ttl_sec: typeof raw.ttl_sec === 'number' && Number.isFinite(raw.ttl_sec) ? raw.ttl_sec : null,
+});
 
 export class SidearStore {
+  sessionId: string;
   lastSeq = 0;
   version = 0;
   speakers: Record<string, SpeakerProfile> = {};
@@ -89,19 +93,11 @@ export class SidearStore {
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private listeners = new Set<() => void>();
 
-  constructor(public sessionId: string) {}
+  constructor(sessionId: string) { this.sessionId = sessionId; }
 
-  get segments(): TranscriptSegment[] {
-    return [...this.segs.values()];
-  }
-  subscribe(fn: () => void): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
-  }
-  private notify(): void {
-    this.version += 1;
-    for (const fn of this.listeners) fn();
-  }
+  get segments(): TranscriptSegment[] { return [...this.segs.values()]; }
+  subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  private notify(): void { this.version += 1; for (const fn of this.listeners) fn(); }
   setTransport(kind: TransportKind, detail: string): void {
     if (this.transport.kind === kind && this.transport.detail === detail) return;
     this.transport = { kind, detail };
@@ -145,13 +141,8 @@ export class SidearStore {
     const tStart = raw.t_start ?? 0;
     this.ensureSpeaker(sid);
     this.segs.set(raw.seg_id, {
-      seg_id: raw.seg_id,
-      track: raw.track || 'file',
-      speaker_id: sid,
-      text: raw.text ?? '',
-      t_start: tStart,
-      t_end: raw.t_end ?? tStart,
-      is_final: isFinal || Boolean(prev?.is_final),
+      seg_id: raw.seg_id, track: raw.track || 'file', speaker_id: sid, text: raw.text ?? '',
+      t_start: tStart, t_end: raw.t_end ?? tStart, is_final: isFinal || Boolean(prev?.is_final),
     });
     if (this.segs.size > MAX_SEGMENTS) this.segs.delete(this.segs.keys().next().value!);
     return true;
@@ -165,24 +156,22 @@ export class SidearStore {
       const sid = p.speaker_id || id;
       const base = this.ensureSpeaker(sid);
       this.speakers[sid] = {
-        ...base,
-        ...p,
-        speaker_id: sid,
-        name: p.name?.trim() || sid,
-        role: p.role?.trim() || null,
-        color: p.color?.trim() || base.color,
+        ...base, ...p, speaker_id: sid, name: p.name?.trim() || sid,
+        role: p.role?.trim() || null, color: sanitizeColor(p.color, base.color),
       };
     }
     this.segs.clear();
     for (const s of (snap.segments ?? []).slice(-MAX_SEGMENTS)) this.upsertSegment(s, Boolean(s?.is_final));
     this.states = isObj(snap.states) ? { ...snap.states } : {};
     const now = Date.now();
-    const cards = (snap.cards ?? [])
-      .filter((c) => c?.card_id && !this.dismissed.has(c.card_id))
-      .map((c) => toCard(c, now))
-      .filter((c) => !c.ttl_sec || c.ts + c.ttl_sec * 1000 > now)
-      .sort((a, b) => b.ts - a.ts);
-    this.setCards(cards.slice(0, MAX_CARDS), true);
+    const byId = new Map<string, CardItem>();
+    for (const raw of snap.cards ?? []) {
+      if (!raw?.card_id || this.dismissed.has(raw.card_id)) continue;
+      const c = toCard(raw, now);
+      if (isCardExpired(c, now)) byId.delete(c.card_id);
+      else byId.set(c.card_id, c);
+    }
+    this.setCards([...byId.values()].sort((a, b) => b.ts - a.ts).slice(0, MAX_CARDS), true);
   }
 
   applyEvent(ev: SidearEvent): void {
@@ -203,10 +192,12 @@ export class SidearStore {
       this.states = { ...this.states, [ns]: p['op'] === 'merge' && isObj(prev) && isObj(data) ? deepMerge(prev, data) : data };
       this.notify();
     } else if (ev.type === 'card.emit') {
+      const now = Date.now();
       const card = toCard(p as Partial<CardItem>, ev.ts);
-      if (card.ttl_sec && card.ts + card.ttl_sec * 1000 <= Date.now()) return;
+      const rest = this.cards.filter((c) => c.card_id !== card.card_id && !isCardExpired(c, now));
+      if (isCardExpired(card, now)) return this.setCards(rest);
       this.dismissed.delete(card.card_id);
-      this.setCards([card, ...this.cards.filter((c) => c.card_id !== card.card_id)].slice(0, MAX_CARDS), true);
+      this.setCards([card, ...rest].slice(0, MAX_CARDS), true);
     } else if (ev.type === 'media.out') {
       this.notify();
     }
@@ -223,9 +214,7 @@ export class SidearStore {
       if (dstId !== id) {
         target = this.ensureSpeaker(dstId);
         src.merged_into = dstId;
-        for (const prof of Object.values(this.speakers)) {
-          if (prof.merged_into === id) prof.merged_into = dstId;
-        }
+        for (const prof of Object.values(this.speakers)) if (prof.merged_into === id) prof.merged_into = dstId;
       }
     } else if (merge === '' || merge === null) {
       src.merged_into = null;
@@ -233,32 +222,21 @@ export class SidearStore {
     }
     if (typeof p['name'] === 'string' && p['name'].trim()) target.name = p['name'].trim();
     if ('role' in p) target.role = typeof p['role'] === 'string' && p['role'].trim() ? p['role'].trim() : null;
-    if (typeof p['color'] === 'string' && p['color'].trim()) target.color = p['color'].trim();
+    if ('color' in p && p['color'] != null) target.color = sanitizeColor(p['color'], sanitizeColor(target.color));
     this.notify();
   }
 
-  dismissCard(cardId: string): void {
-    this.dismissed.add(cardId);
-    this.setCards(this.cards.filter((c) => c.card_id !== cardId));
-  }
-  clearCards(): void {
-    for (const c of this.cards) this.dismissed.add(c.card_id);
-    this.setCards([]);
-  }
-  pruneExpiredCards(now = Date.now()): void {
-    this.setCards(this.cards.filter((c) => !c.ttl_sec || c.ts + c.ttl_sec * 1000 > now));
-  }
+  dismissCard(cardId: string): void { this.dismissed.add(cardId); this.setCards(this.cards.filter((c) => c.card_id !== cardId)); }
+  clearCards(): void { for (const c of this.cards) this.dismissed.add(c.card_id); this.setCards([]); }
+  pruneExpiredCards(now = Date.now()): void { this.setCards(this.cards.filter((c) => !isCardExpired(c, now))); }
   private setCards(next: CardItem[], force = false): void {
     const changed = force || next.length !== this.cards.length;
     this.cards = next;
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
-    const earliest = next.reduce((m, c) => (c.ttl_sec ? Math.min(m, c.ts + c.ttl_sec * 1000) : m), Infinity);
+    const earliest = next.reduce((m, c) => (c.ttl_sec != null ? Math.min(m, c.ts + c.ttl_sec * 1000) : m), Infinity);
     if (Number.isFinite(earliest)) this.expiryTimer = setTimeout(() => this.pruneExpiredCards(), Math.max(50, earliest - Date.now()));
     if (changed) this.notify();
   }
-  dispose(): void {
-    clearTimeout(this.expiryTimer);
-    this.listeners.clear();
-  }
+  dispose(): void { clearTimeout(this.expiryTimer); this.listeners.clear(); }
 }

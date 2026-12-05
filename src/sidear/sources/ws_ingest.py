@@ -31,7 +31,17 @@ async def ingest_ws_audio(
 
     try:
         while True:
-            frame = await websocket.receive_bytes()
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            frame = msg.get("bytes")
+            if frame is None:
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await websocket.close(
+                        code=1003,
+                        reason="Expected binary PCM16LE audio frames",
+                    )
+                break
             if not frame:
                 continue
             buf = carry + frame
@@ -45,6 +55,9 @@ async def ingest_ws_audio(
                 total_bytes += len(buf)
     except WebSocketDisconnect:
         pass
+    except RuntimeError:
+        with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+            await websocket.close(code=1001, reason="Session closed")
     finally:
         with contextlib.suppress(RuntimeError):
             await ctx.end_track(track, source=eos_source)
