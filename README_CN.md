@@ -70,9 +70,9 @@ Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O + L2** 已夯实单�
 |---|---|---|
 | **Core 内核** | `AudioRingBuffer`（默认纯内存、per-track `TrackRole` 与 `sample_rate`、`query` 豁免 WAV）、纯内存流式 `MediaStore`、`EventBus`（9 规范事件、`_log` 排除 `audio.chunk`/`transcript.delta`、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext`（`inputs`、`t_session`、`Card.reply_to`、`MediaOut`）+ `SpeakerRegistry` + `SessionManager`（托管 runtime）、可热插拔 `SidearRuntime` | 内核外薄预设组合加载器 |
 | **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、`/export?format=md\|json`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
-| **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
-| **Processor 处理器** | **ASR**：`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`、`AgyStreamDriver`），含环境变量脱敏与水位推送唤醒 | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
-| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的可抢占 `media.out` 播报条） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
+| **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` 含半双工防自激门控 + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT 默认 `F9`（Win）/ `Enter`（Linux）、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
+| **Processor 处理器** | **ASR**：`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`，隔离临时 `CODEX_HOME`、环境变量脱敏与水位推送唤醒；`agy` 等外部客户端手动接入 `/mcp` 或 `sidear mcp`） | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
+| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的流式 Web Audio `audio/pcm` + 容器 `media.out` 播报与一键导出 Markdown） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
 
@@ -111,9 +111,10 @@ cd web && npm install && npm run build && cd ..
 #    默认纯内存且不挂载任何 LLM / Agent
 uv run --frozen sidear serve
 
-#    或按需启用 L2 快轨认知、流式 TTS、只读沙箱 Agent 与 JSONL 归档
+#    或按需启用 L2 快轨认知、流式 TTS、隔离沙箱 Codex Agent、JSONL 归档与 Python --plugin 组合钩子
 uv run --frozen sidear serve --llm notes,qa --tts mock --archive ./archive
-uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt ./prompt.txt
+uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt @./prompt.txt
+uv run --frozen sidear serve --plugin ./my_plugin.py:setup
 
 #    或在同一服务中回放本地 WAV 并通过 Web UI + /mcp 实时查看（加 --asr mock --fast 可离线演示）
 uv run --frozen sidear serve --replay path/to/audio.wav
@@ -127,7 +128,7 @@ uv run --frozen sidear mcp
 
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex\|agy] [--agent-prompt TEXT_OR_FILE] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
 
@@ -139,7 +140,7 @@ cd web && npm run dev
 
 ### 3. 原生音频侧车（`sidear-io`）
 
-`sidear-io`（`sidear-io/`）是面向 **Linux / WSL2**（运行时 `dlopen("libpulse-simple.so.0")` 适配 PulseAudio / PipeWire-Pulse / WSLg，免 `-dev` 头文件）与 **Windows**（原生 WASAPI 排己回环、`WH_KEYBOARD_LL` 全局 PTT 与崩溃自恢复 `ISimpleAudioVolume` 压低原声）的单一二进制 Rust 侧车，仅通过 Sidear 冻结 HTTP/WS 协议通信。
+`sidear-io`（`sidear-io/`）是面向 **Linux / WSL2**（运行时 `dlopen("libpulse-simple.so.0")` 适配 PulseAudio / PipeWire-Pulse / WSLg，免 `-dev` 头文件，且在 `--sys` + `--play` 共用默认 Sink 时自动启用半双工防自激门控）与 **Windows**（原生 WASAPI 排己回环、`WH_KEYBOARD_LL` 全局 PTT 与崩溃自恢复 `ISimpleAudioVolume` 压低原声）的单一二进制 Rust 侧车，仅通过 Sidear 冻结 HTTP/WS 协议通信。
 
 - **预编译产物**：推送 `v*` 标签时自动构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）至 [GitHub Releases](https://github.com/mcocdaa/sidear/releases)。
 - **源码编译**：`cd sidear-io && cargo build --release`（输出 `sidear-io/target/release/sidear-io[.exe]`）。
@@ -160,11 +161,11 @@ uv run --frozen sidear serve
 **Windows（原生宿主机——开启 WSL2 Mirrored Networking 时可直接连接 `127.0.0.1:8765` 的 WSL2 `sidear serve`）：**
 
 ```powershell
-# 默认：排己 WASAPI 回环 + RightAlt 全局 PTT + <25ms 硬打断播报
+# 默认：排己 WASAPI 回环 + F9 全局 PTT + <25ms 硬打断播报
 .\sidear-io-windows-x86_64.exe --server http://127.0.0.1:8765 --session default
 
-# 可选：仅采集指定进程树、压低其他应用音量至 15%，并改用 F9 触发 PTT
-.\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F9
+# 可选：仅采集指定进程树、压低其他应用音量至 15%，并改用 F8 触发 PTT
+.\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F8
 ```
 
 | 选项 | 默认值 | 用途 |
@@ -178,19 +179,21 @@ uv run --frozen sidear serve
 | `--mic-device <NAME>` | 系统默认麦克风 | 指定麦克风设备名 |
 | `--play` / `--no-play` | `--play`（开启） | 单一播报权 `<25ms` 可打断 `media.out` 播放器 |
 | `--ptt` / `--no-ptt` | `--ptt`（开启） | 私有 `?role=query` PTT 轨（按下打断播报，松开发送 `{"type":"eos"}`） |
-| `--ptt-key <KEY>` | `RightAlt`（Win）/ `Enter`（Linux） | PTT 触发键（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端切换） |
+| `--ptt-key <KEY>` | `F9`（Win）/ `Enter`（Linux） | PTT 触发键（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端切换） |
 | `--duck <0.0..=1.0>` | 未设置 | Windows 侧运行期压低其他应用音量比例（退出或崩溃重启自动恢复） |
 | `--chunk-ms <10..=200>` | `20` | 采集 PCM 帧长（毫秒，`20 ms` = 640 字节 @ 16 kHz 单声道 PCM16LE） |
 
-> **单一播报权默认策略**：`sidear-io` 独占 `media.out` 音频播报（默认 `--play` 开启、Windows 排己进程树且默认 `--no-mic`），浏览器 Web UI 音频播报默认**关闭（静音）**，从物理上防止 AI 语音经系统回环再次进入 ASR。
+> **单一播报权默认策略**：`sidear-io` 独占 `media.out` 音频播报（默认 `--play` 开启、Windows 排己进程树、Linux 播报期间 + 150ms 尾音半双工防自激门控且默认 `--no-mic`），浏览器 Web UI 音频播报默认**关闭（静音）**，从物理上防止 AI 语音经系统回环再次进入 ASR。
 
 ### 4. 离线检查与测试（无需真实 API Key）
 
 ```bash
 uv run --frozen ruff check .
+uv run --frozen ruff format --check src tests
+uv run --frozen ty check src
 uv run --frozen pytest
-cd web && npm run typecheck && npm test && npm run build
-cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
+cd web && npm run lint && npm run typecheck && npm test && npm run build
+cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ---

@@ -36,14 +36,25 @@ Every contribution must preserve Sidear's core invariants:
 
 4. **Run verification gates before submitting**:
    ```bash
-   # Python lint & tests
+   # Python lint, formatting, static typecheck & offline tests
    uv run --frozen ruff check .
+   uv run --frozen ruff format --check src tests
+   uv run --frozen ty check src
    uv run --frozen pytest
 
-   # Web Sink typecheck & build
+   # Web Sink UI guardrails, typecheck, unit tests & build
    cd web
+   npm run lint
    npm run typecheck
+   npm test
    npm run build
+   cd ..
+
+   # Native Rust audio sidecar formatting, clippy & tests
+   cd sidear-io
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test
    ```
 
 5. **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/):
@@ -57,7 +68,8 @@ Every contribution must preserve Sidear's core invariants:
 ## Pull Request Checklist
 
 - [ ] Changes respect the honest single-path contract (`Source -> Core Bus ⇄ Processor -> Sink`, with external transports like `server.py` / `McpBridge` over `SessionManager`).
-- [ ] `uv run --frozen ruff check .` and `uv run --frozen pytest` pass without live API keys.
-- [ ] `npm run typecheck` and `npm run build` pass in `web/` (when touching frontend files).
+- [ ] `uv run --frozen ruff check .`, `uv run --frozen ruff format --check src tests`, `uv run --frozen ty check src`, and `uv run --frozen pytest` pass without live API keys.
+- [ ] `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` pass in `web/` (when touching frontend files).
+- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass in `sidear-io/` (when touching Rust files).
 - [ ] No secrets, `.env` files, or private audio assets are included in the diff.
-- [ ] Documentation (`README.md`, `README_CN.md`, `AGENTS.md`, or `design/architecture.md`) is updated if contracts or CLI commands change.
+- [ ] Documentation (`README.md`, `README_CN.md`, `AGENTS.md`, `.env.example`, or `design/architecture.md`) is updated if contracts, env vars, or CLI commands change.

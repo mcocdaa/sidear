@@ -7,7 +7,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 from sidear.core.models import Event, EventType, GatePolicy
@@ -96,11 +96,11 @@ class GateRunner:
         try:
             await self.handler(event)
             return True
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "GateRunner(%s) failed on seq=%s type=%s", self.name, event.seq, event.type
             )
-            return False
+            return bool(getattr(exc, "enforce_cooldown", False))
         finally:
             self._in_flight = False
 
@@ -294,7 +294,7 @@ class EventBus:
         event_types: Iterable[EventType | str] | None = None,
         include_audio: bool = False,
         max_queue: int = 512,
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event, None]:
         """Yield matching historical events after ``since_seq`` followed by live events."""
         if max_queue < 1:
             raise ValueError("max_queue must be >= 1")

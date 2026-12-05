@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   python:
-    name: Python (ruff + pytest)
+    name: Python (ruff + ty + pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -37,11 +37,17 @@ jobs:
       - name: Lint with Ruff
         run: uv run --frozen ruff check .
 
+      - name: Check Python formatting with Ruff
+        run: uv run --frozen ruff format --check src tests
+
+      - name: Static typecheck with ty
+        run: uv run --frozen ty check src
+
       - name: Run unit tests (offline, no live API keys)
         run: uv run --frozen pytest
 
   web:
-    name: Web (typecheck + test + build)
+    name: Web (lint + typecheck + test + build)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -64,6 +70,9 @@ jobs:
             npm install
           fi
 
+      - name: Lint UI guardrails
+        run: npm run lint
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -74,7 +83,7 @@ jobs:
         run: npm run build
 
   sidear-io-linux:
-    name: sidear-io Linux (clippy + test)
+    name: sidear-io Linux (fmt + clippy + test)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -87,12 +96,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: sidear-io
+
+      - name: Check formatting with rustfmt
+        run: cargo fmt --check
 
       - name: Lint with Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -101,7 +113,7 @@ jobs:
         run: cargo test
 
   sidear-io-windows:
-    name: sidear-io Windows (clippy + test)
+    name: sidear-io Windows (fmt + clippy + test)
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -115,12 +127,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: sidear-io
+
+      - name: Check formatting with rustfmt
+        run: cargo fmt --check
 
       - name: Lint with Clippy
         run: cargo clippy --all-targets -- -D warnings

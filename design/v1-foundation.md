@@ -48,14 +48,14 @@
 - **流式 `MediaStore` 与动态组合**：新增内存流式 `MediaStore` + `media.out` 抢占字段 + `POST /media/stop`；`SidearRuntime` 保留 `Subscription` 句柄支持运行中 `attach_*`/`detach_*`/`list_plugins()`；`SessionManager` 接管多会话与 runtime 生命周期；HTTP 与 MCP 补齐读写对等（`POST /inputs`、`PUT/DELETE /context/{name}`、MCP `since_seq`/搜索/`get_inputs`/`update_speaker`/`emit_media`）；Web Sink 同步 `user.input` 与默认静音的可抢占 `media.out` 队列。
 
 ### L1：真实物理音频闭环（`sidear-io` 已落地，流式 ASR 按需升级）
-- **统一跨平台 Rust 宿主机薄侧车 `sidear-io`（已落地，Linux + Windows）**：仅通过 Sidear 冻结 HTTP/WS 协议通信（与内核零耦合），单一二进制落地 4 块积木——排己系统回环 + 可选 `mic`（默认关闭防声学回环，默认 20ms 帧）/ 私有 `?role=query` PTT 轨（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端 `Enter` 切换）/ 单一播报权 `<25ms` 硬打断 `media.out` 播放器 / Windows 崩溃自恢复 `ISimpleAudioVolume` 压低原声。Linux 侧通过 `libc::dlopen("libpulse-simple.so.0")` 零 `-dev` 头文件适配 PulseAudio / PipeWire-Pulse 与 WSLg；Windows 侧基于 `wasapi` + `windows` 实现 `EXCLUDE_TARGET_PROCESS_TREE(self_pid)` 进程排己回环与可选 `--include-pid`。
+- **统一跨平台 Rust 宿主机薄侧车 `sidear-io`（已落地，Linux + Windows）**：仅通过 Sidear 冻结 HTTP/WS 协议通信（与内核零耦合），单一二进制落地 4 块积木——排己系统回环 + 可选 `mic`（默认关闭防声学回环，默认 20ms 帧）/ 私有 `?role=query` PTT 轨（Windows `WH_KEYBOARD_LL` 全局热键默认 `F9`，Linux 终端 `Enter` 切换）/ 单一播报权 `<25ms` 硬打断 `media.out` 播放器 / Windows 崩溃自恢复 `ISimpleAudioVolume` 压低原声。Linux 侧通过 `libc::dlopen("libpulse-simple.so.0")` 零 `-dev` 头文件适配 PulseAudio / PipeWire-Pulse 与 WSLg，并在 `--sys` + `--play`（未指定自定义 `--sys-device`）下自动启用半双工防自激门控（播报期间 + 150ms 尾音丢弃回环帧）；Windows 侧基于 `wasapi` + `windows` 实现 `EXCLUDE_TARGET_PROCESS_TREE(self_pid)` 全双工进程排己回环与可选 `--include-pid`。
 - **ASR 默认复用与可选低延迟升级**：默认直接复用现有 `DeepSeekASRProcessor`（零新增 Key 即可跑通完整真实音频闭环）；当场景需要 `<500ms` 实时同传字幕或单轨说话人分色时，再按需平滑挂接 `Silero VAD`（512 采样 = 32ms @ 16kHz）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX 离线兜底）。
-- **CI 与标签发布**：PR/Push CI 在 Linux 与 Windows 双平台运行 `cargo clippy --all-targets -- -D warnings` 与 `cargo test`；仅推送 `v*` 标签时触发 Release workflow 构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）。
+- **CI 与标签发布**：PR/Push CI 在 Linux 与 Windows 双平台运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`；Python 侧运行 `ruff check .`、`ruff format --check src tests`、`ty check src` 与 `pytest`；Web 侧运行 `npm run lint`、`npm run typecheck`、`npm test` 与 `npm run build`；仅推送 `v*` 标签时触发 Release workflow 构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）。
 
 ### L2：双轨通用认知层 + 防积压流式 TTS（已落地）
 - **快轨 `LLMProcessor` + 三层有界记忆（`context_window.py` / `llm.py`）**：单类零垂域子类、OpenAI 兼容流式客户端，内置三层记忆（排序 `context_docs` 前缀 + 滚动 `states["summary"]` + 近窗口 `<untrusted_transcript>` 与 `<trusted_user_query>` 隔离），提供 `notes`（`state.patch` 滚动纪要）、`qa`（流式 upsert `card.emit` + 可选语音提问 TTS）、`secretary`（`SKIP` 静默优先 + `ClauseSplitter` 句级直通 `MediaStore` + 深度 1 覆盖 + 硬 TTL + 即时 `media.out(action="stop")` 打断）3 个薄组合工厂。
-- **慢轨只读沙箱 `AgentProcessor`（`agent.py`）**：支持 `CodexAppServerDriver`（`codex app-server --stdio --strict-config` 只读沙箱 + 审批回调白名单）与 `AgyStreamDriver`（临时隔离目录 `.agents/plugins/sidear-session/` + fail-closed `PreToolUse` 白名单钩子），环境变量密钥擦除，两级水位 `cursor_seq` 推送唤醒（静默 0 token，`user.input` 立即抢占/插话）。
-- **流式 `TTSBackend`、可选归档与 CLI 组合**：`OpenAICompatTTSBackend`（OpenAI 兼容 `/audio/speech` PCM/WAV 流）+ `MockTTSBackend`（零 Key 离线兜底）+ `TTSProcessor`（将 `McpBridge.session_emit_media` 纯文本播报合成入 `MediaStore`）；可选 `JsonlArchiveSink` + 纯 `render_markdown` + `GET /api/sessions/{id}/export?format=md|json`；`sidear serve` 通过 opt-in 开关（`--llm`/`--tts`/`--agent`/`--agent-prompt`/`--archive`）组合，默认仍纯内存、零 LLM/Agent。
+- **慢轨只读沙箱 `AgentProcessor`（`agent.py`）**：托管后端采用 `CodexAppServerDriver`（`codex app-server --stdio` + 隔离临时 `CODEX_HOME`：只读沙箱、关闭内置 `apps`/`shell_tool`/`unified_exec`/`browser_use`/`computer_use`/`plugins` 并仅挂载 `sidear` MCP + 审批回调严格白名单，绝不修改 `~/.codex/`），环境变量密钥擦除（支持 `SIDEAR_AGENT_MODEL` 与 `SIDEAR_AGENT_ENV_ALLOWLIST`），两级水位 `cursor_seq` 推送唤醒（静默 0 token，`user.input` 立即抢占/插话）。其他外部 Agent（如 `agy`）不提供伪安全内置驱动，直接手动挂载 `/mcp` 或 `sidear mcp`。
+- **流式 `TTSBackend`、可选归档、Web Audio PCM 与 CLI `--plugin` 组合**：`OpenAICompatTTSBackend`（OpenAI 兼容 `/audio/speech` PCM/WAV 流，支持 `SIDEAR_TTS_FORMAT` / `SIDEAR_TTS_SAMPLE_RATE`）+ `MockTTSBackend`（零 Key 离线兜底）+ `TTSProcessor`（将 `McpBridge.session_emit_media` 纯文本播报合成入 `MediaStore`）；Web UI 内置 `WebAudioPlayer` 流式解码 `audio/pcm` / `audio/l16`（默认静音）与一键 Export Markdown；可选 `JsonlArchiveSink` + 纯 `render_markdown` + `GET /api/sessions/{id}/export?format=md|json`；`sidear serve` 通过 opt-in 开关（`--llm`/`--tts`/`--agent codex`/`--agent-prompt`/`--archive`）与可重复 Python 组合钩子 `--plugin SPEC`（`path/to/file.py:setup` 或 `pkg.mod:setup`）组合，默认仍纯内存、零 LLM/Agent。
 
 ### L3：薄场景组合与特化模态（每场景 <50–100 行）
 - 会议纪要+追问、挂听秘书/同传、面试官+MCP、播客导师、销售辅助均退化为 L0–L2 的薄预设/Prompt/Skill 组合。
@@ -72,15 +72,14 @@
 - **全局 PTT 热键**：`RegisterHotKey` 无松键事件，必须用 `WH_KEYBOARD_LL`（回调严格无锁 `<1ms`，按下 `<25ms` 硬停播报，松开即发 `eos`；高权限全屏游戏触发 UIPI 时提供 toggle-PTT 兜底）。
 - **实现落地与跨 OS 陷阱**：统一 **Rust** 侧车（`sidear-io/`，无 GC 停顿）已落地 Linux（运行时 `dlopen("libpulse-simple.so.0")`，免 `-dev` 头文件）与 Windows（`wasapi` + `windows` 原生封装 `EXCLUDE_TARGET_PROCESS_TREE`）。后续跨 OS 路线需注意：macOS 14.2+ `CATapDescription` 需签名包声明 `NSAudioCaptureUsageDescription`（TCC 被拒时 API 仍返回 `noErr` 但吐全零 PCM）；Linux PipeWire 多应用精细路由可进一步结合独立虚拟 Sink 避免回环采集同一 Sink。
 
-### 4.2 常驻只读 Agent 后端（已在本机实测 `codex 0.172.0` 与 `agy 1.5.24`）
-- **`codex 0.172.0`（最完整托管后端）**：实测 `codex app-server --stdio` + `--strict-config` + `-c sandbox_mode="read-only"` + `-c approval_policy="on-request"` + 内联 `mcp_servers.sidear.url` 与 `enabled_tools` 可零修改 `~/.codex/config.toml` 启动；支持 `thread/start`（静默 0 token）、`turn/start`、`turn/steer`、`turn/interrupt`，且在 server→client 审批回调中代码级拒绝一切非 `sidear` 工具（因 `app-server` 无 `--ignore-user-config`，需借审批回调或隔离 `CODEX_HOME` 阻断用户全局 MCP）。
-- **`agy 1.5.24`（已核实关键缺口）**：实测 `agy acp --sandbox --stdio` 的 `initialize` **未声明 `mcpCapabilities`** 且缺少 `--settings`/`--mode`/`--disable-slash-commands`，**不可假设 ACP 直接挂载 HTTP `/mcp`**。推荐走 `agy --input-format stream-json --output-format stream-json --sandbox --mode plan --disable-slash-commands`，在临时隔离空目录放置 `.agents/plugins/sidear-session/`（内含 Streamable HTTP `mcp_config.json` 与 `PreToolUse("*")` 白名单 hook 仅放行 `sidear` MCP 工具），**绝不修改 `~/.gemini/`**。
+### 4.2 常驻只读 Agent 后端（已在本机实测 `codex 0.172.0` 与 `agy 1.5.25`）
+- **`codex 0.172.0`（已实测并落地为托管后端 `--agent codex`）**：实测为进程构建隔离的临时 `CODEX_HOME`（复制 `0o600` `auth.json`，写入 `sandbox_mode = "read-only"`、`approval_policy = "on-request"`、`web_search = "disabled"`、`[features]` 关闭 `apps`/`shell_tool`/`unified_exec`/`browser_use`/`computer_use`/`plugins`/`remote_plugin`，仅配置 `[mcp_servers.sidear]` 与 9 工具白名单）并以 `codex app-server --stdio` 启动，可零修改 `~/.codex/` 且实测已加载 MCP 仅为 `['sidear']`（彻底阻断 `codex_apps` 与宿主机只读 Shell 泄漏）；支持 `thread/start`（静默 0 token）、`turn/start`、`turn/steer`、`turn/interrupt` 与服务端审批回调 fail-closed 拒绝一切非 `sidear` 请求。
+- **`agy 1.5.25`（实测不满足托管只读沙箱要求，仅支持手动挂载 `/mcp`）**：实测 `agy acp --sandbox --stdio` 未声明 `mcpCapabilities`，且文档明确工作区 `hooks.json` 在超时/错误/崩溃时 **fail-open**，`stream-json` 亦不具备稳定可验证的托管安全隔离。因此 Sidear **不内置 `AgyStreamDriver`**；用户如需配合 `agy`，请直接由 `agy` 手动连接 `sidear serve` 暴露的 Streamable HTTP `/mcp` 或 `sidear mcp`（stdio）。
 
-### 4.3 `[待实测 / Unverified]` 开工前必做验证（`verify-the-constraint`）
+### 4.3 `[待实测 / Unverified]` 剩余宿主机验证项（`verify-the-constraint`）
 > [!WARNING]
-> 以下两项存在跨版本/跨宿主不确定性，**未实测前禁止直接写全量实现或硬编码绕过**：
-> 1. **Win11 音频 2 分钟 Spike（L1 开工前）**：① 验证 `EXCLUDE_TARGET_PROCESS_TREE(self_pid)` 能否稳定采集腾讯会议（`wemeetapp.exe`）/ Zoom / Teams 的 `AudioCategory_Communications` 与蓝牙 HFP 音频（若静音则补充 `--fallback-endpoint`）；② 验证调低目标应用 `ISimpleAudioVolume` 时 Process Loopback 是否保持满幅（OBS 报告为 pre-Volume-Mixer，本机 Win11 尚未实测；若衰减则设压低音量下限而非静音到 0%）。
-> 2. **`agy 1.5.24` 托管 1 分钟冒烟（L2 `AgyDriver` 开工前）**：在临时空插件目录实测 `PreToolUse("*")` 收到的 `sidear` MCP `toolCall.name` 确切命名格式，并确认 `stream-json` 在 `--sandbox --mode plan` 下的多轮 stdin/stdout 推流行为。
+> 以下硬件/OS 行为仍依赖真机 Windows 11 环境验证：
+> 1. **Win11 音频 2 分钟 Spike**：① 验证 `EXCLUDE_TARGET_PROCESS_TREE(self_pid)` 能否稳定采集腾讯会议（`wemeetapp.exe`）/ Zoom / Teams 的 `AudioCategory_Communications` 与蓝牙 HFP 音频（若静音可通过 `--sys-device` 回退到默认渲染端点）；② 验证调低目标应用 `ISimpleAudioVolume` 时 Process Loopback 是否保持满幅（OBS 报告为 pre-Volume-Mixer，本机 Win11 尚未实测；若衰减则设压低音量下限而非静音到 0%）。
 
 ---
 

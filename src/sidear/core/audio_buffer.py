@@ -169,9 +169,7 @@ class AudioRingBuffer:
         if state is None:
             raise KeyError(f"Unknown audio track: {ref.track!r}")
         if ref.start_byte < state.base_offset:
-            raise IndexError(
-                f"Audio range {ref} was evicted (oldest offset={state.base_offset})"
-            )
+            raise IndexError(f"Audio range {ref} was evicted (oldest offset={state.base_offset})")
         if ref.end_byte > state.total_bytes:
             raise IndexError(
                 f"Audio range {ref} exceeds track length (total_bytes={state.total_bytes})"

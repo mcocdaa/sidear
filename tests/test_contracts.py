@@ -1,0 +1,97 @@
+"""Cross-layer contract and drift guardrails (CLI flags, env vars, banned legacy symbols)."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import re
+from pathlib import Path
+
+from sidear.cli import build_parser
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_ENV_PREFIXES = ("SIDEAR_", "DEEPSEEK_", "OPENAI_")
+_ENV_EXAMPLE_KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]+)\s*=", re.MULTILINE)
+_RUST_ENV_RE = re.compile(
+    r'(?:env\s*=\s*|var(?:_os)?\s*\(\s*)"((?:SIDEAR|DEEPSEEK|OPENAI)_[A-Z0-9_]+)"'
+)
+
+
+def _extract_python_env_reads(py_file: Path) -> set[str]:
+    """Extract SIDEAR_*/DEEPSEEK_*/OPENAI_* keys read via os.environ/os.getenv/_has_env."""
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            is_env_call = (
+                (isinstance(fn, ast.Name) and fn.id == "_has_env")
+                or (isinstance(fn, ast.Attribute) and fn.attr == "getenv")
+                or (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr == "get"
+                    and isinstance(fn.value, ast.Attribute)
+                    and fn.value.attr == "environ"
+                )
+            )
+            if is_env_call:
+                for arg in node.args:
+                    if (
+                        isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                        and arg.value.startswith(_ENV_PREFIXES)
+                    ):
+                        found.add(arg.value)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "environ"
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and node.slice.value.startswith(_ENV_PREFIXES)
+        ):
+            found.add(node.slice.value)
+    return found
+
+
+def test_serve_cli_flags_documented_in_readmes() -> None:
+    parser = build_parser()
+    subparsers = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    serve_parser = subparsers.choices["serve"]
+    serve_flags = sorted(
+        opt
+        for action in serve_parser._actions
+        for opt in action.option_strings
+        if opt.startswith("--") and opt != "--help"
+    )
+    assert serve_flags
+
+    for doc_name in ("README.md", "README_CN.md"):
+        content = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
+        missing = [flag for flag in serve_flags if flag not in content]
+        assert not missing, f"{doc_name} is missing `sidear serve` CLI flag(s): {missing}"
+
+
+def test_env_vars_documented_in_env_example() -> None:
+    referenced: set[str] = set()
+    for py_file in (REPO_ROOT / "src" / "sidear").rglob("*.py"):
+        referenced |= _extract_python_env_reads(py_file)
+    rust_cfg = (REPO_ROOT / "sidear-io" / "src" / "config.rs").read_text(encoding="utf-8")
+    referenced |= set(_RUST_ENV_RE.findall(rust_cfg))
+    assert referenced
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    documented = set(_ENV_EXAMPLE_KEY_RE.findall(env_example))
+    missing = sorted(referenced - documented)
+    assert not missing, f".env.example is missing env var(s): {missing}"
+
+
+def test_no_legacy_agy_or_deepseek_chat_in_src() -> None:
+    forbidden = ("AgyStreamDriver", "deepseek-chat")
+    offenders: list[str] = []
+    for py_file in sorted((REPO_ROOT / "src" / "sidear").rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                offenders.append(f"{py_file.relative_to(REPO_ROOT)}: {token}")
+    assert not offenders, f"Forbidden legacy symbol(s) found in src/sidear/: {offenders}"

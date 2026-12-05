@@ -136,9 +136,7 @@ class SidearRuntime:
         )
 
     @staticmethod
-    def _find_plugin[T: (Source, Processor, Sink)](
-        items: list[T], target: T | str
-    ) -> T | None:
+    def _find_plugin[T: (Source, Processor, Sink)](items: list[T], target: T | str) -> T | None:
         if isinstance(target, str):
             return next((item for item in items if item.id == target), None)
         return next((item for item in items if item is target), None)
@@ -239,9 +237,7 @@ class SidearRuntime:
             )
         return source
 
-    async def detach_source(
-        self, source_or_id: Source | str, *, stop_timeout: float = 0.2
-    ) -> bool:
+    async def detach_source(self, source_or_id: Source | str, *, stop_timeout: float = 0.2) -> bool:
         """Detach and stop a source by instance or ``id``."""
         source = self._find_plugin(self._sources, source_or_id)
         if source is None:

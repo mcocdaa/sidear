@@ -116,9 +116,7 @@ async def test_deepseek_asr_vad_gating_wav_upload_and_silence_finalization() -> 
 
     def handler(request: httpx.Request) -> httpx.Response:
         wav_bytes = _extract_wav_from_multipart(request.content)
-        captured.append(
-            (str(request.url), request.headers.get("authorization", ""), wav_bytes)
-        )
+        captured.append((str(request.url), request.headers.get("authorization", ""), wav_bytes))
         return httpx.Response(
             200,
             json={"request_id": "req-1", "text": "你好 Kubernetes", "duration_ms": 1500},
@@ -194,6 +192,7 @@ async def test_deepseek_asr_eof_flush_and_max_utterance_split(tmp_path: Path) ->
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         ctx = SessionContext("ds-flush")
+
         class _OverlapASR(DeepSeekASRProcessor):
             overlap_ms = 200
 
@@ -706,11 +705,11 @@ async def test_mock_asr_audio_eos_and_cli_subtitle_unified_palette() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. McpBridge (external transport adapter): all 6 tools + strict sessions
+# 3. McpBridge (external transport adapter): all 9 tools + strict sessions
 # ---------------------------------------------------------------------------
 
 
-async def test_mcp_bridge_all_six_tools_direct_and_streamable_http() -> None:
+async def test_mcp_bridge_all_nine_tools_direct_and_streamable_http() -> None:
     sessions = SessionManager()
     ctx = sessions.create("interview-1")
     ctx.context_docs["resume"] = "Candidate: Zhang San, 6y Go/Kubernetes."
@@ -1732,13 +1731,13 @@ def test_ws_persistent_ptt_query_role_privacy_eos_and_1003(tmp_path: Path) -> No
     )
     app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
 
-    # Test invalid role rejected pre-upgrade with 1008 + unrecognized text closes 1003 with 0 EOS
+    # Test invalid role closes with 1008 (after accept) + unrecognized text closes 1003 with 0 EOS
     with TestClient(app) as client:
         with (
+            client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=bogus") as ws,
             pytest.raises(WebSocketDisconnect) as bad_role,
-            client.websocket_connect("/ws/sessions/ptt-sess/audio/ptt?role=bogus"),
         ):
-            pass
+            ws.receive_text()
         assert bad_role.value.code == 1008
 
         for bad_text in ('{"type": "ping"}', "not json"):

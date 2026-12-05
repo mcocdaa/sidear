@@ -35,6 +35,10 @@ DEFAULT_CORS_ORIGINS: list[str] = [
 DEFAULT_WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
 
 
+async def _next_item[T](iterator: AsyncIterator[T]) -> T:
+    return await anext(iterator)
+
+
 class SessionCreateRequest(BaseModel):
     session_id: str | None = None
 
@@ -138,8 +142,14 @@ def _is_allowed_ws_origin(
     return False
 
 
+def _sanitize_header_value(value: str, *, default: str = "") -> str:
+    """Strip CR/LF and ASCII control characters from an HTTP response header value."""
+    cleaned = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
+    return cleaned or default
+
+
 def signal_shutdown(app: FastAPI) -> None:
-    """Wake active SSE streams so ASGI servers can finish graceful shutdown promptly."""
+    """Wake active SSE, WebSocket, and media streams so ASGI servers shut down promptly."""
     event = getattr(app.state, "shutdown_event", None)
     if isinstance(event, asyncio.Event):
         event.set()
@@ -161,10 +171,29 @@ def create_app(
         norm for orig in resolved_cors if (norm := _normalize_origin(orig)) is not None
     }
     shutdown_event = asyncio.Event()
+    shutdown_loop: asyncio.AbstractEventLoop | None = None
 
     app = FastAPI(title="Sidear", version=__version__)
     app.state.sessions = manager
     app.state.shutdown_event = shutdown_event
+
+    def _get_shutdown_event() -> asyncio.Event:
+        nonlocal shutdown_event, shutdown_loop
+        loop = asyncio.get_running_loop()
+        current = getattr(app.state, "shutdown_event", shutdown_event)
+        if not isinstance(current, asyncio.Event):
+            current = shutdown_event
+        if shutdown_loop is not None and shutdown_loop is not loop:
+            fresh = asyncio.Event()
+            if current.is_set():
+                fresh.set()
+            shutdown_event = fresh
+            app.state.shutdown_event = fresh
+            current = fresh
+        else:
+            shutdown_event = current
+        shutdown_loop = loop
+        return current
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_handler(
@@ -175,6 +204,7 @@ def create_app(
             custom_encoder={float: lambda v: v if math.isfinite(v) else str(v)},
         )
         return JSONResponse(status_code=422, content={"detail": detail})
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_cors,
@@ -268,17 +298,18 @@ def create_app(
             def _format_sse(ev: Any) -> str:
                 return f"id: {ev.seq}\nevent: {ev.type.value}\ndata: {ev.model_dump_json()}\n\n"
 
+            shutdown = _get_shutdown_event()
             stream = ctx.bus.subscribe_stream(since_seq=since_seq)
             iterator = stream.__aiter__()
             next_task: asyncio.Task[Any] | None = None
             shutdown_task: asyncio.Task[Any] | None = None
             exhausted = False
             try:
-                while not shutdown_event.is_set() and not await request.is_disconnected():
+                while not shutdown.is_set() and not await request.is_disconnected():
                     if next_task is None:
-                        next_task = asyncio.create_task(iterator.__anext__())
+                        next_task = asyncio.create_task(_next_item(iterator))
                     if shutdown_task is None:
-                        shutdown_task = asyncio.create_task(shutdown_event.wait())
+                        shutdown_task = asyncio.create_task(shutdown.wait())
                     done, _ = await asyncio.wait(
                         {next_task, shutdown_task},
                         timeout=sse_heartbeat_sec,
@@ -294,14 +325,14 @@ def create_app(
                         next_task = None
                         yield _format_sse(event)
                         continue
-                    if shutdown_task in done or shutdown_event.is_set():
+                    if shutdown_task in done or shutdown.is_set():
                         break
                     yield ": keepalive\n\n"
 
-                if shutdown_event.is_set() and not exhausted:
+                if shutdown.is_set() and not exhausted:
                     while not await request.is_disconnected():
                         if next_task is None:
-                            next_task = asyncio.create_task(iterator.__anext__())
+                            next_task = asyncio.create_task(_next_item(iterator))
                         if not next_task.done():
                             done, _ = await asyncio.wait({next_task}, timeout=0.05)
                             if not done:
@@ -342,11 +373,19 @@ def create_app(
         if ctx is None:
             return
         await websocket.accept()
+        shutdown = _get_shutdown_event()
+        if shutdown.is_set():
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                await websocket.close(code=1001, reason="Server shutting down")
+            return
 
         async def _writer() -> None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):
-                async for event in ctx.bus.subscribe_stream(since_seq=since_seq):
-                    await websocket.send_text(event.model_dump_json())
+                async with contextlib.aclosing(
+                    ctx.bus.subscribe_stream(since_seq=since_seq)
+                ) as stream:
+                    async for event in stream:
+                        await websocket.send_text(event.model_dump_json())
 
         async def _reader() -> None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):
@@ -355,7 +394,16 @@ def create_app(
                     if msg.get("type") == "websocket.disconnect":
                         break
 
-        tasks = (asyncio.create_task(_writer()), asyncio.create_task(_reader()))
+        async def _shutdown_watcher() -> None:
+            await shutdown.wait()
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                await websocket.close(code=1001, reason="Server shutting down")
+
+        tasks = (
+            asyncio.create_task(_writer()),
+            asyncio.create_task(_reader()),
+            asyncio.create_task(_shutdown_watcher()),
+        )
         try:
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -374,6 +422,7 @@ def create_app(
         session_id: str,
         track: str,
         role: str = Query(default=TrackRole.AMBIENT.value),
+        sample_rate: int | None = Query(default=None, gt=0, le=192_000),
     ) -> None:
         ctx = await _require_ws_session(websocket, session_id)
         if ctx is None:
@@ -381,9 +430,35 @@ def create_app(
         try:
             track_role = TrackRole(role)
         except ValueError:
+            await websocket.accept()
             await websocket.close(code=1008, reason=f"Invalid track role: {role!r}")
             return
-        await ingest_ws_audio(websocket, ctx, track, role=track_role)
+        shutdown = _get_shutdown_event()
+        if shutdown.is_set():
+            await websocket.accept()
+            with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                await websocket.close(code=1001, reason="Server shutting down")
+            return
+
+        ingest_task = asyncio.create_task(
+            ingest_ws_audio(websocket, ctx, track, role=track_role, sample_rate=sample_rate)
+        )
+        shutdown_task = asyncio.create_task(shutdown.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {ingest_task, shutdown_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if shutdown_task in done and not ingest_task.done():
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await websocket.close(code=1001, reason="Server shutting down")
+                ingest_task.cancel()
+        finally:
+            for task in (ingest_task, shutdown_task):
+                if not task.done():
+                    task.cancel()
+            for task in (ingest_task, shutdown_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     @app.post("/api/sessions/{session_id}/inputs")
     async def create_user_input(
@@ -441,23 +516,56 @@ def create_app(
         return {"ok": True, "name": doc_name}
 
     @app.get("/api/sessions/{session_id}/media/{media_id}")
-    async def stream_media(session_id: str, media_id: str) -> StreamingResponse:
+    async def stream_media(request: Request, session_id: str, media_id: str) -> StreamingResponse:
         ctx = _require_session(session_id)
         meta = ctx.media.get_meta(media_id)
-        if meta is None:
+        if meta is None or meta.cancelled:
             raise HTTPException(status_code=404, detail=f"Media not found: {media_id}")
         headers: dict[str, str] = {
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
-            "X-Sidear-Channel": meta.channel,
+            "X-Sidear-Channel": _sanitize_header_value(meta.channel, default="default"),
         }
         if meta.sample_rate is not None:
             headers["X-Sidear-Sample-Rate"] = str(meta.sample_rate)
 
         async def _media_gen() -> AsyncIterator[bytes]:
-            with contextlib.suppress(KeyError):
-                async for chunk in ctx.media.stream(media_id):
-                    yield chunk
+            shutdown = _get_shutdown_event()
+            stream = ctx.media.stream(media_id)
+            iterator = stream.__aiter__()
+            next_task: asyncio.Task[bytes] | None = None
+            shutdown_task: asyncio.Task[bool] | None = None
+            try:
+                while not shutdown.is_set() and not await request.is_disconnected():
+                    if next_task is None:
+                        next_task = asyncio.create_task(_next_item(iterator))
+                    if shutdown_task is None:
+                        shutdown_task = asyncio.create_task(shutdown.wait())
+                    done, _ = await asyncio.wait(
+                        {next_task, shutdown_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if next_task in done:
+                        try:
+                            chunk = next_task.result()
+                        except (StopAsyncIteration, KeyError):
+                            next_task = None
+                            break
+                        next_task = None
+                        yield chunk
+                        continue
+                    if shutdown_task in done or shutdown.is_set():
+                        break
+            finally:
+                for task in (next_task, shutdown_task):
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                        with contextlib.suppress(
+                            asyncio.CancelledError, StopAsyncIteration, KeyError
+                        ):
+                            await task
+                await stream.aclose()
 
         return StreamingResponse(_media_gen(), media_type=meta.mime, headers=headers)
 

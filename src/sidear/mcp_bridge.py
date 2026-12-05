@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
 from fastapi import FastAPI
@@ -164,14 +164,17 @@ class McpBridge:
         ) -> dict[str, Any]:
             """Patch persistent rolling state on the Sidear EventBus (state.patch)."""
             ctx = self._get_session(session_id)
-            event = await ctx.patch_state(namespace, data, op=op, source=source)
+            ns = namespace.strip()
+            if not ns:
+                raise ValueError("namespace must be non-empty")
+            event = await ctx.patch_state(ns, data, op=op, source=source)
             return {
                 "ok": True,
                 "session_id": ctx.session_id,
                 "seq": event.seq,
-                "namespace": namespace,
+                "namespace": ns,
                 "op": op,
-                "state": ctx.states.get(namespace),
+                "state": ctx.states.get(ns),
             }
 
         @self.mcp.tool()
@@ -257,14 +260,20 @@ class McpBridge:
                     source="mcp",
                 )
             else:
+                cleaned_text = text.strip() if text is not None else ""
+                cleaned_id = (media_id or "").strip()
+                if not cleaned_text and not cleaned_id:
+                    raise ValueError(
+                        "session_emit_media(action='play') requires non-empty text or media_id"
+                    )
                 event = await ctx.emit_media(
-                    media_id=media_id,
+                    media_id=cleaned_id or None,
                     action="play",
                     channel=channel or "default",
                     priority=priority,
                     replace_key=replace_key,
                     interrupt=interrupt,
-                    text=text,
+                    text=cleaned_text or None,
                     reply_to=reply_to,
                     ttl_sec=ttl_sec,
                     source="mcp",
@@ -294,7 +303,7 @@ class McpBridge:
         orig_lifespan = app.router.lifespan_context
 
         @contextlib.asynccontextmanager
-        async def _combined_lifespan(target_app: FastAPI) -> AsyncIterator[None]:
+        async def _combined_lifespan(target_app: FastAPI) -> AsyncGenerator[None, None]:
             async with orig_lifespan(target_app), self.mcp.session_manager.run():
                 yield
 

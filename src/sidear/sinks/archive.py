@@ -13,10 +13,12 @@ from sidear.core.base import Sink
 from sidear.core.models import Event, EventType
 from sidear.core.session import SessionContext
 
-_SKIPPED_EVENT_TYPES: frozenset[EventType] = frozenset({
-    EventType.AUDIO_CHUNK,
-    EventType.TRANSCRIPT_DELTA,
-})
+_SKIPPED_EVENT_TYPES: frozenset[EventType] = frozenset(
+    {
+        EventType.AUDIO_CHUNK,
+        EventType.TRANSCRIPT_DELTA,
+    }
+)
 
 
 def _resolve_archive_path(archive_dir: Path, session_id: str) -> Path:
@@ -103,6 +105,16 @@ def _finite_sec(raw: Any) -> float:
     return val if math.isfinite(val) else 0.0
 
 
+def _seg_time(seg: dict[str, Any]) -> float:
+    """Return session-relative timestamp for a segment, falling back to per-track ``t_start``."""
+    raw = seg.get("t_session")
+    if raw is not None:
+        val = float(raw)
+        if math.isfinite(val):
+            return val
+    return _finite_sec(seg.get("t_start"))
+
+
 def _fmt_time(seconds: float) -> str:
     mins, secs = divmod(max(0, int(_finite_sec(seconds))), 60)
     hours, mins = divmod(mins, 60)
@@ -121,8 +133,10 @@ def _resolve_speaker_id(speakers: dict[str, dict[str, Any]], speaker_id: str) ->
 
 
 def _fmt_scalar(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else json.dumps(
-        value, ensure_ascii=False, default=str
+    return (
+        value.strip()
+        if isinstance(value, str)
+        else json.dumps(value, ensure_ascii=False, default=str)
     )
 
 
@@ -226,14 +240,14 @@ def render_markdown(ctx: SessionContext) -> str:
         seg for seg in segments if seg.get("is_final") and str(seg.get("text") or "").strip()
     ]
     if final_segments:
-        final_segments.sort(key=lambda s: (_finite_sec(s.get("t_start")), int(s.get("seq", 0))))
+        final_segments.sort(key=lambda s: (_seg_time(s), int(s.get("seq", 0))))
         lines = ["## Transcript", ""]
         for seg in final_segments:
             canonical = _resolve_speaker_id(speakers, str(seg.get("speaker_id") or "spk_1"))
             prof = speakers.get(canonical)
             display = str(prof.get("name") or canonical) if prof else canonical
             text = " ".join(str(seg.get("text") or "").split())
-            lines.append(f"- [{_fmt_time(_finite_sec(seg.get('t_start')))}] **{display}**: {text}")
+            lines.append(f"- [{_fmt_time(_seg_time(seg))}] **{display}**: {text}")
         sections.append("\n".join(lines))
 
     return "\n\n".join(sections) + "\n"

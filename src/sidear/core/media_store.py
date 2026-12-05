@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from types import TracebackType
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_BYTES_PER_ITEM = 16 * 1024 * 1024
+DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +33,9 @@ class _MediaEntry:
     mime: str
     sample_rate: int | None
     channel: str
+    max_bytes: int = DEFAULT_MAX_BYTES_PER_ITEM
     chunks: list[bytes] = field(default_factory=list)
+    total_bytes: int = 0
     done: bool = False
     cancelled: bool = False
     _notify: asyncio.Event = field(default_factory=asyncio.Event)
@@ -77,7 +85,14 @@ class MediaStreamWriter:
         if self._entry.done:
             raise RuntimeError(f"Media stream {self._entry.media_id!r} is already finished")
         if chunk:
-            self._entry.chunks.append(bytes(chunk))
+            data = bytes(chunk)
+            if self._entry.total_bytes + len(data) > self._entry.max_bytes:
+                raise ValueError(
+                    f"Media stream {self._entry.media_id!r} exceeded max_bytes_per_item "
+                    f"({self._entry.max_bytes} bytes)"
+                )
+            self._entry.chunks.append(data)
+            self._entry.total_bytes += len(data)
             self._entry.wake()
 
     def finish(self) -> None:
@@ -111,10 +126,18 @@ class MediaStore:
     ``max_items``, and cancels/clears all entries on ``close()``.
     """
 
-    def __init__(self, *, max_items: int = 64) -> None:
+    def __init__(
+        self,
+        *,
+        max_items: int = 64,
+        max_bytes_per_item: int = DEFAULT_MAX_BYTES_PER_ITEM,
+    ) -> None:
         if max_items < 1:
             raise ValueError(f"max_items must be >= 1, got {max_items}")
+        if max_bytes_per_item < 1:
+            raise ValueError(f"max_bytes_per_item must be >= 1, got {max_bytes_per_item}")
         self._max_items = max_items
+        self._max_bytes_per_item = max_bytes_per_item
         self._entries: OrderedDict[str, _MediaEntry] = OrderedDict()
         self._closed = False
 
@@ -147,6 +170,7 @@ class MediaStore:
             mime=cleaned_mime,
             sample_rate=sample_rate,
             channel=cleaned_channel,
+            max_bytes=self._max_bytes_per_item,
         )
         self._entries[mid] = entry
         while len(self._entries) > self._max_items:
@@ -162,6 +186,7 @@ class MediaStore:
         entry.cancelled = True
         entry.done = True
         entry.chunks.clear()
+        entry.total_bytes = 0
         entry.wake()
 
     def _cancel_if_current(self, entry: _MediaEntry) -> None:
@@ -179,10 +204,11 @@ class MediaStore:
         channel: str = "default",
     ) -> MediaMeta:
         """Store a complete one-shot media payload."""
-        writer = self.open_stream(media_id, mime=mime, sample_rate=sample_rate, channel=channel)
-        if data:
-            writer.write(data)
-        writer.finish()
+        with self.open_stream(
+            media_id, mime=mime, sample_rate=sample_rate, channel=channel
+        ) as writer:
+            if data:
+                writer.write(data)
         return writer._entry.to_meta()
 
     def open_stream(
@@ -197,8 +223,15 @@ class MediaStore:
         entry = self._create_entry(media_id, mime=mime, sample_rate=sample_rate, channel=channel)
         return MediaStreamWriter(self, entry)
 
-    async def stream(self, media_id: str) -> AsyncIterator[bytes]:
-        """Yield chunks progressively from chunk 1 until finished or cancelled."""
+    async def stream(
+        self,
+        media_id: str,
+        *,
+        idle_timeout_sec: float | None = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+    ) -> AsyncGenerator[bytes, None]:
+        """Yield chunks progressively from chunk 1 until finished, cancelled, or idle timeout."""
+        if idle_timeout_sec is not None and idle_timeout_sec <= 0:
+            raise ValueError("idle_timeout_sec must be positive")
         entry = self._entries.get(media_id)
         if entry is None:
             raise KeyError(f"Unknown media_id: {media_id!r}")
@@ -216,7 +249,19 @@ class MediaStore:
                     return
             if entry.done:
                 return
-            await entry._notify.wait()
+            notify = entry._notify
+            if idle_timeout_sec is None:
+                await notify.wait()
+            else:
+                try:
+                    await asyncio.wait_for(notify.wait(), timeout=idle_timeout_sec)
+                except TimeoutError:
+                    logger.warning(
+                        "MediaStore stream %r timed out after %.1fs with no producer activity",
+                        media_id,
+                        idle_timeout_sec,
+                    )
+                    return
 
     def get_meta(self, media_id: str) -> MediaMeta | None:
         entry = self._entries.get(media_id)
@@ -240,9 +285,7 @@ class MediaStore:
         """Cancel all items on ``channel`` (or all channels when ``None``/``""``/``"*"``)."""
         cancel_all = channel is None or channel.strip() in ("", "*")
         target = "" if cancel_all else channel.strip()
-        ids = [
-            mid for mid, entry in self._entries.items() if cancel_all or entry.channel == target
-        ]
+        ids = [mid for mid, entry in self._entries.items() if cancel_all or entry.channel == target]
         for mid in ids:
             self.cancel(mid)
         return len(ids)

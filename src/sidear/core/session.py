@@ -295,9 +295,11 @@ class SessionContext:
             )
 
         elif event.type == EventType.STATE_PATCH:
-            namespace = str(payload["namespace"])
+            raw_ns = payload["namespace"]
+            namespace = "" if raw_ns is None else str(raw_ns).strip()
             if not namespace:
                 raise ValueError("namespace must be non-empty")
+            payload["namespace"] = namespace
             data = payload.get("data")
             if (
                 str(payload.get("op", "replace")) == "merge"
@@ -484,10 +486,13 @@ class SessionContext:
         op: Literal["replace", "merge"] = "replace",
         source: str = "plugin",
     ) -> Event:
+        ns = namespace.strip()
+        if not ns:
+            raise ValueError("namespace must be non-empty")
         return await self.emit(
             EventType.STATE_PATCH,
             source=source,
-            payload={"namespace": namespace, "op": op, "data": data},
+            payload={"namespace": ns, "op": op, "data": data},
         )
 
     async def emit_card(

@@ -164,7 +164,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
 
     ctx = SessionContext("design-review")
 
-    # Emit segments including out-of-order t_start, merged alias, >=1h timestamp, and a live delta
+    # Emit segments including out-of-order t_session, merged alias, >=1h timestamp, and a live delta
     await ctx.emit_transcript(
         seg_id="seg_2",
         track="sys",
@@ -172,6 +172,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
         text="Agreed, keep it strictly opt-in.",
         t_start=75.4,
         t_end=79.0,
+        t_session=75.4,
         final=True,
     )
     await ctx.emit_transcript(
@@ -181,6 +182,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
         text="Welcome to the design review.",
         t_start=5.0,
         t_end=8.0,
+        t_session=5.0,
         final=True,
     )
     await ctx.emit_transcript(
@@ -190,6 +192,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
         text="Closing wrap-up after one hour.",
         t_start=3661.0,
         t_end=3665.0,
+        t_session=3661.0,
         final=True,
     )
     await ctx.emit_transcript(
@@ -199,6 +202,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
         text="Let's verify memory-only defaults.",
         t_start=12.0,
         t_end=15.0,
+        t_session=12.0,
         final=True,
     )
     await ctx.emit_transcript(
@@ -208,6 +212,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
         text="unfinished live delta",
         t_start=90.0,
         t_end=91.0,
+        t_session=90.0,
         final=False,
     )
 
@@ -295,7 +300,7 @@ async def test_render_markdown_full_session_and_purity() -> None:
     assert "- **[voice]** (`inp_voice`): Is archiving enabled by default? *(target: `llm`)*" in md
     assert "- **[text]** (`inp_text`): List decisions" in md
 
-    # Chronological Transcript: finalized only, sorted by t_start, resolved canonical display names
+    # Chronological Transcript: finalized only, sorted by t_session, canonical display names
     assert "## Transcript" in md
     line_1 = "- [00:05] **Alice Chen**: Welcome to the design review."
     line_2 = "- [00:12] **Bob**: Let's verify memory-only defaults."
@@ -378,3 +383,50 @@ async def test_export_http_endpoint_md_json_404_and_422(tmp_path: Path) -> None:
         assert resp_422.status_code == 422
 
     await manager.close_all()
+
+
+async def test_render_markdown_sorts_by_t_session_multi_track_and_t_start_fallback() -> None:
+    ctx = SessionContext("multi-track-order")
+    await ctx.update_speaker("sys:spk_1", name="Remote")
+    await ctx.update_speaker("mic:spk_1", name="Local")
+
+    # sys speaks 30m in; mic unmutes late (per-track t_start=0.0 vs session t_session=1805.0)
+    await ctx.emit_transcript(
+        seg_id="sys_30m",
+        track="sys",
+        speaker_id="spk_1",
+        text="Let us review the Q4 numbers.",
+        t_start=1800.0,
+        t_end=1804.0,
+        t_session=1800.0,
+        final=True,
+    )
+    await ctx.emit_transcript(
+        seg_id="mic_late",
+        track="mic",
+        speaker_id="spk_1",
+        text="Sounds good, sharing screen now.",
+        t_start=0.0,
+        t_end=3.0,
+        t_session=1805.0,
+        final=True,
+    )
+    # Segment missing t_session falls back cleanly to t_start
+    await ctx.emit_transcript(
+        seg_id="legacy_seg",
+        track="file",
+        speaker_id="spk_1",
+        text="Intro remark.",
+        t_start=42.0,
+        t_end=45.0,
+        final=True,
+    )
+    ctx._segments["legacy_seg"] = ctx._segments["legacy_seg"].model_copy(update={"t_session": None})
+
+    md = render_markdown(ctx)
+    line_legacy = "- [00:42] **file:spk_1**: Intro remark."
+    line_sys = "- [30:00] **Remote**: Let us review the Q4 numbers."
+    line_mic = "- [30:05] **Local**: Sounds good, sharing screen now."
+    assert line_legacy in md and line_sys in md and line_mic in md
+    assert md.index(line_legacy) < md.index(line_sys) < md.index(line_mic)
+    await ctx.close()

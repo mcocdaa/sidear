@@ -4,7 +4,6 @@ from sidear.processors.agent import (
     DEFAULT_AGENT_SYSTEM_PROMPT,
     AgentDriver,
     AgentProcessor,
-    AgyStreamDriver,
     CodexAppServerDriver,
     build_scrubbed_env,
 )
@@ -37,7 +36,6 @@ __all__ = [
     "DEFAULT_DEEPSEEK_BASE_URL",
     "AgentDriver",
     "AgentProcessor",
-    "AgyStreamDriver",
     "ClauseSplitter",
     "CodexAppServerDriver",
     "DeepSeekASRProcessor",

@@ -435,7 +435,11 @@ class DeepSeekASRProcessor(Processor):
             if resp.status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
                 logger.warning(
                     "DeepSeek ASR HTTP %d (trace=%s, attempt=%d/%d): %s",
-                    resp.status_code, trace_id, attempt + 1, attempts, err_msg,
+                    resp.status_code,
+                    trace_id,
+                    attempt + 1,
+                    attempts,
+                    err_msg,
                 )
                 await self._backoff_sleep(attempt, resp.headers.get("retry-after"))
                 continue

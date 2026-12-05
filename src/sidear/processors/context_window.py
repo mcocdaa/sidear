@@ -10,8 +10,12 @@ from sidear.core.models import TranscriptSegment, UserInput
 from sidear.core.session import SessionContext
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}|[\u4e00-\u9fff]{2,}")
-_BREAKOUT_RE = re.compile(r"<(/?(?:untrusted_transcript|trusted_user_query)\b)", re.IGNORECASE)
 _MAX_SNIPPET_CHARS = 800
+
+
+def sanitize_untrusted_text(text: str) -> str:
+    """Neutralize angle brackets so untrusted speech/state cannot break out of XML tags."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _extract_keywords(query_text: str) -> list[str]:
@@ -53,13 +57,14 @@ def _keyword_snippet(content: str, query_text: str, *, max_chars: int = _MAX_SNI
 def _format_segment_tag(ctx: SessionContext, seg: TranscriptSegment) -> str:
     prof = ctx.speakers.get(seg.speaker_id, resolve_alias=True)
     label = (f"{prof.name} ({prof.role})" if prof.role else prof.name) if prof else seg.speaker_id
+    collapsed_label = " ".join(label.replace("\r", " ").replace("\n", " ").split())
     speaker = (
-        label.replace("&", "&amp;")
+        collapsed_label.replace("&", "&amp;")
         .replace('"', "&quot;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
-    body = _BREAKOUT_RE.sub(r"&lt;\1", seg.text.strip())
+    body = sanitize_untrusted_text(seg.text.strip())
     if seg.t_session is not None:
         sec = max(0, int(seg.t_session))
         body = f"[{sec // 60:02d}:{sec % 60:02d}] {body}"
@@ -81,6 +86,8 @@ def build_context_messages(
     user_query: UserInput | None = None,
     summary_namespace: str = "summary",
     max_inline_doc_chars: int = 4000,
+    max_total_doc_chars: int = 12_000,
+    max_summary_chars: int = 3000,
     max_recent_chars: int = 2500,
 ) -> tuple[str, int]:
     """Build bounded 3-tier prompt context and return ``(formatted_context, latest_seq)``."""
@@ -89,31 +96,46 @@ def build_context_messages(
     # Tier 1: Static context documents (sorted prefix for provider KV/prompt-cache hits).
     if ctx.context_docs:
         doc_parts: list[str] = []
+        used_doc_chars = 0
+        total_budget = max(0, max_total_doc_chars)
         for name, content in sorted(ctx.context_docs.items()):
-            if len(content) <= max_inline_doc_chars:
+            if (
+                len(content) <= max_inline_doc_chars
+                and used_doc_chars + len(content) <= total_budget
+            ):
                 doc_parts.append(f"### {name}\n{content}")
+                used_doc_chars += len(content)
             else:
                 entry = f"- {name} ({len(content)} chars; omitted)"
                 if user_query is not None:
-                    snippet = _keyword_snippet(
-                        content,
-                        user_query.text,
-                        max_chars=min(_MAX_SNIPPET_CHARS, max(0, max_inline_doc_chars)),
+                    snippet_cap = min(
+                        _MAX_SNIPPET_CHARS,
+                        max(0, max_inline_doc_chars),
+                        max(0, total_budget - used_doc_chars),
                     )
-                    if snippet:
-                        entry += f"\n  Snippet: {snippet}"
+                    if snippet_cap > 0:
+                        snippet = _keyword_snippet(content, user_query.text, max_chars=snippet_cap)
+                        if snippet:
+                            entry += f"\n  Snippet: {snippet}"
+                            used_doc_chars += len(snippet)
                 doc_parts.append(entry)
         sections.append("[Context Documents]\n" + "\n\n".join(doc_parts))
 
-    # Tier 2: Rolling compressed state.
+    # Tier 2: Rolling compressed state (bounded + sanitized against second-order injection).
     summary = ctx.states.get(summary_namespace)
-    if summary_text := _serialize_summary(summary):
-        sections.append(f"[Rolling Summary]\n{summary_text}")
+    if max_summary_chars > 0 and (summary_text := _serialize_summary(summary)):
+        safe_summary = sanitize_untrusted_text(summary_text)
+        if len(safe_summary) > max_summary_chars:
+            safe_summary = safe_summary[: max(1, max_summary_chars - 1)].rstrip() + "…"
+        sections.append(f"[Rolling Summary]\n{safe_summary}")
 
     # Tier 3: Recent verbatim finalized transcript capped to max_recent_chars.
+    # Interactive user queries always get the recent verbatim window (even if a tiny filler
+    # segment arrived after summary["watermark_seq"]), unless since_seq is explicitly passed.
     effective_since = since_seq
     if (
         effective_since is None
+        and user_query is None
         and isinstance(summary, dict)
         and isinstance(summary.get("watermark_seq"), int)
         and not isinstance(summary.get("watermark_seq"), bool)
@@ -122,13 +144,6 @@ def build_context_messages(
         effective_since = summary["watermark_seq"]
 
     segments = ctx.get_segments(final_only=True, since_seq=effective_since)
-    if (
-        not segments
-        and since_seq is None
-        and user_query is not None
-        and effective_since is not None
-    ):
-        segments = ctx.get_segments(final_only=True)
 
     latest_seq = max((seg.seq for seg in segments), default=effective_since or 0)
     if segments and max_recent_chars > 0:
@@ -159,4 +174,4 @@ def build_context_messages(
     return "\n\n".join(sections), latest_seq
 
 
-__all__ = ["build_context_messages"]
+__all__ = ["build_context_messages", "sanitize_untrusted_text"]

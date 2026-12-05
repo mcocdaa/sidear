@@ -272,10 +272,7 @@ async def test_runtime_forbids_mutation_after_start_and_enforces_stop_order() ->
 
     sink = _OrderSink()
     rt = (
-        SidearRuntime(ctx)
-        .add_source(_LoopSource())
-        .add_processor(_OrderProcessor())
-        .add_sink(sink)
+        SidearRuntime(ctx).add_source(_LoopSource()).add_processor(_OrderProcessor()).add_sink(sink)
     )
     await rt.start()
     await asyncio.sleep(0.02)
@@ -1489,6 +1486,7 @@ async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_excepti
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
             async def _trigger_shutdown() -> None:
                 await asyncio.sleep(0.08)
                 # Wake SSE strictly via signal_shutdown (bus still open!)
@@ -1510,6 +1508,7 @@ async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_excepti
         app2 = create_app(ctx2, sse_heartbeat_sec=0.03)
         transport2 = httpx.ASGITransport(app=app2)
         async with httpx.AsyncClient(transport=transport2, base_url="http://test") as client2:
+
             async def _close_and_shutdown() -> None:
                 await asyncio.sleep(0.05)
                 await ctx2.close()
@@ -2412,8 +2411,7 @@ async def test_runtime_start_order_live_attach_detach_cooperative_stop_and_no_re
     assert coop.cancelled is False
     assert w_media.cancelled is True
     assert any(
-        ev.type == EventType.AUDIO_EOS and ev.payload["track"] == "coop"
-        for ev in ctx.bus.history()
+        ev.type == EventType.AUDIO_EOS and ev.payload["track"] == "coop" for ev in ctx.bus.history()
     )
     # Detached plugins were NOT double-stopped during rt.stop() (p1 + p2 = 2 stops total)
     assert lifecycle.count("proc.stop") == 2
@@ -2423,3 +2421,169 @@ async def test_runtime_start_order_live_attach_detach_cooperative_stop_and_no_re
     # Restarting a closed runtime is forbidden
     with pytest.raises(RuntimeError, match="closed"):
         await rt.start()
+
+
+async def test_media_store_byte_cap_and_stream_idle_timeout() -> None:
+    store = MediaStore(max_items=4, max_bytes_per_item=10)
+    with pytest.raises(ValueError, match="max_bytes_per_item"):
+        MediaStore(max_bytes_per_item=0)
+
+    # Oversized one-shot put fails cleanly and leaves no dangling entry
+    with pytest.raises(ValueError, match="max_bytes_per_item"):
+        store.put("too-big", b"0123456789X", mime="audio/pcm")
+    assert store.has("too-big") is False
+
+    # Streaming write rejects chunk pushing total over cap without mutating existing data
+    writer = store.open_stream("capped", mime="audio/pcm", sample_rate=16_000)
+    writer.write(b"12345")
+    with pytest.raises(ValueError, match="max_bytes_per_item"):
+        writer.write(b"67890X")
+    writer.write(b"67890")
+    writer.finish()
+    assert b"".join([c async for c in store.stream("capped")]) == b"1234567890"
+
+    # Forgotten/crashed producer never hangs readers past idle_timeout_sec
+    hung = store.open_stream("hung", mime="audio/pcm")
+    hung.write(b"hi")
+    t0 = time.monotonic()
+    chunks = [c async for c in store.stream("hung", idle_timeout_sec=0.04)]
+    elapsed = time.monotonic() - t0
+    assert chunks == [b"hi"]
+    assert elapsed < 0.5
+    with pytest.raises(ValueError, match="idle_timeout_sec"):
+        _ = [c async for c in store.stream("capped", idle_timeout_sec=0.0)]
+    store.close()
+
+
+async def test_server_media_ws_shutdown_sample_rate_role_1008_and_header_sanitization(
+    tmp_path: Path,
+) -> None:
+    from sidear.server import signal_shutdown
+
+    manager = SessionManager()
+    ctx = manager.create("srv-fix")
+
+    # 1. ?sample_rate= on audio_ingest_ws, accept()-before-close(1008), and live WS shutdown (1001)
+    app_ws = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+    with TestClient(app_ws) as client:
+        with client.websocket_connect("/ws/sessions/srv-fix/audio/mic?sample_rate=48000") as ws:
+            ws.send_bytes(b"\x01\x00" * 160)
+        assert ctx.audio.track_sample_rate("mic") == 48_000
+
+        with (
+            pytest.raises(WebSocketDisconnect) as bad_role,
+            client.websocket_connect("/ws/sessions/srv-fix/audio/ptt?role=bogus") as ws_bad,
+        ):
+            ws_bad.receive_text()
+        assert bad_role.value.code == 1008
+
+        # Active connected /events and /audio WS exit immediately with 1001 on signal_shutdown
+        with client.websocket_connect(
+            f"/ws/sessions/srv-fix/events?since_seq={ctx.bus.last_seq}"
+        ) as ws_ev:
+            client.portal.call(signal_shutdown, app_ws)
+            with pytest.raises(WebSocketDisconnect) as ev_shut:
+                ws_ev.receive_text()
+            assert ev_shut.value.code == 1001
+
+        with (
+            pytest.raises(WebSocketDisconnect) as aud_shut,
+            client.websocket_connect("/ws/sessions/srv-fix/audio/mic") as ws_aud,
+        ):
+            ws_aud.receive_text()
+        assert aud_shut.value.code == 1001
+
+    # Also verify reusing ONE app across two TestClient loops + shutdown mid-stream works cleanly
+    app_ws_audio = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+    with (
+        TestClient(app_ws_audio) as client,
+        client.websocket_connect("/ws/sessions/srv-fix/audio/mic2") as ws_first_loop,
+    ):
+        ws_first_loop.send_bytes(b"\x01\x00" * 40)
+    with (
+        TestClient(app_ws_audio) as client,
+        client.websocket_connect("/ws/sessions/srv-fix/audio/mic2") as ws_live_aud,
+    ):
+        ws_live_aud.send_bytes(b"\x02\x00" * 80)
+        client.portal.call(signal_shutdown, app_ws_audio)
+        with pytest.raises(WebSocketDisconnect) as aud_mid:
+            ws_live_aud.receive_text()
+        assert aud_mid.value.code == 1001
+
+    # 2. X-Sidear-Channel CRLF sanitization + 404 on cancelled meta + clean shutdown on live stream
+    app_http = create_app(manager, web_dist_dir=tmp_path / "no_dist")
+    ctx.media.put("crlf-m", b"abc", mime="audio/pcm", channel="reply\r\nX-Injected: bad")
+    w_live = ctx.media.open_stream("live-m", mime="audio/pcm", channel="reply")
+    w_live.write(b"part1")
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _l, info: loop_errors.append(info))
+    try:
+        transport = httpx.ASGITransport(app=app_http)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as aclient:
+            resp = await aclient.get("/api/sessions/srv-fix/media/crlf-m")
+            assert resp.status_code == 200
+            assert "\r" not in resp.headers["x-sidear-channel"]
+            assert "\n" not in resp.headers["x-sidear-channel"]
+            assert "x-injected" not in resp.headers
+
+            # Pre-cancelled entry returns 404 instead of empty 200
+            w_cancelled = ctx.media.open_stream("dead-m", mime="audio/pcm")
+            w_cancelled._entry.cancelled = True
+            assert (await aclient.get("/api/sessions/srv-fix/media/dead-m")).status_code == 404
+
+            # Active unfinished media stream exits promptly on signal_shutdown(app)
+            async def _trigger_shutdown() -> None:
+                await asyncio.sleep(0.05)
+                signal_shutdown(app_http)
+
+            driver = asyncio.create_task(_trigger_shutdown())
+            sresp = await asyncio.wait_for(
+                aclient.get("/api/sessions/srv-fix/media/live-m"),
+                timeout=2.0,
+            )
+            await driver
+            assert sresp.status_code == 200
+            assert sresp.content == b"part1"
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        await manager.close_all()
+
+
+async def test_session_and_mcp_reject_blank_namespace_and_empty_media_play() -> None:
+    from sidear.mcp_bridge import McpBridge
+
+    manager = SessionManager()
+    ctx = manager.create("ns-guard")
+    bridge = McpBridge(manager, default_session_id="ns-guard")
+    try:
+        seq0 = ctx.bus.last_seq
+        with pytest.raises(ValueError, match="namespace"):
+            await ctx.patch_state("   ", {"x": 1})
+        with pytest.raises(ValueError, match="namespace"):
+            await ctx.emit(
+                EventType.STATE_PATCH, source="test", payload={"namespace": "  ", "data": 1}
+            )
+        assert ctx.bus.last_seq == seq0
+
+        with pytest.raises(Exception) as ns_exc:
+            await bridge.mcp.call_tool(
+                "session_patch_state", {"namespace": "   ", "data": {"a": 1}}
+            )
+        assert isinstance(ns_exc.value.__cause__, ValueError)
+        assert "namespace" in str(ns_exc.value.__cause__)
+
+        for bad_args in ({"action": "play"}, {"action": "play", "text": "   ", "media_id": "  "}):
+            with pytest.raises(Exception) as media_exc:
+                await bridge.mcp.call_tool("session_emit_media", bad_args)
+            assert isinstance(media_exc.value.__cause__, ValueError)
+            assert "requires non-empty text or media_id" in str(media_exc.value.__cause__)
+        assert ctx.bus.last_seq == seq0
+    finally:
+        await manager.close_all()

@@ -24,7 +24,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
   - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `SessionContext.update_speaker()` -> `speaker.updated`, with unified 8-color `SPEAKER_PALETTE`. Finalized segments drop late `transcript.delta` at the kernel boundary (no `seq` commit, log append, or broadcast).
   - `SidearRuntime` starts processors/sinks before wiring subscriptions, supports live `attach_*` / `detach_*` / `list_plugins()`, and shuts down cleanly in strict order: sources -> `flush_all()` -> `bus.drain()` -> `bus.stop()` -> processors/sinks -> `media.close()` & `audio.close()`.
 - **Single-mechanism CLI**:
-  - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--replay WAV` for live Web UI + `/mcp` replay, plus opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex|agy`, `--agent-prompt TEXT_OR_FILE`; memory-only and zero-LLM/Agent by default).
+  - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--replay WAV` for live Web UI + `/mcp` replay, plus opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex` with hermetic isolated `CODEX_HOME`, `--agent-prompt TEXT_OR_FILE` supporting `@path/to/file`, and repeatable `--plugin SPEC`; memory-only and zero-LLM/Agent by default). Other external MCP clients such as `agy` connect manually to `/mcp` or `sidear mcp`.
   - `sidear replay <wav>`: pure local CLI replay (`FileReplaySource -> Core -> ASR -> CliSubtitleSink`, no HTTP server).
   - `sidear mcp`: pure `stdio` MCP server for CLI agents (`agy` / `codex`). For Streamable HTTP `/mcp`, use `sidear serve`.
 
@@ -34,14 +34,14 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 - `design/v1-foundation.md` — v1 foundation blueprint: 8×7 building-block matrix, L0→L3 roadmap, invariants, verified platform constraints & day-1 checks
 - `src/sidear/core/` — 9 canonical `EventType`s (`TrackRole`, `UserInput`, `MediaOut`), `AudioRingBuffer`, `MediaStore`, `EventBus` + `GateRunner`, `SessionContext` + `SpeakerRegistry` + `SessionManager`, ABCs + `SidearRuntime`
 - `src/sidear/sources/` — `FileReplaySource`, persistent WebSocket PCM ingest with `?role=` & JSON `eos` (`ws_ingest.py`)
-- `src/sidear/processors/` — `Processor` plugins: ASR (`DeepSeekASRProcessor`, `MockASRProcessor` with `TrackRole.QUERY` privacy), L2 3-tier bounded context (`context_window.py`), fast-track `LLMProcessor` + `notes`/`qa`/`secretary` presets (`llm.py`), streaming `TTSBackend` (`OpenAICompatTTSBackend`, `MockTTSBackend`, `ClauseSplitter`, `TTSProcessor` in `tts.py`), and read-only sandboxed slow-track `AgentProcessor` (`CodexAppServerDriver`, `AgyStreamDriver` in `agent.py`)
+- `src/sidear/processors/` — `Processor` plugins: ASR (`DeepSeekASRProcessor`, `MockASRProcessor` with `TrackRole.QUERY` privacy), L2 3-tier bounded context (`context_window.py`), fast-track `LLMProcessor` + `notes`/`qa`/`secretary` presets (`llm.py`), streaming `TTSBackend` (`OpenAICompatTTSBackend`, `MockTTSBackend`, `ClauseSplitter`, `TTSProcessor` in `tts.py`), and read-only sandboxed slow-track `AgentProcessor` (`CodexAppServerDriver` with hermetic ephemeral `CODEX_HOME` in `agent.py`)
 - `src/sidear/sinks/` — `Sink` plugins (`CliSubtitleSink`, opt-in `JsonlArchiveSink` + pure `render_markdown` in `archive.py`)
 - `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, inputs, state, context, cards, streaming media, `GET /api/sessions/{id}/export?format=md|json`)
 - `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`, 9 session tools)
-- `src/sidear/cli.py` — single-mechanism CLI (`sidear serve [--replay WAV] [--archive DIR] [--llm PRESET] [--tts MODE] [--agent codex|agy] [--agent-prompt ...]`, `sidear replay <wav>`, `sidear mcp`)
-- `sidear-io/` — thin unified Rust native Audio I/O sidecar (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` + Windows WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT, `<25ms` interruptible `media.out` playback, crash-safe volume ducking)
-- `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, Ask AI `user.input`, preemptible `media.out` muted by default)
-- `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`)
+- `src/sidear/cli.py` — single-mechanism CLI (`ServeConfig`, `sidear serve [--replay WAV] [--archive DIR] [--llm PRESET] [--tts MODE] [--agent codex] [--agent-prompt ...] [--plugin SPEC]`, `sidear replay <wav>`, `sidear mcp`)
+- `sidear-io/` — thin unified Rust native Audio I/O sidecar (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with half-duplex anti-loop gate + Windows WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT defaulting to `F9` on Windows / `Enter` on Linux, `<25ms` interruptible `media.out` playback, crash-safe volume ducking)
+- `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, Ask AI `user.input`, streaming Web Audio PCM + container `media.out` playback muted by default, 1-click Export Markdown)
+- `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`, `test_contracts.py`)
 
 ## Commands
 
@@ -50,10 +50,12 @@ uv sync --frozen                 # sync .venv without mutating uv.lock
 uv run --frozen sidear serve     # HTTP/WS/SSE/Web Sink + /mcp (add --replay WAV for Web UI replay)
 uv run --frozen sidear replay <wav> --asr mock --fast  # pure local CLI replay (no HTTP server)
 uv run --frozen sidear mcp       # pure stdio MCP server (use `sidear serve` for /mcp)
-uv run --frozen pytest           # run offline tests
 uv run --frozen ruff check .     # lint
-cd web && npm run typecheck && npm test && npm run build
-cd sidear-io && cargo test && cargo clippy --all-targets -- -D warnings
+uv run --frozen ruff format --check src tests  # formatting check
+uv run --frozen ty check src     # static typecheck
+uv run --frozen pytest           # run offline tests
+cd web && npm run lint && npm run typecheck && npm test && npm run build
+cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ## Security & Hygiene
