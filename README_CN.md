@@ -124,6 +124,13 @@ uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
 
 # 3. 纯 stdio Live MCP 服务（供 agy / codex 接入；Streamable HTTP /mcp 请使用 sidear serve）
 uv run --frozen sidear mcp
+
+# 4. 直连运行中 `sidear serve` 的薄 HTTP 客户端 CLI（零 MCP 配置，任意 Agent 单会话按需调用）
+sidear read                                # 增量读转写（首行输出 next="--since-seq N"）
+sidear read --since-seq 42                 # 仅拉取 seq > 42 的新片段
+sidear read --what md                      # 获取完整 Markdown 导出
+sidear speaker sys:spk_1 --name 候选人     # 回溯重命名说话人
+sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（body 传 '-' 从 stdin 读）
 ```
 
 | 命令 | 职责 | 选项 |
@@ -131,6 +138,9 @@ uv run --frozen sidear mcp
 | `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`）、Markdown、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--json] [--server URL] [--session ID]` |
+| `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
+| `sidear speaker <id>` | 重命名、设置角色/颜色或合并/解并说话人 | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--json] [--server URL] [--session ID]` |
 
 若需要前端热更新开发（`http://localhost:5173`，自动将 `/api` 和 `/ws` 代理至 `127.0.0.1:8765`）：
 

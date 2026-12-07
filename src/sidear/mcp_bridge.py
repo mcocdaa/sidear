@@ -66,27 +66,13 @@ class McpBridge:
         ) -> dict[str, Any]:
             """Read recent transcript segments from a live Sidear session."""
             ctx = self._get_session(session_id)
-            segments = ctx.get_segments(
+            return ctx.transcript_payload(
                 final_only=final_only,
                 limit=limit,
                 speaker_id=speaker_id,
-                resolve_speakers=True,
                 since_seq=since_seq,
                 query=query,
             )
-            enriched: list[dict[str, Any]] = []
-            for seg in segments:
-                row = seg.model_dump()
-                profile = ctx.speakers.get(seg.speaker_id, resolve_alias=True)
-                row["speaker_name"] = profile.name if profile is not None else seg.speaker_id
-                row["speaker_role"] = profile.role if profile is not None else None
-                enriched.append(row)
-            return {
-                "session_id": ctx.session_id,
-                "last_seq": ctx.bus.last_seq,
-                "count": len(enriched),
-                "segments": enriched,
-            }
 
         @self.mcp.tool()
         async def session_get_speakers(

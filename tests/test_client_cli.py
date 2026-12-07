@@ -1,0 +1,220 @@
+"""Tests for GET /api/sessions/{id}/transcript and thin client CLI (`read`/`card`/`speaker`)."""
+
+from __future__ import annotations
+
+import io
+import json
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from sidear.cli import main as cli_main
+from sidear.client import (
+    SidearClient,
+    default_server_url,
+    format_transcript,
+    normalize_server_url,
+)
+from sidear.core import SessionManager
+from sidear.server import create_app
+
+
+async def _seed_session(sessions: SessionManager) -> tuple[str, int, int]:
+    ctx = sessions.create("default")
+    ev1 = await ctx.emit_transcript(
+        track="sys",
+        seg_id="s1",
+        speaker_id="spk_1",
+        text="We trained with FSDP and activation checkpointing.",
+        t_start=0.0,
+        t_end=3.2,
+        final=True,
+    )
+    ev2 = await ctx.emit_transcript(
+        track="mic",
+        seg_id="s2",
+        speaker_id="spk_1",
+        text="How did you overlap all-gather with compute?",
+        t_start=4.0,
+        t_end=6.5,
+        final=True,
+    )
+    await ctx.emit_transcript(
+        track="sys",
+        seg_id="s3",
+        speaker_id="spk_1",
+        text="Draft live caption...",
+        t_start=7.0,
+        t_end=8.0,
+        final=False,
+    )
+    await ctx.update_speaker("sys:spk_1", name="Candidate", role="interviewee")
+    await ctx.patch_state("notes", {"bullets": ["Used FSDP"]}, op="replace")
+    await ctx.emit_user_input(text="Ask about communication overlap", modality="text")
+    return ctx.session_id, ev1.seq, ev2.seq
+
+
+@pytest.mark.asyncio
+async def test_http_transcript_endpoint_and_client_queries() -> None:
+    sessions = SessionManager()
+    sid, seq1, seq2 = await _seed_session(sessions)
+    app = create_app(sessions)
+
+    with TestClient(app) as tc:
+        r_all = tc.get(f"/api/sessions/{sid}/transcript")
+        assert r_all.status_code == 200
+        body = r_all.json()
+        assert body["session_id"] == sid
+        assert body["count"] == 2  # excludes non-final s3 by default
+        assert body["segments"][0]["speaker_name"] == "Candidate"
+        assert body["segments"][0]["speaker_role"] == "interviewee"
+
+        r_inc = tc.get(f"/api/sessions/{sid}/transcript", params={"since_seq": seq1})
+        assert r_inc.status_code == 200
+        assert [s["seg_id"] for s in r_inc.json()["segments"]] == ["s2"]
+
+        r_delta = tc.get(f"/api/sessions/{sid}/transcript", params={"final_only": "false"})
+        assert [s["seg_id"] for s in r_delta.json()["segments"]] == ["s1", "s2", "s3"]
+
+        r_query = tc.get(f"/api/sessions/{sid}/transcript", params={"query": "all-gather"})
+        assert [s["seg_id"] for s in r_query.json()["segments"]] == ["s2"]
+
+        r_spk = tc.get(f"/api/sessions/{sid}/transcript", params={"speaker_id": "sys:spk_1"})
+        assert [s["seg_id"] for s in r_spk.json()["segments"]] == ["s1"]
+
+        r_missing = tc.get("/api/sessions/nonexistent/transcript")
+        assert r_missing.status_code == 404
+
+    client = SidearClient("http://127.0.0.1:8765", transport=httpx.ASGITransport(app=app))
+    assert await client.list_sessions() == ["default"]
+    data = await client.get_transcript("default", since_seq=seq1)
+    assert data["count"] == 1
+    assert data["segments"][0]["seq"] == seq2
+    rendered = format_transcript(data)
+    assert f"last_seq={data['last_seq']}" in rendered
+    assert 'next="--since-seq ' in rendered
+    assert "all-gather" in rendered
+
+    md = await client.export_markdown("default")
+    assert "Candidate" in md
+    assert "FSDP" in md
+
+    with pytest.raises(RuntimeError, match="active sessions: default"):
+        await client.get_transcript("missing")
+
+
+@pytest.mark.asyncio
+async def test_client_card_and_speaker_mutations() -> None:
+    sessions = SessionManager()
+    await _seed_session(sessions)
+    app = create_app(sessions)
+    client = SidearClient("http://127.0.0.1:8765", transport=httpx.ASGITransport(app=app))
+
+    created = await client.emit_card(
+        "default",
+        title="Follow-up",
+        body="Ask about Ring AllReduce vs ReduceScatter memory peak.",
+        card_id="c1",
+    )
+    assert created["card"]["card_id"] == "c1"
+
+    updated = await client.emit_card(
+        "default",
+        title="Follow-up (updated)",
+        body="Updated body",
+        card_id="c1",
+    )
+    assert updated["card"]["title"] == "Follow-up (updated)"
+
+    spk = await client.update_speaker("default", "mic:spk_1", name="Interviewer", role="host")
+    assert spk["speaker"]["name"] == "Interviewer"
+    assert spk["speaker"]["role"] == "host"
+
+    cleared = await client.update_speaker("default", "mic:spk_1", role="")
+    assert cleared["speaker"]["role"] is None
+
+    with pytest.raises(ValueError, match="at least one field"):
+        await client.update_speaker("default", "mic:spk_1")
+
+
+@pytest.mark.asyncio
+async def test_client_unreachable_and_url_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    client = SidearClient("ws://127.0.0.1:8765/", transport=httpx.MockTransport(_fail))
+    assert client.base_url == "http://127.0.0.1:8765"
+    with pytest.raises(RuntimeError, match="Start it with: sidear serve"):
+        await client.list_sessions()
+
+    assert normalize_server_url("127.0.0.1:9000/") == "http://127.0.0.1:9000"
+    assert normalize_server_url("wss://example.com/") == "https://example.com"
+    with pytest.raises(ValueError):
+        normalize_server_url("   ")
+
+    monkeypatch.delenv("SIDEAR_SERVER", raising=False)
+    monkeypatch.setenv("SIDEAR_HOST", "0.0.0.0")
+    monkeypatch.setenv("SIDEAR_PORT", "9123")
+    assert default_server_url() == "http://127.0.0.1:9123"
+
+
+def test_cli_read_card_speaker_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncio
+
+    sessions = SessionManager()
+    _, seq1, _ = asyncio.run(_seed_session(sessions))
+    app = create_app(sessions)
+    orig_init = SidearClient.__init__
+
+    def _patched_init(
+        self: SidearClient,
+        server_url: str = "http://127.0.0.1:8765",
+        *,
+        timeout: float = 10.0,
+        transport: Any = None,
+    ) -> None:
+        orig_init(self, server_url, timeout=timeout, transport=httpx.ASGITransport(app=app))
+
+    monkeypatch.setattr(SidearClient, "__init__", _patched_init)
+
+    assert cli_main(["read", "--since-seq", str(seq1)], load_env=False) == 0
+    out = capsys.readouterr().out
+    assert "all-gather" in out
+    assert "FSDP" not in out
+
+    assert cli_main(["read", "--what", "speakers"], load_env=False) == 0
+    assert "Candidate" in capsys.readouterr().out
+
+    assert cli_main(["read", "--what", "state"], load_env=False) == 0
+    assert "Used FSDP" in capsys.readouterr().out
+
+    assert cli_main(["read", "--what", "inputs"], load_env=False) == 0
+    assert "Ask about communication overlap" in capsys.readouterr().out
+
+    assert cli_main(["read", "--what", "md"], load_env=False) == 0
+    assert "# Sidear Session" in capsys.readouterr().out
+
+    assert cli_main(["read", "--what", "sessions", "--json"], load_env=False) == 0
+    assert json.loads(capsys.readouterr().out) == {"sessions": ["default"]}
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("Ask about gradient bucketing.\n"))
+    assert cli_main(["card", "Probe", "-", "--id", "c9"], load_env=False) == 0
+    assert "card_id=c9" in capsys.readouterr().out
+
+    assert cli_main(["card", " ", "body"], load_env=False) == 1
+    assert "non-empty" in capsys.readouterr().err
+
+    assert (
+        cli_main(
+            ["speaker", "mic:spk_1", "--name", "Host", "--role", "interviewer"], load_env=False
+        )
+        == 0
+    )
+    assert "name='Host'" in capsys.readouterr().out
+
+    assert cli_main(["speaker", "mic:spk_1"], load_env=False) == 1
+    assert "at least one field" in capsys.readouterr().err

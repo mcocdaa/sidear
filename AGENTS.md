@@ -27,6 +27,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
   - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--replay WAV` for live Web UI + `/mcp` replay, plus opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex` with hermetic isolated `CODEX_HOME`, `--agent-prompt TEXT_OR_FILE` supporting `@path/to/file`, and repeatable `--plugin SPEC`; memory-only and zero-LLM/Agent by default). Other external MCP clients such as `agy` connect manually to `/mcp` or `sidear mcp`.
   - `sidear replay <wav>`: pure local CLI replay (`FileReplaySource -> Core -> ASR -> CliSubtitleSink`, no HTTP server).
   - `sidear mcp`: pure `stdio` MCP server for CLI agents (`agy` / `codex`). For Streamable HTTP `/mcp`, use `sidear serve`.
+  - `sidear read` / `sidear card` / `sidear speaker`: thin HTTP client commands (`src/sidear/client.py`) against a running `sidear serve` (`--server` / `--session` / `--json`, zero MCP config, per-session opt-in for any agent).
 
 ## Layout
 
@@ -36,9 +37,10 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 - `src/sidear/sources/` — `FileReplaySource`, persistent WebSocket PCM ingest with `?role=` & JSON `eos` (`ws_ingest.py`)
 - `src/sidear/processors/` — `Processor` plugins: ASR (`DeepSeekASRProcessor`, `MockASRProcessor` with `TrackRole.QUERY` privacy), L2 3-tier bounded context (`context_window.py`), fast-track `LLMProcessor` + `notes`/`qa`/`secretary` presets (`llm.py`), streaming `TTSBackend` (`OpenAICompatTTSBackend`, `MockTTSBackend`, `ClauseSplitter`, `TTSProcessor` in `tts.py`), and read-only sandboxed slow-track `AgentProcessor` (`CodexAppServerDriver` with hermetic ephemeral `CODEX_HOME` in `agent.py`)
 - `src/sidear/sinks/` — `Sink` plugins (`CliSubtitleSink`, opt-in `JsonlArchiveSink` + pure `render_markdown` in `archive.py`)
-- `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, inputs, state, context, cards, streaming media, `GET /api/sessions/{id}/export?format=md|json`)
+- `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, `/transcript`, `/inputs`, `/state`, `/context`, `/cards`, streaming media, `GET /api/sessions/{id}/export?format=md|json`)
+- `src/sidear/client.py` — thin async HTTP client & text/JSON renderers backing `sidear read`, `sidear card`, and `sidear speaker`
 - `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`, 9 session tools)
-- `src/sidear/cli.py` — single-mechanism CLI (`ServeConfig`, `sidear serve [--replay WAV] [--archive DIR] [--llm PRESET] [--tts MODE] [--agent codex] [--agent-prompt ...] [--plugin SPEC]`, `sidear replay <wav>`, `sidear mcp`)
+- `src/sidear/cli.py` — single-mechanism CLI (`ServeConfig`, `sidear serve`, `sidear replay`, `sidear mcp`, `sidear read`, `sidear card`, `sidear speaker`)
 - `sidear-io/` — thin unified Rust native Audio I/O sidecar (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with half-duplex anti-loop gate + Windows WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT defaulting to `F9` on Windows / `Enter` on Linux, `<25ms` interruptible `media.out` playback, crash-safe volume ducking)
 - `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, Ask AI `user.input`, streaming Web Audio PCM + container `media.out` playback muted by default, 1-click Export Markdown)
 - `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`, `test_contracts.py`)

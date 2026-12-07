@@ -233,6 +233,38 @@ class SessionContext:
             return result[-limit:] if limit > 0 else []
         return result
 
+    def transcript_payload(
+        self,
+        *,
+        final_only: bool = True,
+        limit: int | None = 50,
+        speaker_id: str | None = None,
+        since_seq: int | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Return speaker-enriched transcript segments and current bus cursor."""
+        segments = self.get_segments(
+            final_only=final_only,
+            limit=limit,
+            speaker_id=speaker_id,
+            resolve_speakers=True,
+            since_seq=since_seq,
+            query=query,
+        )
+        enriched: list[dict[str, Any]] = []
+        for seg in segments:
+            row = seg.model_dump()
+            profile = self.speakers.get(seg.speaker_id, resolve_alias=True)
+            row["speaker_name"] = profile.name if profile is not None else seg.speaker_id
+            row["speaker_role"] = profile.role if profile is not None else None
+            enriched.append(row)
+        return {
+            "session_id": self.session_id,
+            "last_seq": self.bus.last_seq,
+            "count": len(enriched),
+            "segments": enriched,
+        }
+
     def _apply_event(self, event: Event) -> bool:
         """Synchronously validate and project published events into SessionContext state.
 

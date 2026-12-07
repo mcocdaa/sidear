@@ -1,4 +1,4 @@
-"""Command-line entry point for Sidear (`sidear serve`, `sidear replay`, `sidear mcp`)."""
+"""Command-line entry point for Sidear (`serve`, `replay`, `mcp`, `read`, `card`, `speaker`)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import importlib.util
 import inspect
+import json
 import logging
 import os
 import re
@@ -23,6 +24,15 @@ import uvicorn
 from fastapi import FastAPI
 
 from sidear import __version__
+from sidear.client import (
+    SidearClient,
+    default_server_url,
+    default_session_id,
+    format_inputs,
+    format_speakers,
+    format_state,
+    format_transcript,
+)
 from sidear.core import SessionContext, SessionManager, SidearRuntime, Source
 from sidear.mcp_bridge import McpBridge
 from sidear.processors import (
@@ -713,6 +723,151 @@ async def _run_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected integer, got {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"Value must be >= 0, got {parsed}")
+    return parsed
+
+
+def _make_client(args: argparse.Namespace) -> tuple[SidearClient, str]:
+    server_url = args.server if args.server is not None else default_server_url()
+    session_id = args.session if args.session is not None else default_session_id()
+    return SidearClient(server_url), session_id
+
+
+async def _run_read(args: argparse.Namespace) -> int:
+    client, session_id = _make_client(args)
+    what: str = args.what
+    if what == "sessions":
+        sessions = await client.list_sessions()
+        if args.as_json:
+            print(json.dumps({"sessions": sessions}, ensure_ascii=False, indent=2))
+        else:
+            print("\n".join(sessions) if sessions else "No active sessions.")
+        return 0
+    if what == "transcript":
+        data = await client.get_transcript(
+            session_id,
+            final_only=not args.include_deltas,
+            limit=args.limit,
+            speaker_id=args.speaker,
+            since_seq=args.since_seq,
+            query=args.query,
+        )
+        if args.as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(format_transcript(data))
+        return 0
+    if what == "md":
+        markdown = await client.export_markdown(session_id)
+        if args.as_json:
+            print(
+                json.dumps(
+                    {"session_id": session_id, "markdown": markdown},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(markdown, end="" if markdown.endswith("\n") else "\n")
+        return 0
+
+    snapshot = await client.get_snapshot(session_id)
+    if what == "speakers":
+        speakers = snapshot.get("speakers", {})
+        if args.as_json:
+            print(
+                json.dumps(
+                    {"session_id": session_id, "speakers": speakers},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(format_speakers(session_id, speakers))
+        return 0
+    if what == "state":
+        states = snapshot.get("states", {})
+        if args.as_json:
+            print(
+                json.dumps(
+                    {"session_id": session_id, "states": states},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(format_state(session_id, states))
+        return 0
+    inputs = snapshot.get("inputs", [])
+    last_seq = int(snapshot.get("last_seq", 0))
+    if args.as_json:
+        print(
+            json.dumps(
+                {"session_id": session_id, "last_seq": last_seq, "inputs": inputs},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        print(format_inputs(session_id, last_seq, inputs))
+    return 0
+
+
+async def _run_card(args: argparse.Namespace) -> int:
+    title = args.title.strip()
+    raw_body = sys.stdin.read() if args.body == "-" else args.body
+    body = raw_body.strip()
+    if not title or not body:
+        raise ValueError("Card title and body must be non-empty.")
+    client, session_id = _make_client(args)
+    result = await client.emit_card(
+        session_id,
+        title=title,
+        body=body,
+        kind=args.kind,
+        plugin=args.plugin,
+        card_id=args.card_id,
+        ttl_sec=args.ttl_sec,
+        reply_to=args.reply_to,
+    )
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        card = result.get("card") or {}
+        event = result.get("event") or {}
+        print(f"card_id={card.get('card_id', '')} seq={event.get('seq', 0)} title={title!r}")
+    return 0
+
+
+async def _run_speaker(args: argparse.Namespace) -> int:
+    client, session_id = _make_client(args)
+    result = await client.update_speaker(
+        session_id,
+        args.speaker_id,
+        name=args.name,
+        role=args.role,
+        color=args.color,
+        merge_into=args.merge_into,
+    )
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        prof = result.get("speaker") or {}
+        event = result.get("event") or {}
+        role = prof.get("role") or "-"
+        print(
+            f"speaker_id={prof.get('speaker_id', args.speaker_id)} "
+            f"name={prof.get('name', '')!r} role={role} seq={event.get('seq', 0)}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sidear",
@@ -795,6 +950,78 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--asr", choices=["deepseek", "mock"], default=None)
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
+    p_read = sub.add_parser(
+        "read",
+        help="Read live transcript, Markdown, speakers, state, inputs, or sessions from a server.",
+    )
+    p_read.add_argument(
+        "--what",
+        choices=["transcript", "md", "speakers", "state", "inputs", "sessions"],
+        default="transcript",
+        help="Resource to read (default: transcript).",
+    )
+    p_read.add_argument(
+        "--since-seq",
+        type=_non_negative_int,
+        default=None,
+        help="Only return transcript segments with seq > N (use last_seq from previous read).",
+    )
+    p_read.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=50,
+        help="Max transcript segments to return (default: 50, max: 500).",
+    )
+    p_read.add_argument("--speaker", default=None, help="Filter transcript by speaker_id.")
+    p_read.add_argument("--query", default=None, help="Substring filter for transcript text.")
+    p_read.add_argument(
+        "--include-deltas",
+        action="store_true",
+        help="Include non-final live captions (default: finalized segments only).",
+    )
+
+    p_card = sub.add_parser(
+        "card",
+        help="Emit or upsert a companion card on a running Sidear server.",
+    )
+    p_card.add_argument("title", help="Card title.")
+    p_card.add_argument("body", help="Card body text, or '-' to read from stdin.")
+    p_card.add_argument("--kind", default="insight", help="Card kind (default: insight).")
+    p_card.add_argument("--id", dest="card_id", default=None, help="Optional card_id for upsert.")
+    p_card.add_argument("--plugin", default="cli", help="Plugin label (default: cli).")
+    p_card.add_argument("--ttl", dest="ttl_sec", type=float, default=None, help="Optional TTL sec.")
+    p_card.add_argument("--reply-to", default=None, help="Optional user.input input_id.")
+
+    p_speaker = sub.add_parser(
+        "speaker",
+        help="Rename, assign role/color, or merge/unmerge a speaker on a running server.",
+    )
+    p_speaker.add_argument("speaker_id", help="Speaker ID (e.g. sys:spk_1, mic:spk_1).")
+    p_speaker.add_argument("--name", default=None, help="Display name.")
+    p_speaker.add_argument("--role", default=None, help="Role label (pass '' to clear).")
+    p_speaker.add_argument("--color", default=None, help="Hex color override.")
+    p_speaker.add_argument(
+        "--merge-into", default=None, help="Target speaker_id to merge into (pass '' to unmerge)."
+    )
+
+    for p in (p_read, p_card, p_speaker):
+        p.add_argument(
+            "--server",
+            default=None,
+            help="Sidear server URL (default: $SIDEAR_SERVER or http://127.0.0.1:8765).",
+        )
+        p.add_argument(
+            "--session",
+            default=None,
+            help="Session ID (default: $SIDEAR_SESSION or default).",
+        )
+        p.add_argument(
+            "--json",
+            dest="as_json",
+            action="store_true",
+            help="Output structured JSON.",
+        )
+
     for p in (p_serve, p_replay):
         p.add_argument("--track", default="file", help="Audio track label (default: file).")
         p.add_argument("--chunk-ms", type=int, default=500, help="Replay chunk size in ms.")
@@ -810,7 +1037,14 @@ def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
     if load_env:
         load_dotenv()
     args = build_parser().parse_args(argv)
-    handlers = {"serve": _run_serve, "replay": _run_replay, "mcp": _run_mcp}
+    handlers = {
+        "serve": _run_serve,
+        "replay": _run_replay,
+        "mcp": _run_mcp,
+        "read": _run_read,
+        "card": _run_card,
+        "speaker": _run_speaker,
+    }
     try:
         return asyncio.run(handlers[args.command](args))
     except KeyboardInterrupt:

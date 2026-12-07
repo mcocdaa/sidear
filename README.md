@@ -124,6 +124,13 @@ uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
 
 # 3. Pure stdio Live MCP server for CLI agents (agy / codex); for Streamable HTTP /mcp, use `sidear serve`
 uv run --frozen sidear mcp
+
+# 4. Thin HTTP client CLI against a running `sidear serve` (zero MCP config; per-session opt-in for any agent)
+sidear read                                # incremental transcript (prints next="--since-seq N")
+sidear read --since-seq 42                 # fetch only new segments after seq 42
+sidear read --what md                      # full rendered Markdown export
+sidear speaker sys:spk_1 --name Candidate  # rename speaker retroactively
+sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (body '-' reads stdin)
 ```
 
 | Command | Role | Options |
@@ -131,6 +138,9 @@ uv run --frozen sidear mcp
 | `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear read` | Thin HTTP client reading live transcript (`--since-seq`), Markdown, speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--json] [--server URL] [--session ID]` |
+| `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
+| `sidear speaker <id>` | Rename, set role/color, or merge/unmerge a speaker on a running server | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--json] [--server URL] [--session ID]` |
 
 For frontend development with hot reload (`http://localhost:5173`, proxying `/api` and `/ws` to `127.0.0.1:8765`):
 

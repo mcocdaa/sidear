@@ -271,6 +271,23 @@ def create_app(
     async def get_snapshot(session_id: str) -> dict[str, Any]:
         return _require_session(session_id).snapshot()
 
+    @app.get("/api/sessions/{session_id}/transcript")
+    async def get_transcript(
+        session_id: str,
+        final_only: bool = Query(default=True),
+        limit: int = Query(default=50, ge=0, le=500),
+        speaker_id: str | None = Query(default=None),
+        since_seq: int | None = Query(default=None, ge=0),
+        query: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return _require_session(session_id).transcript_payload(
+            final_only=final_only,
+            limit=limit,
+            speaker_id=speaker_id,
+            since_seq=since_seq,
+            query=query,
+        )
+
     @app.get("/api/sessions/{session_id}/export", response_model=None)
     async def export_session(
         session_id: str,
