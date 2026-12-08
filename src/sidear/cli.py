@@ -1,4 +1,4 @@
-"""Command-line entry point for Sidear (`serve`, `replay`, `mcp`, `read`, `card`, `speaker`)."""
+"""CLI entry point for Sidear (`serve`, `replay`, `mcp`, `read`, `wait`, `card`, `speaker`)."""
 
 from __future__ import annotations
 
@@ -17,11 +17,8 @@ import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
-
-import uvicorn
-from fastapi import FastAPI
 
 from sidear import __version__
 from sidear.client import (
@@ -33,28 +30,20 @@ from sidear.client import (
     format_state,
     format_transcript,
 )
-from sidear.core import SessionContext, SessionManager, SidearRuntime, Source
-from sidear.mcp_bridge import McpBridge
-from sidear.processors import (
-    DEFAULT_AGENT_SYSTEM_PROMPT,
-    AgentDriver,
-    AgentProcessor,
-    CodexAppServerDriver,
-    DeepSeekASRProcessor,
-    MockASRProcessor,
-    MockTTSBackend,
-    OpenAICompatTTSBackend,
-    TTSBackend,
-    TTSProcessor,
-    make_notes_processor,
-    make_qa_processor,
-    make_secretary_processor,
-)
-from sidear.processors.llm import DEFAULT_LLM_BASE_URL
-from sidear.processors.tts import DEFAULT_TTS_BASE_URL
-from sidear.server import create_app, signal_shutdown
-from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
-from sidear.sources import FileReplaySource
+
+if TYPE_CHECKING:
+    import uvicorn
+    from fastapi import FastAPI
+
+    from sidear.core import SessionContext, SessionManager, SidearRuntime, Source
+    from sidear.processors import AgentDriver, TTSBackend
+    from sidear.sources import FileReplaySource
+
+    class _SidearUvicornServer(uvicorn.Server):
+        def __init__(self, config: uvicorn.Config, app: FastAPI) -> None: ...
+        def handle_exit(self, sig: int, frame: Any) -> None: ...
+        async def shutdown(self, sockets: list[Any] | None = None) -> None: ...
+
 
 logger = logging.getLogger(__name__)
 _LLM_PRESETS: tuple[str, ...] = ("notes", "qa", "secretary")
@@ -143,8 +132,17 @@ def load_dotenv(path: Path | None = None) -> int:
     return loaded
 
 
+def _has_xfyun_credentials() -> bool:
+    return all(
+        bool(os.environ.get(name, "").strip())
+        for name in ("XFYUN_APP_ID", "XFYUN_API_KEY", "XFYUN_API_SECRET")
+    )
+
+
 def _resolve_asr_mode(mode: str | None) -> str:
     if mode is None or mode == "auto":
+        if _has_xfyun_credentials():
+            return "xfyun"
         return "deepseek" if os.environ.get("DEEPSEEK_API_KEY", "").strip() else "mock"
     return mode
 
@@ -152,6 +150,8 @@ def _resolve_asr_mode(mode: str | None) -> str:
 def _make_replay(
     wav_path: Path, *, track: str = "file", chunk_ms: int = 500, fast: bool = False
 ) -> FileReplaySource:
+    from sidear.sources import FileReplaySource
+
     if not wav_path.is_file():
         raise FileNotFoundError(f"WAV file not found: {wav_path}")
     return FileReplaySource(wav_path, track=track, chunk_ms=chunk_ms, realtime=not fast)
@@ -198,6 +198,12 @@ def _has_env(*names: str) -> bool:
 
 
 def _resolve_tts_backend(tts_mode: str, presets: Sequence[str]) -> TTSBackend | None:
+    from sidear.processors.tts import (
+        DEFAULT_TTS_BASE_URL,
+        MockTTSBackend,
+        OpenAICompatTTSBackend,
+    )
+
     if tts_mode == "mock":
         return MockTTSBackend()
     if tts_mode == "openai":
@@ -235,6 +241,8 @@ def _resolve_tts_backend(tts_mode: str, presets: Sequence[str]) -> TTSBackend | 
 def _validate_llm_credentials(presets: Sequence[str]) -> None:
     if not presets:
         return
+    from sidear.processors.llm import DEFAULT_LLM_BASE_URL
+
     llm_base = (
         os.environ.get("SIDEAR_LLM_BASE_URL", "").strip()
         or os.environ.get("DEEPSEEK_BASE_URL", "").strip()
@@ -274,6 +282,8 @@ def _looks_like_path(value: str) -> bool:
 
 
 def _resolve_agent_prompt(prompt_arg: str | Path | None) -> str:
+    from sidear.processors.agent import DEFAULT_AGENT_SYSTEM_PROMPT
+
     if prompt_arg is None:
         return DEFAULT_AGENT_SYSTEM_PROMPT
     if isinstance(prompt_arg, Path):
@@ -306,6 +316,8 @@ def _resolve_agent_prompt(prompt_arg: str | Path | None) -> str:
 
 
 def _make_agent_driver(backend: str, *, driver: AgentDriver | None = None) -> AgentDriver:
+    from sidear.processors.agent import CodexAppServerDriver
+
     if backend != "codex":
         raise ValueError(f"Unsupported --agent backend: {backend!r}. Choose 'codex'.")
     if driver is not None:
@@ -393,9 +405,20 @@ def _load_context_docs(ctx: SessionContext, context_docs: Sequence[str]) -> None
 
 
 def _attach_asr(runtime: SidearRuntime, asr_mode: str | None, *, emit_deltas: bool) -> None:
+    from sidear.processors.deepseek_asr import DeepSeekASRProcessor
+    from sidear.processors.mock_asr import MockASRProcessor
+    from sidear.processors.xfyun_asr import XfyunASRProcessor
+
     resolved = _resolve_asr_mode(asr_mode)
     if resolved == "mock":
         runtime.add_processor(MockASRProcessor(emit_deltas=emit_deltas))
+    elif resolved == "xfyun":
+        if not _has_xfyun_credentials():
+            raise RuntimeError(
+                "XFYUN_APP_ID, XFYUN_API_KEY, and XFYUN_API_SECRET are required for --asr xfyun. "
+                "Set them in .env / environment or use --asr deepseek / --asr mock."
+            )
+        runtime.add_processor(XfyunASRProcessor(emit_deltas=emit_deltas))
     elif resolved == "deepseek":
         if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
             raise RuntimeError(
@@ -412,6 +435,16 @@ def _build_runtime(
     mcp_url: str | None = None,
     **kwargs: Any,
 ) -> tuple[SessionManager, SidearRuntime]:
+    from sidear.core import SessionManager, SidearRuntime
+    from sidear.processors.agent import AgentProcessor
+    from sidear.processors.llm import (
+        make_notes_processor,
+        make_qa_processor,
+        make_secretary_processor,
+    )
+    from sidear.processors.tts import TTSProcessor
+    from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
+
     cfg = config if config is not None else ServeConfig(**kwargs)
     if cfg.agent_prompt is not None and cfg.agent_backend is None:
         raise ValueError("--agent-prompt requires --agent to be set.")
@@ -558,8 +591,12 @@ def build_serve_app(
         raise ValueError("--agent requires a non-zero --port so MCP URL is reachable.")
     mcp_url = f"http://{_mcp_connect_host(cfg.host)}:{cfg.port}/mcp"
     sessions, runtime = _build_runtime(cfg, mcp_url=mcp_url)
+    from sidear.server import create_app
+
     app = create_app(sessions)
     if cfg.enable_mcp:
+        from sidear.mcp_bridge import McpBridge
+
         McpBridge(sessions, default_session_id=cfg.session_id).mount_on(
             app, path="/mcp", host=cfg.host
         )
@@ -583,24 +620,43 @@ def build_serve_app(
     return app, runtime
 
 
-class _SidearUvicornServer(uvicorn.Server):
-    """Uvicorn server subclass that wakes active Sidear SSE streams before shutdown."""
+def _get_uvicorn_server_cls() -> type[_SidearUvicornServer]:
+    cached = globals().get("_SidearUvicornServer")
+    if cached is not None:
+        return cached
+    import uvicorn as _uvicorn
 
-    def __init__(self, config: uvicorn.Config, app: FastAPI) -> None:
-        super().__init__(config)
-        self._sidear_app = app
+    from sidear.server import signal_shutdown as _signal_shutdown
 
-    def handle_exit(self, sig: int, frame: Any) -> None:
-        super().handle_exit(sig, frame)
-        try:
-            loop = asyncio.get_running_loop()
-            loop.call_soon_threadsafe(signal_shutdown, self._sidear_app)
-        except RuntimeError:
-            signal_shutdown(self._sidear_app)
+    class _Impl(_uvicorn.Server):
+        """Uvicorn server subclass that wakes active Sidear SSE streams before shutdown."""
 
-    async def shutdown(self, sockets: list[Any] | None = None) -> None:
-        signal_shutdown(self._sidear_app)
-        await super().shutdown(sockets=sockets)
+        def __init__(self, config: _uvicorn.Config, app: FastAPI) -> None:
+            super().__init__(config)
+            self._sidear_app = app
+
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.call_soon_threadsafe(_signal_shutdown, self._sidear_app)
+            except RuntimeError:
+                _signal_shutdown(self._sidear_app)
+
+        async def shutdown(self, sockets: list[Any] | None = None) -> None:
+            _signal_shutdown(self._sidear_app)
+            await super().shutdown(sockets=sockets)
+
+    _Impl.__name__ = "_SidearUvicornServer"
+    _Impl.__qualname__ = "_SidearUvicornServer"
+    globals()["_SidearUvicornServer"] = _Impl
+    return cast(type[_SidearUvicornServer], _Impl)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_SidearUvicornServer":
+        return _get_uvicorn_server_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _resolve_port(cli_port: int | None) -> int:
@@ -618,6 +674,10 @@ def _resolve_port(cli_port: int | None) -> int:
 
 
 async def _run_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from sidear.server import signal_shutdown
+
     port = _resolve_port(args.port)
     sources: tuple[Source, ...] = ()
     if args.replay is not None:
@@ -683,7 +743,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
         port=cfg.port,
         timeout_graceful_shutdown=2,
     )
-    server = _SidearUvicornServer(config, app)
+    server = _get_uvicorn_server_cls()(config, app)
     await server.serve()
     return 0
 
@@ -719,6 +779,8 @@ async def _run_mcp(args: argparse.Namespace) -> int:
     )
     sessions, runtime = _build_runtime(cfg)
     async with _managed_runtime(sessions, runtime, watch_sources=bool(sources)):
+        from sidear.mcp_bridge import McpBridge
+
         await McpBridge(sessions, default_session_id=args.session).run_stdio()
     return 0
 
@@ -764,7 +826,7 @@ async def _run_read(args: argparse.Namespace) -> int:
             print(format_transcript(data))
         return 0
     if what == "md":
-        markdown = await client.export_markdown(session_id)
+        markdown = await client.export_markdown(session_id, include_cards=not args.no_cards)
         if args.as_json:
             print(
                 json.dumps(
@@ -845,21 +907,82 @@ async def _run_card(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _run_speaker(args: argparse.Namespace) -> int:
+async def _run_wait(args: argparse.Namespace) -> int:
     client, session_id = _make_client(args)
-    result = await client.update_speaker(
+    data = await client.wait_for_transcript(
         session_id,
-        args.speaker_id,
-        name=args.name,
-        role=args.role,
-        color=args.color,
-        merge_into=args.merge_into,
+        since_seq=args.since_seq,
+        min_segments=args.min_segments,
+        idle_ms=args.idle_ms,
+        timeout_sec=args.timeout,
+        limit=args.limit,
+        speaker_id=args.speaker,
+        query=args.query,
     )
     if args.as_json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        prof = result.get("speaker") or {}
-        event = result.get("event") or {}
+        print(format_transcript(data))
+    return 0
+
+
+async def _run_speaker(args: argparse.Namespace) -> int:
+    client, session_id = _make_client(args)
+    seg_ids: list[str] = list(args.seg or ())
+    has_profile_fields = any(
+        val is not None for val in (args.name, args.role, args.color, args.merge_into)
+    )
+    if not seg_ids and not has_profile_fields:
+        raise ValueError(
+            "Specify at least one field (--name, --role, --color, --merge-into) or --seg <seg_id>."
+        )
+
+    reassigned: list[dict[str, Any]] = []
+    for seg_id in seg_ids:
+        res = await client.reassign_segment_speaker(session_id, seg_id, args.speaker_id)
+        reassigned.append(res)
+
+    updated: dict[str, Any] | None = None
+    if has_profile_fields:
+        updated = await client.update_speaker(
+            session_id,
+            args.speaker_id,
+            name=args.name,
+            role=args.role,
+            color=args.color,
+            merge_into=args.merge_into,
+        )
+
+    if args.as_json:
+        if reassigned and updated is None:
+            payload: dict[str, Any] = (
+                reassigned[0]
+                if len(reassigned) == 1
+                else {"speaker_id": args.speaker_id, "reassigned": reassigned}
+            )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif updated is not None and not reassigned:
+            print(json.dumps(updated, ensure_ascii=False, indent=2))
+        else:
+            print(
+                json.dumps(
+                    {"speaker": updated, "reassigned": reassigned},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        return 0
+
+    for item in reassigned:
+        seg = item.get("segment") or {}
+        ev = item.get("event") or {}
+        print(
+            f"seg_id={seg.get('seg_id', '')} speaker_id={seg.get('speaker_id', args.speaker_id)} "
+            f"seq={ev.get('seq', 0)}"
+        )
+    if updated is not None:
+        prof = updated.get("speaker") or {}
+        event = updated.get("event") or {}
         role = prof.get("role") or "-"
         print(
             f"speaker_id={prof.get('speaker_id', args.speaker_id)} "
@@ -881,7 +1004,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--port", type=int, default=None, help="Bind port (default: $SIDEAR_PORT or 8765)."
     )
-    p_serve.add_argument("--asr", choices=["auto", "deepseek", "mock", "none"], default="auto")
+    p_serve.add_argument(
+        "--asr",
+        choices=["auto", "xfyun", "deepseek", "mock", "none"],
+        default="auto",
+    )
     p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
     p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
     p_serve.add_argument(
@@ -940,14 +1067,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_replay = sub.add_parser("replay", help="Replay a WAV file to terminal CC subtitles.")
     p_replay.add_argument("wav", type=Path, help="Path to local WAV file.")
-    p_replay.add_argument("--asr", choices=["deepseek", "mock"], default=None)
+    p_replay.add_argument("--asr", choices=["xfyun", "deepseek", "mock"], default=None)
     pacing = p_replay.add_mutually_exclusive_group()
     pacing.add_argument("--fast", action="store_true", help="Replay without 1x pacing.")
     pacing.add_argument("--realtime", action="store_true", help="1x real-time pacing (default).")
 
     p_mcp = sub.add_parser("mcp", help="Run the Sidear Live MCP server over stdio.")
     p_mcp.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay in bg.")
-    p_mcp.add_argument("--asr", choices=["deepseek", "mock"], default=None)
+    p_mcp.add_argument("--asr", choices=["xfyun", "deepseek", "mock"], default=None)
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
     p_read = sub.add_parser(
@@ -979,6 +1106,48 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include non-final live captions (default: finalized segments only).",
     )
+    p_read.add_argument(
+        "--no-cards",
+        action="store_true",
+        help="With --what md, omit Companion Cards section.",
+    )
+
+    p_wait = sub.add_parser(
+        "wait",
+        help="Block on live SSE until new finalized segments arrive and pause (or timeout).",
+    )
+    p_wait.add_argument(
+        "--since-seq",
+        type=_non_negative_int,
+        default=None,
+        help="Wait for finalized segments with seq > N (default: current last_seq).",
+    )
+    p_wait.add_argument(
+        "--min-segments",
+        type=int,
+        default=1,
+        help="Minimum new finalized segments before idle debounce starts (default: 1).",
+    )
+    p_wait.add_argument(
+        "--idle-ms",
+        type=_non_negative_int,
+        default=2000,
+        help="Wait this many ms of silence after min-segments before returning (default: 2000).",
+    )
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="Max seconds to wait before returning (default: 120).",
+    )
+    p_wait.add_argument(
+        "--limit",
+        type=_non_negative_int,
+        default=500,
+        help="Max transcript segments to return (default: 500).",
+    )
+    p_wait.add_argument("--speaker", default=None, help="Filter by speaker_id.")
+    p_wait.add_argument("--query", default=None, help="Substring filter for transcript text.")
 
     p_card = sub.add_parser(
         "card",
@@ -1003,8 +1172,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_speaker.add_argument(
         "--merge-into", default=None, help="Target speaker_id to merge into (pass '' to unmerge)."
     )
+    p_speaker.add_argument(
+        "--seg",
+        action="append",
+        default=[],
+        metavar="SEG_ID",
+        help="Reassign specific segment ID(s) to speaker_id (repeatable).",
+    )
 
-    for p in (p_read, p_card, p_speaker):
+    for p in (p_read, p_wait, p_card, p_speaker):
         p.add_argument(
             "--server",
             default=None,
@@ -1042,6 +1218,7 @@ def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
         "replay": _run_replay,
         "mcp": _run_mcp,
         "read": _run_read,
+        "wait": _run_wait,
         "card": _run_card,
         "speaker": _run_speaker,
     }

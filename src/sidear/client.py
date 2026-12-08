@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
+import time
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -171,15 +174,178 @@ class SidearClient:
         resp = await self._request("GET", f"/api/sessions/{sid}/snapshot", session_id=session_id)
         return dict(resp.json())
 
-    async def export_markdown(self, session_id: str) -> str:
+    async def export_markdown(self, session_id: str, *, include_cards: bool = True) -> str:
         sid = quote(session_id, safe="")
+        params: dict[str, Any] = {"format": "md"}
+        if not include_cards:
+            params["include_cards"] = "false"
         resp = await self._request(
             "GET",
             f"/api/sessions/{sid}/export",
             session_id=session_id,
-            params={"format": "md"},
+            params=params,
         )
         return resp.text
+
+    async def reassign_segment_speaker(
+        self,
+        session_id: str,
+        seg_id: str,
+        speaker_id: str,
+    ) -> dict[str, Any]:
+        cleaned_seg = seg_id.strip()
+        cleaned_spk = speaker_id.strip()
+        if not cleaned_seg:
+            raise ValueError("seg_id must be non-empty.")
+        if not cleaned_spk:
+            raise ValueError("speaker_id must be non-empty.")
+        sid = quote(session_id, safe="")
+        seg = quote(cleaned_seg, safe="")
+        resp = await self._request(
+            "POST",
+            f"/api/sessions/{sid}/segments/{seg}/speaker",
+            session_id=session_id,
+            json_body={"speaker_id": cleaned_spk},
+        )
+        return dict(resp.json())
+
+    async def wait_for_transcript(
+        self,
+        session_id: str,
+        *,
+        since_seq: int | None = None,
+        min_segments: int = 1,
+        idle_ms: int = 2000,
+        timeout_sec: float = 120.0,
+        limit: int = 500,
+        speaker_id: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Block on session SSE until new finalized segments arrive and pause (or timeout)."""
+        if min_segments < 1:
+            raise ValueError("min_segments must be >= 1.")
+        if idle_ms < 0:
+            raise ValueError("idle_ms must be >= 0.")
+        if timeout_sec <= 0:
+            raise ValueError("timeout_sec must be > 0.")
+
+        if since_seq is None:
+            initial = await self.get_transcript(session_id, limit=0)
+            cursor = int(initial.get("last_seq", 0))
+            sse_since = cursor
+            matched = 0
+        else:
+            cursor = since_seq
+            existing = await self.get_transcript(
+                session_id,
+                final_only=True,
+                limit=limit,
+                speaker_id=speaker_id,
+                since_seq=cursor,
+                query=query,
+            )
+            matched = int(existing.get("count", 0))
+            sse_since = int(existing.get("last_seq", cursor))
+            if matched >= min_segments and idle_ms == 0:
+                existing["timed_out"] = False
+                return existing
+
+        now = time.monotonic()
+        deadline = now + timeout_sec
+        idle_deadline: float | None = (
+            now + idle_ms / 1000.0 if (matched >= min_segments and idle_ms > 0) else None
+        )
+        needle = query.casefold() if query else ""
+        sid = quote(session_id, safe="")
+        sse_timeout = httpx.Timeout(
+            connect=self._timeout,
+            read=None,
+            write=self._timeout,
+            pool=self._timeout,
+        )
+
+        async with httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=sse_timeout,
+            trust_env=not _is_loopback_url(self.base_url),
+            transport=self._transport,
+        ) as client:
+            try:
+                async with client.stream(
+                    "GET",
+                    f"/api/sessions/{sid}/events",
+                    params={"since_seq": sse_since},
+                ) as resp:
+                    if resp.status_code == 404:
+                        active = await self._list_sessions_quiet(client)
+                        if active is not None and session_id not in active:
+                            avail = ", ".join(active) if active else "none"
+                            raise RuntimeError(
+                                f"Session {session_id!r} not found on {self.base_url} "
+                                f"(active sessions: {avail}). Pass --session <id>."
+                            )
+                    if resp.status_code >= 400:
+                        await resp.aread()
+                        detail = _extract_error_detail(resp)
+                        raise RuntimeError(
+                            f"Sidear server error ({resp.status_code}) on GET "
+                            f"/api/sessions/{sid}/events: {detail}"
+                        )
+
+                    line_iter = resp.aiter_lines().__aiter__()
+                    cur_event = ""
+                    data_lines: list[str] = []
+                    while True:
+                        now = time.monotonic()
+                        wait_until = deadline
+                        if idle_deadline is not None and idle_deadline < wait_until:
+                            wait_until = idle_deadline
+                        remaining = wait_until - now
+                        if remaining <= 0:
+                            break
+                        try:
+                            line = await asyncio.wait_for(anext(line_iter), timeout=remaining)
+                        except (TimeoutError, StopAsyncIteration):
+                            break
+                        if line == "":
+                            if cur_event == "transcript.final" and data_lines:
+                                with contextlib.suppress(ValueError):
+                                    ev = json.loads("\n".join(data_lines))
+                                    pl = ev.get("payload") or {}
+                                    ev_seq = int(ev.get("seq", 0))
+                                    ev_spk = str(pl.get("speaker_id", ""))
+                                    ev_txt = str(pl.get("text", ""))
+                                    if (
+                                        ev_seq > cursor
+                                        and (speaker_id is None or ev_spk == speaker_id)
+                                        and (not needle or needle in ev_txt.casefold())
+                                    ):
+                                        matched += 1
+                                        if matched >= min_segments:
+                                            if idle_ms == 0:
+                                                break
+                                            idle_deadline = time.monotonic() + idle_ms / 1000.0
+                            cur_event = ""
+                            data_lines = []
+                        elif line.startswith("event:"):
+                            cur_event = line.partition(":")[2].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line.partition(":")[2].lstrip())
+            except httpx.RequestError as exc:
+                raise RuntimeError(
+                    f"Cannot reach Sidear server at {self.base_url}. Start it with: sidear serve"
+                ) from exc
+
+        result = await self.get_transcript(
+            session_id,
+            final_only=True,
+            limit=limit,
+            speaker_id=speaker_id,
+            since_seq=cursor,
+            query=query,
+        )
+        result["timed_out"] = int(result.get("count", 0)) < min_segments
+        return result
 
     async def emit_card(
         self,

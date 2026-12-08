@@ -906,7 +906,9 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
     app = create_app(manager, web_dist_dir=tmp_path / "nonexistent_dist")
     with TestClient(app) as client:
         # Health & fallback index
-        assert client.get("/api/health").json() == {"status": "ok", "version": "0.1.0"}
+        from sidear import __version__
+
+        assert client.get("/api/health").json() == {"status": "ok", "version": __version__}
         assert client.get("/").json()["ui"] == "not built"
 
         # CORS preflight for Vite dev server

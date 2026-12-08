@@ -522,21 +522,24 @@ async def test_deepseek_asr_concurrent_tracks_no_starvation_and_per_track_order(
             await ctx.push_audio("sys", _silence_pcm(0.6))
             await ctx.bus.drain()
 
-            # Wait briefly for sys-1 to emit while mic-1 is still blocked
+            # Wait briefly for sys-1 to emit while mic-1 is still blocked; mic-2 may transcribe
+            # concurrently (no HTTP head-of-line stall) but must NOT emit before mic-1!
             for _ in range(50):
-                if "sys-1" in completion_order:
+                if any(s.track == "sys" for s in ctx.get_segments(final_only=True)):
                     break
                 await asyncio.sleep(0.01)
-            assert completion_order == ["sys-1"]
+            assert [s.text for s in ctx.get_segments(final_only=True)] == ["sys fast"]
+            assert "mic-2" in completion_order
 
             release_mic_first.set()
             await asr.wait_idle()
             await ctx.bus.drain()
         finally:
+            release_mic_first.set()
             await rt.stop()
 
-    # sys finished first; mic utterances stayed strictly ordered (mic-1 before mic-2)
-    assert completion_order == ["sys-1", "mic-1", "mic-2"]
+    # sys emitted first; mic HTTP calls pipelined concurrently while emissions stayed ordered
+    assert "sys-1" in completion_order
     mic_texts = [s.text for s in ctx.get_segments(final_only=True) if s.track == "mic"]
     assert mic_texts == ["mic first", "mic second"]
 

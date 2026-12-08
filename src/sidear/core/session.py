@@ -197,6 +197,11 @@ class SessionContext:
         items = self._inputs if limit is None else (self._inputs[-limit:] if limit > 0 else [])
         return [item.model_copy() for item in items]
 
+    @staticmethod
+    def _segment_sort_key(seg: TranscriptSegment) -> tuple[float, int]:
+        t_val = seg.t_session if seg.t_session is not None else seg.t_start
+        return (t_val, seg.seq)
+
     def get_segments(
         self,
         *,
@@ -207,7 +212,7 @@ class SessionContext:
         since_seq: int | None = None,
         query: str | None = None,
     ) -> list[TranscriptSegment]:
-        """Query transcript segments with optional final-only, speaker, seq, query, and limit."""
+        """Query transcript segments sorted chronologically by ``(t_session, seq)``."""
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be >= 0, got {limit}")
         if since_seq is not None and since_seq < 0:
@@ -229,6 +234,7 @@ class SessionContext:
                 result.append(seg.model_copy(update={"speaker_id": resolved_spk}))
             else:
                 result.append(seg.model_copy())
+        result.sort(key=self._segment_sort_key)
         if limit is not None:
             return result[-limit:] if limit > 0 else []
         return result
@@ -305,9 +311,22 @@ class SessionContext:
             self._segments[seg_id] = segment
 
         elif event.type == EventType.SPEAKER_UPDATED:
-            speaker_id = str(payload["speaker_id"])
+            speaker_id = str(payload["speaker_id"]).strip()
             if not speaker_id:
                 raise ValueError("speaker_id must be non-empty")
+            raw_seg_id = payload.get("seg_id")
+            if raw_seg_id is not None:
+                seg_key = str(raw_seg_id).strip()
+                existing_seg = self._segments.get(seg_key)
+                if existing_seg is None:
+                    raise KeyError(f"Segment not found: {seg_key!r}")
+                qualified = self.speakers.qualify(existing_seg.track, speaker_id)
+                profile = self.speakers.ensure(qualified)
+                canonical = profile.speaker_id
+                existing_seg.speaker_id = canonical
+                payload["speaker_id"] = canonical
+                payload["seg_id"] = seg_key
+                speaker_id = canonical
             merge_into: str | None = None
             if "merge_into" in payload:
                 raw_merge = payload["merge_into"]
@@ -435,17 +454,22 @@ class SessionContext:
         audio_ref, t_start, t_end = self.audio.append(
             track, pcm, role=resolved_role, sample_rate=sample_rate
         )
-        return await self.emit(
-            EventType.AUDIO_CHUNK,
+        now = time.time()
+        event = Event(
+            session_id=self.session_id,
+            type=EventType.AUDIO_CHUNK,
             source=source,
+            ts=now,
             payload={
                 "track": track,
                 "role": resolved_role.value,
                 "t_start": t_start,
                 "t_end": t_end,
+                "t_session": max(0.0, now - self._created_at),
                 "audio_ref": audio_ref,
             },
         )
+        return self.bus.publish(event)
 
     async def end_track(
         self,
@@ -509,6 +533,26 @@ class SessionContext:
         payload: dict[str, Any] = {"speaker_id": speaker_id}
         payload.update({k: v for k, v in fields.items() if v is not None})
         return await self.emit(EventType.SPEAKER_UPDATED, source=source, payload=payload)
+
+    async def reassign_segment_speaker(
+        self,
+        seg_id: str,
+        speaker_id: str,
+        *,
+        source: str = "user",
+    ) -> Event:
+        """Reassign a single transcript segment to ``speaker_id`` via ``speaker.updated``."""
+        cleaned_seg = seg_id.strip()
+        cleaned_spk = speaker_id.strip()
+        if not cleaned_seg:
+            raise ValueError("seg_id must be non-empty")
+        if not cleaned_spk:
+            raise ValueError("speaker_id must be non-empty")
+        return await self.emit(
+            EventType.SPEAKER_UPDATED,
+            source=source,
+            payload={"seg_id": cleaned_seg, "speaker_id": cleaned_spk},
+        )
 
     async def patch_state(
         self,
@@ -655,7 +699,10 @@ class SessionContext:
             "speakers": {
                 sid: prof.model_dump() for sid, prof in self.speakers.all_profiles().items()
             },
-            "segments": [seg.model_dump() for seg in self._segments.values()],
+            "segments": [
+                seg.model_dump()
+                for seg in sorted(self._segments.values(), key=self._segment_sort_key)
+            ],
             "states": dict(self.states),
             "cards": [card.model_dump() for card in self.get_cards()],
             "inputs": [item.model_dump() for item in self._inputs],

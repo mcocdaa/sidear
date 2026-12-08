@@ -162,7 +162,7 @@ def _format_state_value(value: Any, indent: int = 0) -> list[str]:
     return [f"{prefix}{text}"] if text else []
 
 
-def render_markdown(ctx: SessionContext) -> str:
+def render_markdown(ctx: SessionContext, *, include_cards: bool = True) -> str:
     """Pure function rendering ``ctx.snapshot()`` into a clean Markdown document."""
     snap = ctx.snapshot()
     speakers: dict[str, dict[str, Any]] = snap["speakers"]
@@ -206,7 +206,7 @@ def render_markdown(ctx: SessionContext) -> str:
             blocks.append("\n".join([f"### {ns}", "", *rendered] if rendered else [f"### {ns}"]))
         sections.append("\n\n".join(blocks))
 
-    if cards:
+    if include_cards and cards:
         blocks = ["## Companion Cards"]
         for card in cards:
             kind = str(card.get("kind") or "info")

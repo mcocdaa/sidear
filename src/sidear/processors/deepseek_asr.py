@@ -52,6 +52,7 @@ class _TrackUtteranceState:
     seg_id: str = ""
     t_start: float = 0.0
     t_end: float = 0.0
+    t_session: float | None = None
     start_byte: int | None = None
     end_byte: int | None = None
     speech_ms: float = 0.0
@@ -64,6 +65,7 @@ class _TrackUtteranceState:
         self.buf.clear()
         self.seg_id = ""
         self.t_start = self.t_end = self.speech_ms = self.trailing_silence_ms = 0.0
+        self.t_session = None
         self.start_byte = None
         self.end_byte = None
         self.last_delta_ms = 0.0
@@ -87,7 +89,7 @@ class DeepSeekASRProcessor(Processor):
     max_concurrency: int = 4
     max_retries: int = 3
     retry_base_delay_sec: float = 0.5
-    timeout_sec: float = 30.0
+    timeout_sec: float = 15.0
 
     def __init__(
         self,
@@ -201,6 +203,12 @@ class DeepSeekASRProcessor(Processor):
             if not is_speech:
                 return
             state.seg_id, state.t_start = self._next_seg_id(track), t_start
+            raw_t_sess = event.payload.get("t_session")
+            state.t_session = (
+                float(raw_t_sess)
+                if raw_t_sess is not None
+                else max(0.0, event.ts - ctx._created_at)
+            )
 
         state.t_end = t_end
         if is_speech:
@@ -251,6 +259,7 @@ class DeepSeekASRProcessor(Processor):
                 bytes(state.buf),
                 state.t_start,
                 state.t_end,
+                t_session=state.t_session,
                 role=role,
                 sample_rate=sample_rate,
                 wait_for=state.last_finalize_task,
@@ -286,7 +295,7 @@ class DeepSeekASRProcessor(Processor):
         """Snapshot track audio and chain per-track serialized finalization off ``on_event``."""
         self._cancel_delta(state)
         pcm, track, seg_id, role = bytes(state.buf), state.track, state.seg_id, state.role
-        t_start, t_end = state.t_start, state.t_end
+        t_start, t_end, uttr_t_session = state.t_start, state.t_end, state.t_session
         sample_rate = ctx.audio.track_sample_rate(track)
         bps = sample_rate * SAMPLE_WIDTH
         uttr_audio_ref = (
@@ -307,6 +316,8 @@ class DeepSeekASRProcessor(Processor):
             overlap_sec = len(overlap_pcm) / bps
             state.seg_id = self._next_seg_id(track)
             state.t_start, state.t_end = max(t_start, t_end - overlap_sec), t_end
+            if uttr_t_session is not None:
+                state.t_session = uttr_t_session + max(0.0, state.t_start - t_start)
             state.buf.extend(overlap_pcm)
             state.speech_ms = overlap_sec * 1000.0
 
@@ -318,6 +329,7 @@ class DeepSeekASRProcessor(Processor):
             pcm,
             t_start,
             t_end,
+            t_session=uttr_t_session,
             role=role,
             audio_ref=uttr_audio_ref,
             sample_rate=sample_rate,
@@ -341,6 +353,7 @@ class DeepSeekASRProcessor(Processor):
         t_start: float,
         t_end: float,
         *,
+        t_session: float | None = None,
         role: TrackRole = TrackRole.AMBIENT,
         audio_ref: str | None = None,
         sample_rate: int = SAMPLE_RATE,
@@ -348,12 +361,12 @@ class DeepSeekASRProcessor(Processor):
         stale_check: Callable[[], bool] | None = None,
     ) -> asyncio.Task[None]:
         async def _run() -> None:
-            if wait_for is not None and not wait_for.done():
-                await asyncio.wait({wait_for})
             if stale_check is not None and stale_check():
                 return
             try:
                 text = await self._transcribe_pcm(pcm, track, sample_rate=sample_rate)
+                if wait_for is not None and not wait_for.done():
+                    await asyncio.wait({wait_for})
                 if not text or (stale_check is not None and stale_check()):
                     return
                 if role == TrackRole.QUERY:
@@ -376,6 +389,7 @@ class DeepSeekASRProcessor(Processor):
                     text=text,
                     t_start=t_start,
                     t_end=t_end,
+                    t_session=t_session,
                     final=(event_type == EventType.TRANSCRIPT_FINAL),
                     source=self.id,
                 )

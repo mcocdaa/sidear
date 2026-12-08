@@ -10,10 +10,10 @@ from pathlib import Path
 from sidear.cli import build_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_ENV_PREFIXES = ("SIDEAR_", "DEEPSEEK_", "OPENAI_")
+_ENV_PREFIXES = ("SIDEAR_", "DEEPSEEK_", "OPENAI_", "XFYUN_")
 _ENV_EXAMPLE_KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]+)\s*=", re.MULTILINE)
 _RUST_ENV_RE = re.compile(
-    r'(?:env\s*=\s*|var(?:_os)?\s*\(\s*)"((?:SIDEAR|DEEPSEEK|OPENAI)_[A-Z0-9_]+)"'
+    r'(?:env\s*=\s*|var(?:_os)?\s*\(\s*)"((?:SIDEAR|DEEPSEEK|OPENAI|XFYUN)_[A-Z0-9_]+)"'
 )
 
 
@@ -95,3 +95,20 @@ def test_no_legacy_agy_or_deepseek_chat_in_src() -> None:
             if token in text:
                 offenders.append(f"{py_file.relative_to(REPO_ROOT)}: {token}")
     assert not offenders, f"Forbidden legacy symbol(s) found in src/sidear/: {offenders}"
+
+
+def test_version_single_source_of_truth() -> None:
+    import tomllib
+
+    from sidear import __version__
+
+    py_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    cargo_ver = tomllib.loads((REPO_ROOT / "sidear-io" / "Cargo.toml").read_text(encoding="utf-8"))[
+        "package"
+    ]["version"]
+    assert __version__ == py_ver == cargo_ver, (
+        f"Version drift detected: __init__={__version__!r}, pyproject={py_ver!r}, "
+        f"Cargo.toml={cargo_ver!r}"
+    )

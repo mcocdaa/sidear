@@ -29,11 +29,19 @@ from sidear.processors.tts import (
     TTSProcessor,
     speak_stream,
 )
+from sidear.processors.xfyun_asr import (
+    DEFAULT_XFYUN_ASR_URL,
+    XfyunASRProcessor,
+    build_xfyun_ws_url,
+    parse_xfyun_result,
+    resample_pcm16_mono,
+)
 
 __all__ = [
     "DEFAULT_AGENT_SYSTEM_PROMPT",
     "DEFAULT_ASR_PATH",
     "DEFAULT_DEEPSEEK_BASE_URL",
+    "DEFAULT_XFYUN_ASR_URL",
     "AgentDriver",
     "AgentProcessor",
     "ClauseSplitter",
@@ -45,11 +53,15 @@ __all__ = [
     "OpenAICompatTTSBackend",
     "TTSBackend",
     "TTSProcessor",
+    "XfyunASRProcessor",
     "build_context_messages",
     "build_scrubbed_env",
+    "build_xfyun_ws_url",
     "make_notes_processor",
     "make_qa_processor",
     "make_secretary_processor",
+    "parse_xfyun_result",
     "pcm16_rms",
+    "resample_pcm16_mono",
     "speak_stream",
 ]

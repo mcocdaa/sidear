@@ -50,6 +50,18 @@ class SpeakerUpdateRequest(BaseModel):
     merge_into: str | None = None
 
 
+class SegmentSpeakerRequest(BaseModel):
+    speaker_id: str
+
+    @field_validator("speaker_id")
+    @classmethod
+    def _non_blank_speaker(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("speaker_id must be non-empty")
+        return cleaned
+
+
 class CardCreateRequest(BaseModel):
     card_id: str | None = None
     plugin: str
@@ -292,13 +304,14 @@ def create_app(
     async def export_session(
         session_id: str,
         export_format: Literal["md", "json"] = Query(default="md", alias="format"),
+        include_cards: bool = Query(default=True),
     ) -> PlainTextResponse | JSONResponse:
         ctx = _require_session(session_id)
         if export_format == "json":
             return JSONResponse(ctx.snapshot())
         safe_id = _safe_filename(ctx.session_id, default="session")
         return PlainTextResponse(
-            render_markdown(ctx),
+            render_markdown(ctx, include_cards=include_cards),
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{safe_id}.md"'},
         )
@@ -621,6 +634,26 @@ def create_app(
         profile = ctx.speakers.get(speaker_id, resolve_alias=True)
         return {
             "event": event.model_dump(),
+            "speaker": profile.model_dump() if profile is not None else None,
+        }
+
+    @app.post("/api/sessions/{session_id}/segments/{seg_id}/speaker")
+    async def reassign_segment_speaker(
+        session_id: str,
+        seg_id: str,
+        body: SegmentSpeakerRequest,
+    ) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        try:
+            event = await ctx.reassign_segment_speaker(seg_id, body.speaker_id, source="api")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Segment not found: {seg_id}") from exc
+        resolved_spk = str(event.payload["speaker_id"])
+        profile = ctx.speakers.get(resolved_spk, resolve_alias=True)
+        seg = next((s for s in ctx.segments if s.seg_id == seg_id), None)
+        return {
+            "event": event.model_dump(),
+            "segment": seg.model_dump() if seg is not None else None,
             "speaker": profile.model_dump() if profile is not None else None,
         }
 
