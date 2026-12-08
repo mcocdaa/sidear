@@ -48,7 +48,7 @@ flowchart LR
 - **纯本地 = C/S 特例、严格会话查表与运行期组合**：默认连接 `127.0.0.1:8765`，替换远端地址即切换 C/S 模式；未知 `session_id` 严格返回 HTTP `404` / WS `4404`（`McpBridge` 抛 `ValueError`）；`SessionManager` 托管 `SidearRuntime` 生命周期，且 `SidearRuntime` 支持运行中 `attach_*` / `detach_*` 动态组合。
 - **多轨说话人默认隔离 + 回溯合并/解并**：`ambient` 轨道说话人默认加轨道前缀（`mic:spk_1`、`sys:spk_1`、`file:spk_1`）并统一 8 色调色板，随时通过 `speaker.updated` 改名、跨轨合并或解并（`merge_into: ""`），历史字幕同步刷新。
 
-单路径核心契约见 [design/architecture.md](design/architecture.md)，v1 正交积木蓝图、L0→L3 路线与实测平台约束见 [design/v1-foundation.md](design/v1-foundation.md)。
+单路径核心契约见 [design/architecture.md](design/architecture.md)，v1 正交积木蓝图与实测平台约束见 [design/v1-foundation.md](design/v1-foundation.md)，v0.2 物理消回声、讯飞流式音色分人与极速 CLI 升级方案见 [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md)。
 
 ---
 
@@ -70,8 +70,8 @@ Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O + L2** 已夯实单�
 |---|---|---|
 | **Core 内核** | `AudioRingBuffer`（默认纯内存、per-track `TrackRole` 与 `sample_rate`、`query` 豁免 WAV）、纯内存流式 `MediaStore`、`EventBus`（9 规范事件、`_log` 排除 `audio.chunk`/`transcript.delta`、显式 `("*",)` 通配、有界 UI 流、原子 `seq`）+ `GatePolicy`、`SessionContext`（`inputs`、`t_session`、`Card.reply_to`、`MediaOut`）+ `SpeakerRegistry` + `SessionManager`（托管 runtime）、可热插拔 `SidearRuntime` | 内核外薄预设组合加载器 |
 | **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、`/export?format=md\|json`、持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具） | 外部鉴权代理 |
-| **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` 含半双工防自激门控 + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT 默认 `F9`（Win）/ `Enter`（Linux）、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
-| **Processor 处理器** | **ASR**：`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨 RMS VAD、`TrackRole.QUERY` EOS 隐私冲刷）、`MockASRProcessor` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`，隔离临时 `CODEX_HOME`、环境变量脱敏与水位推送唤醒；`agy` 等外部客户端手动接入 `/mcp` 或 `sidear mcp`） | 需要 `<500ms` 实时同传或单轨说话人分色时按需升级 L1：`Silero VAD`（32ms）+ 流式 WS ASR（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
+| **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`）、统一 Rust 宿主机侧车 **`sidear-io/`**（`--sys`+`--mic` 双轨自动启用纯 Rust `sonora` WebRTC AEC3 物理消除外放回声且保留双讲、Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` 含半双工防自激门控 + Windows WASAPI 排己回环、`WH_KEYBOARD_LL` / 终端 PTT 默认 `F9`（Win）/ `Enter`（Linux）、`<25ms` 可打断 `media.out` 播报、Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
+| **Processor 处理器** | **ASR**：`XfyunASRProcessor`（讯飞实时语音转写大模型流式 WebSocket、`<500ms` 延迟、`role_type=2` 词级按音色分人、按需建连与 300s 空闲止损、`TrackRole.QUERY` 隔离）、`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨流水线 RMS VAD 与起音 `t_session` 锚定）、`MockASRProcessor` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`，隔离临时 `CODEX_HOME`、环境变量脱敏与水位推送唤醒；`agy` 等外部客户端手动接入 `/mcp` 或 `sidear mcp`） | 其他流式 ASR 后端（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
 | **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：实时 CC 字幕、CC 专注模式、说话人改名/合并/解并、IME 安全的 Ask AI `user.input`、默认静音的流式 Web Audio `audio/pcm` + 容器 `media.out` 播报与一键导出 Markdown） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
@@ -125,22 +125,23 @@ uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
 # 3. 纯 stdio Live MCP 服务（供 agy / codex 接入；Streamable HTTP /mcp 请使用 sidear serve）
 uv run --frozen sidear mcp
 
-# 4. 直连运行中 `sidear serve` 的薄 HTTP 客户端 CLI（零 MCP 配置，任意 Agent 单会话按需调用）
+# 4. 直连运行中 `sidear serve` 的极速薄 HTTP/SSE 客户端 CLI（零 MCP 配置，任意 Agent 单会话按需调用）
 sidear read                                # 增量读转写（首行输出 next="--since-seq N"）
-sidear read --since-seq 42                 # 仅拉取 seq > 42 的新片段
-sidear read --what md                      # 获取完整 Markdown 导出
-sidear speaker sys:spk_1 --name 候选人     # 回溯重命名说话人
+sidear wait --since-seq 42 --idle-ms 2000  # 挂 SSE 阻塞等待新定稿句段与停顿（替代定时轮询）
+sidear read --what md --no-cards           # 纯净 Markdown 对话稿导出（不含伴侣卡片）
+sidear speaker sys:spk_1 --name 候选人     # 回溯改名（加 --seg ID 可单段修正说话人）
 sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（body 传 '-' 从 stdin 读）
 ```
 
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
-| `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`）、Markdown、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--json] [--server URL] [--session ID]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr xfyun\|deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回（替代外部 Agent 轮询） | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
-| `sidear speaker <id>` | 重命名、设置角色/颜色或合并/解并说话人 | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--json] [--server URL] [--session ID]` |
+| `sidear speaker <id>` | 重命名、设置角色/颜色、合并/解并说话人，或单段改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 
 若需要前端热更新开发（`http://localhost:5173`，自动将 `/api` 和 `/ws` 代理至 `127.0.0.1:8765`）：
 
@@ -185,8 +186,9 @@ uv run --frozen sidear serve
 | `--sys` / `--no-sys` | `--sys`（开启） | 开关系统回环采集（`track=sys`、`role=ambient`） |
 | `--sys-device <NAME>` | 系统默认 monitor | 指定回环设备/monitor 名（Linux 优先 `@DEFAULT_MONITOR@`，回退 `RDPSink.monitor`） |
 | `--include-pid <PID>` | 未设置（排己进程树） | Windows 指定采集单进程树 PID（`INCLUDE_TARGET_PROCESS_TREE`） |
-| `--mic` / `--no-mic` | `--no-mic`（关闭） | 连续环境麦克风采集（默认关闭防声学回环，戴耳机时按需开启） |
+| `--mic` / `--no-mic` | `--no-mic`（关闭） | 连续环境麦克风采集（与 `--sys` 同开时自动启用 WebRTC AEC3 消除外放回声） |
 | `--mic-device <NAME>` | 系统默认麦克风 | 指定麦克风设备名 |
+| `--aec` / `--no-aec` | `--aec`（双轨默认开启） | 纯 Rust WebRTC AEC3 回声消除（用 `sys` 作远端参考消除 `mic` 外放串音） |
 | `--play` / `--no-play` | `--play`（开启） | 单一播报权 `<25ms` 可打断 `media.out` 播放器 |
 | `--ptt` / `--no-ptt` | `--ptt`（开启） | 私有 `?role=query` PTT 轨（按下打断播报，松开发送 `{"type":"eos"}`） |
 | `--ptt-key <KEY>` | `F9`（Win）/ `Enter`（Linux） | PTT 触发键（Windows `WH_KEYBOARD_LL` 全局热键，Linux 终端切换） |

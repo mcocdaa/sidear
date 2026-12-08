@@ -4,6 +4,7 @@
 //! mic (`mic`), Push-to-Talk private query track (`ptt`, `?role=query`),
 //! Single Playback Authority (`media.out`), and optional RAII audio ducking.
 
+mod aec;
 mod backend;
 mod config;
 mod playback;
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::aec::AecProcessor;
 use crate::backend::{CaptureConfig, CaptureKind, PttEvent, CAPTURE_SAMPLE_RATE};
 use crate::config::Config;
 use crate::playback::run_playback_loop;
@@ -80,9 +82,11 @@ async fn main() {
         );
     }
 
+    let aec_active = cfg.sys && cfg.mic && cfg.aec;
     info!(
         server = %cfg.server, session = %cfg.session,
-        sys = cfg.sys, mic = cfg.mic, play = cfg.play, ptt = cfg.ptt, chunk_ms = cfg.chunk_ms,
+        sys = cfg.sys, mic = cfg.mic, aec = aec_active, play = cfg.play, ptt = cfg.ptt,
+        chunk_ms = cfg.chunk_ms,
         "starting sidear-io"
     );
 
@@ -114,6 +118,13 @@ async fn main() {
     };
 
     // 2. Self-excluded system loopback capture (`sys`, role=ambient).
+    // When dual-track AEC3 is active, mirror `sys` PCM into a bounded non-blocking channel.
+    let (aec_ref_tx, aec_ref_rx) = if aec_active {
+        let (tx, rx) = mpsc::channel::<Bytes>(64);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     if cfg.sys {
         let cap_cfg = CaptureConfig {
             kind: CaptureKind::Loopback {
@@ -144,6 +155,9 @@ async fn main() {
                             _ = fc.cancelled() => None,
                             c = pcm_rx.recv() => c,
                         } {
+                            if let Some(ref tx) = aec_ref_tx {
+                                let _ = tx.try_send(pcm.clone());
+                            }
                             let _ = uploader.try_send_pcm(pcm);
                         }
                     }),
@@ -179,6 +193,10 @@ async fn main() {
                     cancel.clone(),
                 );
                 let (gate_tx, gate_rx) = mpsc::channel::<bool>(16);
+                let aec_pipe = aec_ref_rx.map(|rx| {
+                    info!("WebRTC AEC3 echo cancellation active on mic (far-end reference: sys)");
+                    (AecProcessor::new(), rx)
+                });
                 tasks.extend([
                     cap_handle,
                     up_handle,
@@ -187,6 +205,7 @@ async fn main() {
                         gate_rx,
                         mic_up,
                         ptt_uploader.clone(),
+                        aec_pipe,
                         cancel.clone(),
                     )),
                 ]);
@@ -259,27 +278,61 @@ async fn wait_for_shutdown_signal() {
 }
 
 /// Routes continuous mic capture between public `mic` (`ambient`) and private `ptt` (`query`),
-/// strictly draining buffered chunks to the outgoing track before flipping `ptt_active`.
+/// applying optional WebRTC AEC3 echo cancellation and strictly draining buffered chunks to
+/// the outgoing track before flipping `ptt_active`.
 async fn run_mic_router(
     mut pcm_rx: mpsc::Receiver<Bytes>,
     mut gate_rx: mpsc::Receiver<bool>,
     mic_up: AudioUploader,
     ptt_up: Option<AudioUploader>,
+    mut aec_pipe: Option<(AecProcessor, mpsc::Receiver<Bytes>)>,
     cancel: CancellationToken,
 ) {
     let mut ptt_active = false;
+    let process_mic =
+        |aec: &mut Option<(AecProcessor, mpsc::Receiver<Bytes>)>, pcm: Bytes| -> Bytes {
+            let Some((proc, ref_rx)) = aec.as_mut() else {
+                return pcm;
+            };
+            while let Ok(far) = ref_rx.try_recv() {
+                proc.feed_render_pcm(&far);
+            }
+            proc.process_capture_pcm(&pcm)
+        };
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
+            ref_chunk = async {
+                match aec_pipe.as_mut() {
+                    Some((_, rx)) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match ref_chunk {
+                Some(far) => {
+                    if let Some((proc, _)) = aec_pipe.as_mut() {
+                        proc.feed_render_pcm(&far);
+                    }
+                }
+                None => {
+                    // `sys` sender closed; keep routing clean mic directly.
+                    aec_pipe = None;
+                }
+            },
             gate = gate_rx.recv() => match gate {
                 Some(true) if !ptt_active => {
-                    while let Ok(pcm) = pcm_rx.try_recv() { let _ = mic_up.try_send_pcm(pcm); }
+                    while let Ok(pcm) = pcm_rx.try_recv() {
+                        let out = process_mic(&mut aec_pipe, pcm);
+                        if !out.is_empty() { let _ = mic_up.try_send_pcm(out); }
+                    }
                     ptt_active = true;
                 }
                 Some(false) | None if ptt_active => {
                     while let Ok(pcm) = pcm_rx.try_recv() {
-                        if let Some(up) = &ptt_up { let _ = up.try_send_pcm(pcm); }
+                        let out = process_mic(&mut aec_pipe, pcm);
+                        if !out.is_empty() {
+                            if let Some(up) = &ptt_up { let _ = up.try_send_pcm(out); }
+                        }
                     }
                     ptt_active = false;
                     if let Some(up) = &ptt_up { up.send_eos().await; }
@@ -288,9 +341,15 @@ async fn run_mic_router(
             },
             chunk = pcm_rx.recv() => match chunk {
                 Some(pcm) if ptt_active => {
-                    if let Some(up) = &ptt_up { let _ = up.try_send_pcm(pcm); }
+                    let out = process_mic(&mut aec_pipe, pcm);
+                    if !out.is_empty() {
+                        if let Some(up) = &ptt_up { let _ = up.try_send_pcm(out); }
+                    }
                 }
-                Some(pcm) => { let _ = mic_up.try_send_pcm(pcm); }
+                Some(pcm) => {
+                    let out = process_mic(&mut aec_pipe, pcm);
+                    if !out.is_empty() { let _ = mic_up.try_send_pcm(out); }
+                }
                 None => return,
             }
         }
@@ -454,6 +513,7 @@ mod tests {
             gate_rx,
             mic_up,
             Some(ptt_up),
+            None,
             cancel.clone(),
         ));
         assert_eq!(

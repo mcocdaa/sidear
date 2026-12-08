@@ -80,6 +80,13 @@ struct Cli {
     #[arg(long)]
     mic_device: Option<String>,
 
+    /// Enable WebRTC AEC3 acoustic echo cancellation on `mic` using `sys` reference (default: enabled when both `--sys` and `--mic` are on).
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_aec")]
+    aec: bool,
+    /// Disable WebRTC AEC3 acoustic echo cancellation on `mic`.
+    #[arg(long = "no-aec", action = ArgAction::SetTrue, overrides_with = "aec")]
+    no_aec: bool,
+
     /// Enable Single Playback Authority `media.out` player (default: enabled).
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_play")]
     play: bool,
@@ -117,6 +124,7 @@ pub struct Config {
     pub include_pid: Option<u32>,
     pub mic: bool,
     pub mic_device: Option<String>,
+    pub aec: bool,
     pub play: bool,
     pub ptt: bool,
     pub ptt_key: String,
@@ -134,6 +142,7 @@ impl From<Cli> for Config {
             include_pid: cli.include_pid,
             mic: cli.mic,
             mic_device: cli.mic_device,
+            aec: !cli.no_aec,
             play: !cli.no_play,
             ptt: !cli.no_ptt,
             ptt_key: cli.ptt_key,
@@ -169,6 +178,7 @@ mod tests {
         assert_eq!(cfg.session, DEFAULT_SESSION);
         assert!(cfg.sys);
         assert!(!cfg.mic, "continuous ambient mic must default OFF");
+        assert!(cfg.aec, "AEC3 must default ON for dual-track capture");
         assert!(cfg.play);
         assert!(cfg.ptt);
         assert_eq!(cfg.duck, None);
@@ -189,6 +199,7 @@ mod tests {
             "sidear-io",
             "--no-sys",
             "--mic",
+            "--no-aec",
             "--no-play",
             "--no-ptt",
             "--duck",
@@ -201,6 +212,7 @@ mod tests {
         .unwrap();
         assert!(!cfg.sys);
         assert!(cfg.mic);
+        assert!(!cfg.aec);
         assert!(!cfg.play);
         assert!(!cfg.ptt);
         assert_eq!(cfg.duck, Some(0.15));

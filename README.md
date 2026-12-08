@@ -48,7 +48,7 @@ flowchart LR
 - **Local = C/S, strict session lookup & live composition**: Defaults to `127.0.0.1:8765` (switch to a remote Sidear host with zero core forks). Unknown `session_id` strictly returns HTTP `404` / WS close `4404` (`ValueError` in `McpBridge`); `SessionManager` owns attached `SidearRuntime` lifecycles and `SidearRuntime` supports live `attach_*` / `detach_*` plugin composition.
 - **Track-isolated speakers with retroactive merge/unmerge**: Speakers on `ambient` tracks start track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`) with a unified 8-color palette and can be renamed, merged, or unmerged (`merge_into: ""`) via `speaker.updated`, retroactively updating all subtitle history.
 
-See [design/architecture.md](design/architecture.md) for the single-path kernel specification and [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, and verified platform constraints.
+See [design/architecture.md](design/architecture.md) for the single-path kernel specification, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, and [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md) for the v0.2 AEC3 + streaming diarization + fast CLI upgrade.
 
 ---
 
@@ -70,8 +70,8 @@ Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O + L2** locks the mini
 |---|---|---|
 | **Core** | `AudioRingBuffer` (memory-only default, per-track `TrackRole` & `sample_rate`, private `query` skips WAV), progressive memory-only `MediaStore`, `EventBus` (9 canonical events, `_log` excludes `audio.chunk`/`transcript.delta`, explicit `("*",)` wildcard, bounded UI streams, atomic `seq`) + `GatePolicy`, `SessionContext` (`inputs`, `t_session`, `Card.reply_to`, `MediaOut`) + `SpeakerRegistry` + `SessionManager` (runtime ownership), live attach/detach `SidearRuntime` | Thin declarative preset loader outside `core/` |
 | **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, `/export?format=md\|json`, persistent `?role=` WS; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools) | Authenticated remote gateway (external proxy) |
-| **Sources & Audio I/O** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`), unified Rust host sidecar **`sidear-io/`** (Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with half-duplex anti-loop gate + Windows WASAPI self-excluded loopback, `WH_KEYBOARD_LL` / terminal PTT defaulting to `F9` on Windows / `Enter` on Linux, `<25ms` interruptible `media.out` playback, crash-safe Windows ducking) | macOS `CATapDescription` backend in `sidear-io` |
-| **Processors** | **ASR**: `DeepSeekASRProcessor` (BYO DeepSeek ASR API, per-track RMS VAD, `TrackRole.QUERY` EOS-only privacy flush), `MockASRProcessor` · **L2 Fast-Track & TTS**: `LLMProcessor` + 3-tier bounded `context_window` + `notes`/`qa`/`secretary` presets, `OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 Slow-Track Agent**: read-only sandboxed `AgentProcessor` (`CodexAppServerDriver` with hermetic isolated `CODEX_HOME`, env scrubbing & watermark push wakeup; external clients like `agy` connect manually to `/mcp` or `sidear mcp`) | Optional L1 upgrade when `<500ms` live translation or single-track diarization is needed: `Silero VAD` (32ms) + streaming WS ASR (Soniox / Doubao SAUC / local Sherpa-ONNX); optional local `sherpa-onnx` TTS; L3: thin scenario presets & specialist `AudioLLMProcessor` |
+| **Sources & Audio I/O** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}`), unified Rust host sidecar **`sidear-io/`** (pure-Rust `sonora` WebRTC AEC3 on `--sys`+`--mic` cancelling loudspeaker echo with full-duplex double-talk, Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with half-duplex anti-loop gate + Windows WASAPI self-excluded loopback, `WH_KEYBOARD_LL` / terminal PTT defaulting to `F9` on Windows / `Enter` on Linux, `<25ms` interruptible `media.out` playback, crash-safe Windows ducking) | macOS `CATapDescription` backend in `sidear-io` |
+| **Processors** | **ASR**: `XfyunASRProcessor` (iFlytek RTASR LLM streaming WebSocket, `<500ms` captions, `role_type=2` word-level speaker diarization, lazy connect + 300s idle auto-close, `TrackRole.QUERY` isolation), `DeepSeekASRProcessor` (BYO DeepSeek ASR API, pipelined per-track RMS VAD with onset `t_session`), `MockASRProcessor` · **L2 Fast-Track & TTS**: `LLMProcessor` + 3-tier bounded `context_window` + `notes`/`qa`/`secretary` presets, `OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 Slow-Track Agent**: read-only sandboxed `AgentProcessor` (`CodexAppServerDriver` with hermetic isolated `CODEX_HOME`, env scrubbing & watermark push wakeup; external clients like `agy` connect manually to `/mcp` or `sidear mcp`) | Additional streaming ASR providers (Soniox / Doubao SAUC / local Sherpa-ONNX); optional local `sherpa-onnx` TTS; L3: thin scenario presets & specialist `AudioLLMProcessor` |
 | **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), opt-in `JsonlArchiveSink` + `render_markdown` (`GET /api/sessions/{id}/export?format=md\|json`), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, and lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions, CC Focus Mode, speaker rename/merge/unmerge, IME-safe "Ask AI" `user.input`, streaming Web Audio `audio/pcm` + container `media.out` playback muted by default, 1-click Export Markdown) | Downstream sync integrations (e.g. [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
 
 ---
@@ -125,22 +125,23 @@ uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
 # 3. Pure stdio Live MCP server for CLI agents (agy / codex); for Streamable HTTP /mcp, use `sidear serve`
 uv run --frozen sidear mcp
 
-# 4. Thin HTTP client CLI against a running `sidear serve` (zero MCP config; per-session opt-in for any agent)
+# 4. Thin HTTP/SSE client CLI against a running `sidear serve` (zero MCP config; per-session opt-in for any agent)
 sidear read                                # incremental transcript (prints next="--since-seq N")
-sidear read --since-seq 42                 # fetch only new segments after seq 42
-sidear read --what md                      # full rendered Markdown export
-sidear speaker sys:spk_1 --name Candidate  # rename speaker retroactively
+sidear wait --since-seq 42 --idle-ms 2000  # block on SSE until new finalized segments arrive & pause
+sidear read --what md --no-cards           # clean Markdown transcript export without companion cards
+sidear speaker sys:spk_1 --name Candidate  # rename speaker retroactively (--seg ID reassigns 1 segment)
 sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (body '-' reads stdin)
 ```
 
 | Command | Role | Options |
 |---|---|---|
-| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr deepseek\|mock] [--fast] [--context KEY=PATH]` |
-| `sidear read` | Thin HTTP client reading live transcript (`--since-seq`), Markdown, speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--json] [--server URL] [--session ID]` |
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr xfyun\|deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear read` | Thin HTTP client reading live transcript (`--since-seq`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear wait` | Block on live SSE until new finalized segments arrive & pause (or timeout), returning incremental transcript | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
-| `sidear speaker <id>` | Rename, set role/color, or merge/unmerge a speaker on a running server | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--json] [--server URL] [--session ID]` |
+| `sidear speaker <id>` | Rename, set role/color, merge/unmerge a speaker, or reassign individual segment(s) | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 
 For frontend development with hot reload (`http://localhost:5173`, proxying `/api` and `/ws` to `127.0.0.1:8765`):
 
@@ -185,8 +186,9 @@ uv run --frozen sidear serve
 | `--sys` / `--no-sys` | `--sys` (enabled) | Toggle system loopback capture (`track=sys`, `role=ambient`) |
 | `--sys-device <NAME>` | OS default monitor | Optional loopback device/monitor name (Linux tries `@DEFAULT_MONITOR@`, then `RDPSink.monitor`) |
 | `--include-pid <PID>` | unset (exclude self tree) | Windows per-process loopback PID (`INCLUDE_TARGET_PROCESS_TREE`) |
-| `--mic` / `--no-mic` | `--no-mic` (disabled) | Continuous ambient mic capture (opt-in on headphones to avoid acoustic loops) |
+| `--mic` / `--no-mic` | `--no-mic` (disabled) | Continuous ambient mic capture (with automatic WebRTC AEC3 when `--sys` is also enabled) |
 | `--mic-device <NAME>` | OS default mic | Optional microphone device name |
+| `--aec` / `--no-aec` | `--aec` (enabled with `--sys` + `--mic`) | Pure-Rust WebRTC AEC3 acoustic echo cancellation on `mic` using `sys` as far-end reference |
 | `--play` / `--no-play` | `--play` (enabled) | Single Playback Authority `<25ms` interruptible `media.out` player |
 | `--ptt` / `--no-ptt` | `--ptt` (enabled) | Private `?role=query` PTT track (interrupts playback on press, flushes `{"type":"eos"}` on release) |
 | `--ptt-key <KEY>` | `F9` (Win) / `Enter` (Linux) | PTT trigger key (Windows `WH_KEYBOARD_LL` hotkey or Linux terminal toggle) |
