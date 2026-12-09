@@ -104,6 +104,8 @@ cd web && npm install && npm run build && cd ..
 
 ### 2. 启动、回放与 MCP 桥接
 
+在终端运行 `sidear help` 查看命令，`sidear help serve` 查看转写模式和启动示例。采集端支持 `--help`。服务启动后，浏览器工具栏的 **Help** 会显示当前会话实际使用的转写模式，以及 Windows 和 Linux 的采音命令。
+
 > 提示：本地运行建议加上 `uv run --frozen ...`，可直接使用锁定的依赖环境而不改写 `uv.lock`。
 
 ```bash
@@ -133,11 +135,13 @@ sidear speaker sys:spk_1 --name 候选人     # 回溯改名（加 --seg ID 可�
 sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（body 传 '-' 从 stdin 读）
 ```
 
+**DeepSeek 转写与本地音色分人**。在服务端执行 `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized`。各轨分别按说话人切原音，字幕定稿沿用同一轨道内已识别的音色编号。临时字幕的音色待定，同时发声的片段可能保留为重叠或未知。需要配置 `DEEPSEEK_API_KEY`，并在 `~/.local/share/sidear/models`（可用 `SIDEAR_SPEAKER_MODELS` 指定）放好两个文件。将 [Pyannote 分段模型](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx) 保存为 `segmentation.onnx`，[3D-Speaker 中文声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx) 保存为 `embedding.onnx`。
+
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr xfyun\|deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回（替代外部 Agent 轮询） | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
@@ -178,6 +182,8 @@ uv run --frozen sidear serve
 # 可选：仅采集指定进程树、压低其他应用音量至 15%，并改用 F8 触发 PTT
 .\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F8
 ```
+
+外放双轨联测使用 `--sys --mic --no-play --no-ptt`。Windows 采集端与服务端分别核对版本。当前源码构建支持 `--version`，旧下载可用 `Get-FileHash` 对照发布页校验和。启动日志中的 `aec_requested` 表示请求启用。看到后续的 `WebRTC AEC3 echo cancellation active on mic` 表示两路设备打开且消回声已接入。
 
 | 选项 | 默认值 | 用途 |
 |---|---|---|

@@ -4,11 +4,13 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { WebAudioPlayer } from './audioPlayer.ts';
 import { SidearClient, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
+import { HelpDialog } from './HelpDialog.tsx';
 import faviconUrl from './favicon.svg';
 import {
   IconArrowDown,
   IconDownload,
   IconFocus,
+  IconHelp,
   IconMinus,
   IconMoon,
   IconPanelRight,
@@ -62,6 +64,7 @@ export function App() {
   const [fontIdx, setFontIdx] = useState(1);
   const [isDark, setIsDark] = useState(detectDarkTheme);
   const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [pausedScroll, setPausedScroll] = useState(false);
   const [webAudio, setWebAudio] = useState(readWebAudioPref);
   const [audioNotice, setAudioNotice] = useState<AudioNotice | null>(null);
@@ -198,7 +201,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || editingSpeaker) return;
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || editingSpeaker || helpOpen) return;
       const el = e.target as HTMLElement | null;
       if (el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? '')) return;
       if (e.key === 'Escape' && focusMode) {
@@ -217,7 +220,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingSpeaker, focusMode]);
+  }, [editingSpeaker, focusMode, helpOpen]);
 
   const segments = store.segments;
   const lastFinal = segments.findLast((s) => s.is_final && s.text.trim());
@@ -328,6 +331,9 @@ export function App() {
           >
             {isDark ? <IconSun /> : <IconMoon />}
           </button>
+          <button type="button" class="btn" aria-label="Help" aria-haspopup="dialog" title="Session help" onClick={() => setHelpOpen(true)}>
+            <IconHelp /><span class="btn-label">Help</span>
+          </button>
         </div>
       </header>
 
@@ -410,6 +416,7 @@ export function App() {
         )}
       </div>
 
+      {helpOpen && <HelpDialog client={client} connected={healthy} onClose={() => setHelpOpen(false)} />}
       {editingSpeaker && (
         <SpeakerDialog key={editingSpeaker} speakerId={editingSpeaker} store={store} client={client} onClose={() => setEditingSpeaker(null)} />
       )}

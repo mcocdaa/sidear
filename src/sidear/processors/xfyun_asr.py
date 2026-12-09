@@ -317,6 +317,7 @@ class XfyunASRProcessor(Processor):
     - Isolates ``TrackRole.QUERY`` (PTT) tracks into ``user.input(modality="voice")``.
     """
 
+    asr_mode = "xfyun"
     subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
 
@@ -540,46 +541,57 @@ class XfyunASRProcessor(Processor):
 
         if is_speech:
             state.last_speech_mono = now_mono
+        elif now_mono - state.last_speech_mono >= self.idle_timeout_sec:
+            # Let the sender drain queued audio and close even if the device keeps
+            # delivering silent packets faster than the socket consumes them.
+            return
         self._enqueue_pcm(state, pcm)
 
     async def _iter_frames(self, state: _TrackStream) -> AsyncIterator[bytes]:
-        """Yield 1280-byte 40ms frames, padding silence keepalive until EOS or idle timeout."""
+        """Send one frame per monotonic deadline, including ambient silence during gaps."""
         buf = bytearray()
         is_query = state.role == TrackRole.QUERY
-        while not self._stopping:
-            while len(buf) >= XFYUN_FRAME_BYTES:
-                frame = bytes(buf[:XFYUN_FRAME_BYTES])
+        loop = asyncio.get_running_loop()
+        interval = self.frame_interval_sec
+        deadline = loop.time() + interval
+        eos = False
+        while not eos and not self._stopping:
+            while len(buf) < XFYUN_FRAME_BYTES:
+                try:
+                    item = state.pcm_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    if is_query:
+                        item = await state.pcm_queue.get()
+                    elif time.monotonic() - state.last_speech_mono >= self.idle_timeout_sec:
+                        eos = True
+                        break
+                    else:
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                item = await state.pcm_queue.get()
+                        except TimeoutError:
+                            break
+                if item is None:
+                    eos = True
+                    break
+                buf.extend(item)
+
+            if eos and not buf:
+                return
+            if (delay := deadline - loop.time()) > 0:
+                await asyncio.sleep(delay)
+            # Absorb normal write/scheduler overhead without replaying missed ticks
+            # in a burst after a long stall or a paused private query.
+            now = loop.time()
+            if now - deadline >= interval:
+                deadline = now
+            deadline += interval
+            if buf:
+                frame = bytes(buf[:XFYUN_FRAME_BYTES]).ljust(XFYUN_FRAME_BYTES, b"\x00")
                 del buf[:XFYUN_FRAME_BYTES]
                 yield frame
-                if self.frame_interval_sec > 0:
-                    await asyncio.sleep(self.frame_interval_sec)
-
-            if (
-                not is_query
-                and (time.monotonic() - state.last_speech_mono) >= self.idle_timeout_sec
-            ):
-                logger.info(
-                    "XfyunASRProcessor(%s) idle for %.0fs; closing stream to stop billing",
-                    state.track,
-                    self.idle_timeout_sec,
-                )
-                break
-
-            wait_sec = max(self.frame_interval_sec, 0.01)
-            try:
-                item = await asyncio.wait_for(state.pcm_queue.get(), timeout=wait_sec)
-            except TimeoutError:
-                if not is_query:
-                    yield _SILENCE_FRAME
-                continue
-            if item is None:
-                if buf:
-                    if len(buf) < XFYUN_FRAME_BYTES:
-                        buf.extend(b"\x00" * (XFYUN_FRAME_BYTES - len(buf)))
-                    yield bytes(buf[:XFYUN_FRAME_BYTES])
-                    buf.clear()
-                break
-            buf.extend(item)
+            else:
+                yield _SILENCE_FRAME
 
     async def _run_stream(self, ctx: SessionContext, state: _TrackStream, stream_id: int) -> None:
         try:
@@ -590,21 +602,33 @@ class XfyunASRProcessor(Processor):
             state.active = False
             return
 
-        url = build_xfyun_ws_url(
-            app_id,
-            api_key,
-            api_secret,
-            base_url=self.base_url,
-            lang=self.lang,
-            role_type=self.role_type if state.role != TrackRole.QUERY else "0",
-            feature_ids=self.feature_ids if state.role != TrackRole.QUERY else None,
-        )
         session_id_box: list[str] = []
         last_seen = asyncio.Event()
 
         try:
-            self.connect_count += 1
-            async with self._ws_connect(url) as ws:
+            async with contextlib.AsyncExitStack() as stack:
+                for attempt in range(2):
+                    url = build_xfyun_ws_url(
+                        app_id,
+                        api_key,
+                        api_secret,
+                        base_url=self.base_url,
+                        lang=self.lang,
+                        role_type=self.role_type if state.role != TrackRole.QUERY else "0",
+                        feature_ids=self.feature_ids if state.role != TrackRole.QUERY else None,
+                    )
+                    self.connect_count += 1
+                    try:
+                        ws = await stack.enter_async_context(self._ws_connect(url))
+                        break
+                    except (TimeoutError, OSError):
+                        if attempt:
+                            raise
+                        # No bytes have been sent. Keep speech queued during this handshake.
+                        self.error_count += 1
+                        logger.warning(
+                            "Retrying XfyunASRProcessor(%s) opening handshake", state.track
+                        )
                 recv_task = asyncio.create_task(
                     self._recv_loop(ctx, state, stream_id, ws, session_id_box, last_seen),
                     name=f"sidear-xfyun-recv-{state.track}-{stream_id}",

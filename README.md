@@ -104,6 +104,8 @@ cd web && npm install && npm run build && cd ..
 
 ### 2. Run Sidear
 
+Use `sidear help` to list commands and `sidear help serve` for transcription modes and startup examples. The host capture tool supports `--help`. With the server running, open **Help** in the browser toolbar to see the session’s active transcription mode and capture commands for Windows and Linux.
+
 > Tip: Use `uv run --frozen ...` locally to run against the locked environment without re-resolving `uv.lock`.
 
 ```bash
@@ -133,11 +135,13 @@ sidear speaker sys:spk_1 --name Candidate  # rename speaker retroactively (--seg
 sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (body '-' reads stdin)
 ```
 
+**DeepSeek ASR with local speaker diarization.** Run `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized`. Final captions use per-track voice profiles and separately transcribed turns. Live previews have provisional attribution. Overlapping voices may be marked as overlapping or unknown. Set `DEEPSEEK_API_KEY` and put the [pyannote segmentation model](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx) and [Chinese 3D-Speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx) in `~/.local/share/sidear/models` as `segmentation.onnx` and `embedding.onnx`. Override the directory with `SIDEAR_SPEAKER_MODELS`.
+
 | Command | Role | Options |
 |---|---|---|
-| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr xfyun\|deepseek\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|mock] [--fast] [--context KEY=PATH]` |
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | Thin HTTP client reading live transcript (`--since-seq`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | Block on live SSE until new finalized segments arrive & pause (or timeout), returning incremental transcript | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
@@ -178,6 +182,8 @@ uv run --frozen sidear serve
 # Optional: capture one process tree, duck other apps to 15%, and bind F8 for PTT
 .\sidear-io-windows-x86_64.exe --include-pid 12345 --duck 0.15 --ptt-key F8
 ```
+
+For speakerphone tests, run `--sys --mic --no-play --no-ptt`. Verify the Windows executable separately from the server. Use `--version` on current builds or compare `Get-FileHash` with the release checksum for older downloads. The startup log reports `aec_requested`. The subsequent `WebRTC AEC3 echo cancellation active on mic` message confirms that both capture devices opened and the filter is attached.
 
 | Flag | Default | Purpose |
 |---|---|---|

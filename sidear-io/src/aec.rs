@@ -1,9 +1,12 @@
-//! Pure-Rust WebRTC AEC3 + noise suppression pipeline for `sidear-io`.
+//! Pure-Rust WebRTC AEC3 echo cancellation pipeline for `sidear-io`.
 //!
 //! When both `--sys` (far-end loopback) and `--mic` (near-end microphone) are active,
 //! feeds `sys` frames as the far-end render reference into `sonora` WebRTC AEC3 so
 //! loudspeaker echo leaking into the microphone is cancelled before PCM reaches the
 //! Sidear kernel or ASR — while preserving full-duplex double-talk.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use sonora::config::{EchoCanceller, HighPassFilter};
@@ -17,6 +20,7 @@ pub const AEC_FRAME_SAMPLES: usize = (CAPTURE_SAMPLE_RATE as usize) / 100;
 
 /// Streaming 16 kHz mono PCM16LE acoustic echo canceller backed by pure-Rust `sonora`.
 pub struct AecProcessor {
+    held_capture: VecDeque<(Instant, Bytes)>,
     apm: AudioProcessing,
     render_carry: Vec<i16>,
     capture_carry: Vec<i16>,
@@ -41,12 +45,39 @@ impl AecProcessor {
             .build();
         Self {
             apm,
+            held_capture: VecDeque::new(),
             render_carry: Vec::with_capacity(AEC_FRAME_SAMPLES * 4),
             capture_carry: Vec::with_capacity(AEC_FRAME_SAMPLES * 4),
             render_scratch: [0i16; AEC_FRAME_SAMPLES],
             capture_out: [0i16; AEC_FRAME_SAMPLES],
             render_frames_ahead: 0,
         }
+    }
+
+    /// Give the independently scheduled loopback callback a bounded head start.
+    /// Once an early mic frame is submitted to AEC3, a late reference cannot repair it.
+    pub fn hold_capture(&mut self, now: Instant, pcm: Bytes) {
+        self.held_capture
+            .push_back((now + Duration::from_millis(60), pcm));
+    }
+
+    pub fn capture_deadline(&self) -> Option<Instant> {
+        self.held_capture.front().map(|(at, _)| *at)
+    }
+
+    pub fn release_capture(&mut self) -> Option<Bytes> {
+        let (_, pcm) = self.held_capture.pop_front()?;
+        Some(self.process_capture_pcm(&pcm))
+    }
+
+    /// Pad a short final frame for the DSP and send only the real sample count.
+    pub fn finish_capture(&mut self) -> Bytes {
+        let tail = self.capture_carry.len();
+        if tail == 0 {
+            return Bytes::new();
+        }
+        self.capture_carry.resize(AEC_FRAME_SAMPLES, 0);
+        self.process_capture_pcm(&[]).slice(..tail * 2)
     }
 
     /// Feed far-end (`sys`) PCM16LE mono bytes as the echo reference signal.
@@ -166,43 +197,44 @@ mod tests {
 
     #[test]
     fn aec3_attenuates_delayed_loudspeaker_echo_strongly() {
-        let mut aec = AecProcessor::new();
-        let total_frames = 500; // 5.0 seconds
-        let total_samples = total_frames * AEC_FRAME_SAMPLES;
-        let far = synth_far_end(total_samples);
-        let delay_samples = 960; // 60ms acoustic loudspeaker-to-mic delay
-        let mut mic_raw = vec![0i16; total_samples];
-        for i in delay_samples..total_samples {
-            mic_raw[i] = (f64::from(far[i - delay_samples]) * 0.5) as i16;
-        }
-
-        let mut raw_tail = Vec::new();
-        let mut clean_tail = Vec::new();
-        for f in 0..total_frames {
-            let start = f * AEC_FRAME_SAMPLES;
-            let end = start + AEC_FRAME_SAMPLES;
-            let far_bytes = samples_to_bytes(&far[start..end]);
-            let mic_bytes = samples_to_bytes(&mic_raw[start..end]);
-            aec.feed_render_pcm(&far_bytes);
-            let out = aec.process_capture_pcm(&mic_bytes);
-            assert_eq!(out.len(), AEC_FRAME_SAMPLES * 2);
-            if f >= 350 {
-                raw_tail.extend_from_slice(&mic_bytes);
-                clean_tail.extend_from_slice(&out);
+        const FRAMES: usize = 500;
+        let far = synth_far_end(FRAMES * AEC_FRAME_SAMPLES);
+        let frame = |samples: &[i16], index: usize| {
+            let start = index * AEC_FRAME_SAMPLES;
+            samples_to_bytes(&samples[start..start + AEC_FRAME_SAMPLES])
+        };
+        // A WASAPI loopback callback may arrive after the mic has already captured its echo.
+        for (render_lag, echo_delay) in [(0, 6), (4, 3)] {
+            let mut aec = AecProcessor::new();
+            let start = Instant::now();
+            let mut mic = vec![0; far.len()];
+            for (near, reference) in mic[echo_delay * AEC_FRAME_SAMPLES..].iter_mut().zip(&far) {
+                *near = *reference / 2;
             }
+            let mut clean = Vec::new();
+            for i in 0..FRAMES + 10 {
+                let now = start + Duration::from_millis(i as u64 * 10);
+                if i >= render_lag && i - render_lag < FRAMES {
+                    aec.feed_render_pcm(&frame(&far, i - render_lag));
+                }
+                if i < FRAMES {
+                    aec.hold_capture(now, Bytes::from(frame(&mic, i)));
+                }
+                while aec.capture_deadline().is_some_and(|at| at <= now) {
+                    clean.extend_from_slice(&aec.release_capture().unwrap());
+                }
+            }
+            assert_eq!(clean.len(), mic.len() * 2);
+            let tail = 350 * AEC_FRAME_SAMPLES;
+            let raw_rms = pcm_rms(&samples_to_bytes(&mic[tail..]));
+            let clean_rms = pcm_rms(&clean[2 * tail..]);
+            let reduction_db = 20.0 * (raw_rms / clean_rms.max(1.0)).log10();
+            assert!(
+                reduction_db >= 15.0,
+                "render lag {}ms: {reduction_db:.1} dB",
+                render_lag * 10
+            );
         }
-
-        let rms_before = pcm_rms(&raw_tail);
-        let rms_after = pcm_rms(&clean_tail);
-        assert!(
-            rms_before > 1500.0,
-            "expected strong echo input: {rms_before}"
-        );
-        let reduction_db = 20.0 * (rms_before / rms_after.max(1.0)).log10();
-        assert!(
-            reduction_db >= 15.0,
-            "expected >=15 dB echo cancellation, got {reduction_db:.1} dB (before={rms_before:.1}, after={rms_after:.1})"
-        );
     }
 
     #[test]

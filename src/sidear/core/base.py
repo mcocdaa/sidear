@@ -141,6 +141,11 @@ class SidearRuntime:
             return next((item for item in items if item.id == target), None)
         return next((item for item in items if item is target), None)
 
+    @property
+    def processors(self) -> tuple[Processor, ...]:
+        """Currently attached processors, in attachment order."""
+        return tuple(self._processors)
+
     def list_plugins(self) -> dict[str, list[str]]:
         """Return currently attached plugin IDs grouped by role."""
         return {

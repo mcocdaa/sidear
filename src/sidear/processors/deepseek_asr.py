@@ -28,6 +28,7 @@ MAX_API_DURATION_MS = 115_000  # API limit is 120s (3.68 MiB PCM < 8 MiB limit).
 RETRYABLE_STATUS_CODES = frozenset({429, 503, 504})
 
 SpeakerResolver = Callable[[bytes, str], str]
+TurnSplitter = Callable[[bytes, str, int], list[tuple[int, int, str]]]
 
 
 def pcm16_rms(pcm: bytes) -> float:
@@ -102,6 +103,7 @@ class DeepSeekASRProcessor(Processor):
         max_utterance_ms: int = 12_000,
         emit_deltas: bool = True,
         speaker_resolver: SpeakerResolver | None = None,
+        turn_splitter: TurnSplitter | None = None,
         http_client: httpx.AsyncClient | None = None,
         processor_id: str = "deepseek-asr",
     ) -> None:
@@ -118,6 +120,9 @@ class DeepSeekASRProcessor(Processor):
         self.max_utterance_ms = min(max_utterance_ms, MAX_API_DURATION_MS)
         self.emit_deltas = emit_deltas
         self.speaker_resolver: SpeakerResolver | None = speaker_resolver
+        self._turn_splitter = turn_splitter
+        self.asr_mode = "deepseek-diarized" if turn_splitter is not None else "deepseek"
+        self._split_lock = asyncio.Lock()
         self._owns_client = http_client is None
         self._client: httpx.AsyncClient | None = http_client
         self._semaphore = asyncio.Semaphore(self.max_concurrency)
@@ -305,7 +310,13 @@ class DeepSeekASRProcessor(Processor):
         )
 
         is_query = role == TrackRole.QUERY
-        overlap_ms = min(max(0, self.overlap_ms), self.max_utterance_ms // 2)
+        # Labeled turns partition the audio; carrying a previous speaker into the next
+        # file would send that speech twice and can create a spurious short turn.
+        overlap_ms = (
+            min(max(0, self.overlap_ms), self.max_utterance_ms // 2)
+            if self._turn_splitter is None
+            else 0
+        )
         overlap_bytes = (
             int((overlap_ms / 1000.0) * bps) & ~1 if (carry_overlap and not is_query) else 0
         )
@@ -364,6 +375,19 @@ class DeepSeekASRProcessor(Processor):
             if stale_check is not None and stale_check():
                 return
             try:
+                if self._turn_splitter is not None and event_type == EventType.TRANSCRIPT_FINAL:
+                    await self._finalize_turns(
+                        self._turn_splitter,
+                        ctx,
+                        track,
+                        seg_id,
+                        pcm,
+                        sample_rate,
+                        t_start,
+                        t_session,
+                        wait_for,
+                    )
+                    return
                 text = await self._transcribe_pcm(pcm, track, sample_rate=sample_rate)
                 if wait_for is not None and not wait_for.done():
                     await asyncio.wait({wait_for})
@@ -380,7 +404,7 @@ class DeepSeekASRProcessor(Processor):
                 speaker_id = (
                     self.speaker_resolver(pcm, track)
                     if self.speaker_resolver is not None
-                    else "spk_1"
+                    else ("spk_unknown" if self._turn_splitter is not None else "spk_1")
                 )
                 await ctx.emit_transcript(
                     seg_id=seg_id,
@@ -400,6 +424,56 @@ class DeepSeekASRProcessor(Processor):
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    async def _finalize_turns(
+        self,
+        split: TurnSplitter,
+        ctx: SessionContext,
+        track: str,
+        seg_id: str,
+        pcm: bytes,
+        sample_rate: int,
+        t_start: float,
+        t_session: float | None,
+        wait_for: asyncio.Task[None] | None,
+    ) -> None:
+        # Update session speaker profiles in capture order, independently of HTTP latency.
+        async with self._split_lock:
+            try:
+                turns = await asyncio.to_thread(split, pcm, track, sample_rate)
+            except Exception:
+                logger.exception("Local speaker segmentation failed on %s", track)
+                turns = [(0, len(pcm) // SAMPLE_WIDTH, "spk_unknown")]
+        async with asyncio.TaskGroup() as group:
+            requests = [
+                group.create_task(
+                    self._transcribe_pcm(
+                        pcm[start * SAMPLE_WIDTH : end * SAMPLE_WIDTH],
+                        track,
+                        sample_rate=sample_rate,
+                    )
+                )
+                for start, end, _ in turns
+            ]
+            if wait_for is not None and not wait_for.done():
+                await asyncio.wait({wait_for})
+            # The first nonempty final replaces the live preview for this utterance.
+            emitted = 0
+            for (start, end, speaker), request in zip(turns, requests, strict=True):
+                text = await request
+                if not text:
+                    continue
+                await ctx.emit_transcript(
+                    seg_id=seg_id if emitted == 0 else f"{seg_id}_{emitted + 1}",
+                    track=track,
+                    speaker_id=speaker,
+                    text=text,
+                    t_start=t_start + start / sample_rate,
+                    t_end=t_start + end / sample_rate,
+                    t_session=None if t_session is None else t_session + start / sample_rate,
+                    source=self.id,
+                )
+                emitted += 1
 
     async def _transcribe_pcm(
         self, pcm: bytes, track: str, *, sample_rate: int = SAMPLE_RATE

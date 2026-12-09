@@ -79,6 +79,7 @@ export interface MediaOut {
 
 export interface SessionSnapshot {
   session_id: string;
+  asr_mode?: string;
   last_seq: number;
   speakers: Record<string, SpeakerProfile>;
   segments: TranscriptSegment[];

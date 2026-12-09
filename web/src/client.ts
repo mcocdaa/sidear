@@ -96,6 +96,17 @@ export class SidearClient {
     return this.url(`/export?format=${encodeURIComponent(format)}`);
   }
 
+  private fetchSnapshot(signal: AbortSignal): Promise<Response> {
+    return fetch(this.url('/snapshot'), { signal, cache: 'no-store' });
+  }
+
+  async readAsrMode(signal: AbortSignal): Promise<string | undefined> {
+    const res = await this.fetchSnapshot(signal);
+    if (!res.ok) return undefined;
+    const snap = await res.json() as SessionSnapshot;
+    return typeof snap.asr_mode === 'string' ? snap.asr_mode : undefined;
+  }
+
   private async postJson(path: string, body: unknown, action: string): Promise<void> {
     if (this.config.apiError) throw new Error(this.config.apiError);
     const res = await fetch(this.url(path), {
@@ -141,7 +152,7 @@ export class SidearClient {
     );
     this.abort = new AbortController();
     try {
-      const res = await fetch(this.url('/snapshot'), { signal: this.abort.signal });
+      const res = await this.fetchSnapshot(this.abort.signal);
       if (gen !== this.gen) return;
       if (res.status === 404) return this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
       if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);

@@ -34,6 +34,7 @@ class _MockTrackState:
 class MockASRProcessor(Processor):
     """Deterministic zero-key ASR processor for offline demos and tests."""
 
+    asr_mode = "mock"
     subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
 
