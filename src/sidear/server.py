@@ -281,7 +281,16 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/snapshot")
     async def get_snapshot(session_id: str) -> dict[str, Any]:
-        return _require_session(session_id).snapshot()
+        snapshot = _require_session(session_id).snapshot()
+        runtime = manager.get_runtime(session_id)
+        if runtime is not None:
+            modes = dict.fromkeys(
+                mode
+                for processor in runtime.processors
+                if isinstance(mode := getattr(processor, "asr_mode", None), str) and mode
+            )
+            snapshot["asr_mode"] = " + ".join(modes) or "none"
+        return snapshot
 
     @app.get("/api/sessions/{session_id}/transcript")
     async def get_transcript(

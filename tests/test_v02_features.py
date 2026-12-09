@@ -10,7 +10,9 @@ import math
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -33,7 +35,9 @@ from sidear.processors import (
     build_xfyun_ws_url,
     parse_xfyun_result,
     resample_pcm16_mono,
+    xfyun_asr,
 )
+from sidear.processors.xfyun_asr import XFYUN_FRAME_BYTES, _TrackStream
 from sidear.server import create_app
 
 
@@ -309,6 +313,90 @@ async def test_xfyun_processor_streaming_diarization_query_and_idle() -> None:
         await rt2.stop()
 
     assert idle_sockets and any(json.loads(t).get("end") is True for t in idle_sockets[0].sent_text)
+
+
+@pytest.mark.asyncio
+async def test_xfyun_frame_deadlines_include_socket_write_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+
+    async def advance(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(loop, "time", lambda: now)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    monkeypatch.setattr(xfyun_asr, "time", SimpleNamespace(monotonic=loop.time))
+    # Buffered speech and the pending EOS must survive an idle timeout mid-chunk.
+    asr = XfyunASRProcessor(idle_timeout_sec=0.08)
+    state = _TrackStream("mic", last_speech_mono=now)
+    source = [bytes([index]) * XFYUN_FRAME_BYTES for index in range(10)]
+    state.pcm_queue.put_nowait(b"".join(source))
+    state.pcm_queue.put_nowait(None)
+
+    sent = []
+    times = []
+    async for frame in asr._iter_frames(state):
+        times.append(now)
+        sent.append(frame)
+        await advance(0.002)
+    assert sent == source
+    assert [t - times[0] for t in times] == pytest.approx([i * 0.04 for i in range(10)])
+
+
+@pytest.mark.asyncio
+async def test_xfyun_gap_pads_partial_frame_before_silence() -> None:
+    asr = XfyunASRProcessor()
+    asr.frame_interval_sec = 0.005
+    state = _TrackStream("sys", last_speech_mono=time.monotonic())
+    half = b"v" * (XFYUN_FRAME_BYTES // 2)
+    state.pcm_queue.put_nowait(half)
+    frames = asr._iter_frames(state)
+    try:
+        assert await anext(frames) == half + bytes(len(half))
+        assert await anext(frames) == bytes(XFYUN_FRAME_BYTES)
+        state.pcm_queue.put_nowait(None)
+        assert await anext(frames, None) is None
+    finally:
+        await frames.aclose()
+
+
+@pytest.mark.asyncio
+async def test_xfyun_retries_open_without_losing_buffered_speech() -> None:
+    attempts = 0
+    ws = _FakeXfyunWebSocket([_xf_result([("你好", "1", "n")], ls=True)])
+
+    class TimedOutHandshake:
+        async def __aenter__(self) -> None:
+            raise TimeoutError
+
+        async def __aexit__(self, *_exc: object) -> None:
+            pass
+
+    def connect(_url: str) -> TimedOutHandshake | _FakeXfyunWebSocket:
+        nonlocal attempts
+        attempts += 1
+        return TimedOutHandshake() if attempts == 1 else ws
+
+    asr = XfyunASRProcessor(app_id="app", api_key="key", api_secret="secret", ws_connect=connect)
+    asr.frame_interval_sec = 0.001
+    ctx = SessionContext("handshake-retry")
+    runtime = SidearRuntime(ctx).add_processor(asr)
+    await runtime.start()
+    try:
+        original = _tone_pcm(0.2)
+        await ctx.push_audio("mic", original)
+        await ctx.end_track("mic")
+        await ctx.bus.drain()
+        await asr.wait_idle()
+        assert b"".join(ws.sent_binary) == original
+        assert attempts == asr.connect_count == 2
+        assert asr.error_count == 1
+        assert [s.text for s in ctx.get_segments(final_only=True)] == ["你好"]
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ function Svg({ class: cls, children }: { class?: string; children: ComponentChil
 export const IconMinus = (p: IconProps) => <Svg class={p.class}><path d="M5 12h14" /></Svg>;
 export const IconPlus = (p: IconProps) => <Svg class={p.class}><path d="M12 5v14M5 12h14" /></Svg>;
 export const IconClose = (p: IconProps) => <Svg class={p.class}><path d="M18 6 6 18M6 6l12 12" /></Svg>;
+export const IconHelp = (p: IconProps) => <Svg class={p.class}><circle cx="12" cy="12" r="9" /><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1.1.7-1.5 1-1.5 2.5M12 16h.01" /></Svg>;
 export const IconStop = (p: IconProps) => <Svg class={p.class}><rect x="6" y="6" width="12" height="12" rx="2" /></Svg>;
 export const IconArrowDown = (p: IconProps) => <Svg class={p.class}><path d="M12 5v14M19 12l-7 7-7-7" /></Svg>;
 export const IconArrowRight = (p: IconProps) => <Svg class={p.class}><path d="M5 12h14M13 6l6 6-6 6" /></Svg>;

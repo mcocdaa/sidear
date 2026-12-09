@@ -1,0 +1,95 @@
+"""Deterministic interval and session matching tests; no models are downloaded."""
+
+from __future__ import annotations
+
+import struct
+from types import SimpleNamespace
+
+from sidear.processors.speaker_turns import LocalSpeakerTurns
+
+
+class Segmentation:
+    sample_rate = 16_000
+
+    def __init__(self):
+        self.rows = []
+
+    def process(self, _samples):
+        return SimpleNamespace(sort_by_start_time=lambda: self.rows)
+
+
+class Embedding:
+    def create_stream(self):
+        return self
+
+    def accept_waveform(self, sample_rate, waveform):
+        self.samples = waveform
+
+    def input_finished(self):
+        pass
+
+    def is_ready(self, stream):
+        return True
+
+    def compute(self, stream):
+        return (1.0, 0.0) if sum(self.samples) > 0 else (0.0, 1.0)
+
+
+def detector():
+    obj = LocalSpeakerTurns.__new__(LocalSpeakerTurns)
+    obj._diarizer = Segmentation()
+    obj._extractor = Embedding()
+    obj._profiles = {}
+    return obj
+
+
+def segment(start, end, label):
+    return SimpleNamespace(start=start, end=end, speaker=label)
+
+
+def test_original_sample_offsets_overlap_and_track_local_matching():
+    obj = detector()
+    rate = 48_000
+    a = struct.pack("<h", 1000) * rate
+    b = struct.pack("<h", -1000) * rate
+    obj._diarizer.rows = [segment(0.1, 1.2, 7), segment(0.8, 1.9, 4)]
+    assert obj.split(a + b, "sys", rate) == [
+        (0, 38_400, "spk_1"),
+        (38_400, 57_600, "spk_overlap"),
+        (57_600, 96_000, "spk_2"),
+    ]
+    # The model may reuse any local label for an entirely different speaker.
+    obj._diarizer.rows = [segment(0.08, 0.95, 7)]
+    assert obj.split(b, "sys", rate) == [(0, rate, "spk_2")]
+    assert obj.split(b, "mic", rate) == [(0, rate, "spk_1")]
+    assert obj.split(a, "sys", rate) == [(0, rate, "spk_1")]
+
+
+def test_unidentified_speech_preserves_pcm_and_does_not_enroll():
+    obj = detector()
+    pcm = struct.pack("<h", 1000) * 16_000
+    assert obj.split(b"", "sys", 16_000) == []
+    assert obj.split(pcm, "sys", 16_000) == [(0, 16_000, "spk_unknown")]
+    obj._diarizer.rows = [segment(0.2, 0.35, 2), segment(0.6, 0.7, 5)]
+    assert obj.split(pcm, "sys", 16_000) == [(0, 16_000, "spk_unknown")]
+    assert not obj._profiles.get("sys")
+
+
+def test_brief_boundary_overlap_does_not_cut_out_a_subword():
+    obj = detector()
+    rate = 16_000
+    pcm = struct.pack("<h", 1000) * rate + struct.pack("<h", -1000) * rate
+    obj._diarizer.rows = [segment(0, 1.1, 2), segment(0.9, 2, 0)]
+    assert obj.split(pcm, "sys", rate) == [(0, rate, "spk_1"), (rate, 2 * rate, "spk_2")]
+
+
+def test_acoustic_change_can_split_a_long_merged_model_label():
+    obj = detector()
+    rate = 16_000
+    a = struct.pack("<h", 1000) * (3 * rate)
+    b = struct.pack("<h", -1000) * (3 * rate)
+    obj._diarizer.rows = [segment(0, 9, 0)]
+    turns = obj.split(a + b + a, "sys", rate)
+    assert [voice for _, _, voice in turns] == ["spk_1", "spk_2", "spk_1"]
+    assert turns[0][0] == 0 and turns[-1][1] == 9 * rate
+    assert turns[0][1] == turns[1][0] and turns[1][1] == turns[2][0]

@@ -419,12 +419,23 @@ def _attach_asr(runtime: SidearRuntime, asr_mode: str | None, *, emit_deltas: bo
                 "Set them in .env / environment or use --asr deepseek / --asr mock."
             )
         runtime.add_processor(XfyunASRProcessor(emit_deltas=emit_deltas))
-    elif resolved == "deepseek":
+    elif resolved in ("deepseek", "deepseek-diarized"):
         if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
             raise RuntimeError(
                 "DEEPSEEK_API_KEY is not set. Set it in .env / environment or use --asr mock."
             )
-        runtime.add_processor(DeepSeekASRProcessor(emit_deltas=emit_deltas))
+        split = None
+        if resolved == "deepseek-diarized":
+            from sidear.processors.speaker_turns import LocalSpeakerTurns
+
+            model_dir = Path(
+                os.environ.get("SIDEAR_SPEAKER_MODELS") or "~/.local/share/sidear/models"
+            ).expanduser()
+            split = LocalSpeakerTurns(
+                embedding_model=str(model_dir / "embedding.onnx"),
+                segmentation_model=str(model_dir / "segmentation.onnx"),
+            ).split
+        runtime.add_processor(DeepSeekASRProcessor(emit_deltas=emit_deltas, turn_splitter=split))
     elif resolved != "none":
         raise ValueError(f"Unsupported ASR mode: {resolved!r}")
 
@@ -994,20 +1005,63 @@ async def _run_speaker(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sidear",
-        description="Sidear — single-path real-time audio-semantic stream kernel.",
+        description=(
+            "Serve live captions, replay a WAV, or connect an agent to a session.\n"
+            "Run sidear-io on the Windows or Linux machine with the audio devices."
+        ),
+        epilog=(
+            "Start the server with sidear serve, then open http://127.0.0.1:8765/\n"
+            "For capture commands and speaker labels, see sidear help serve.\n"
+            "For any command, use sidear help COMMAND or sidear COMMAND --help."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"sidear {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_serve = sub.add_parser("serve", help="Run the HTTP / SSE / WS / Web Sink / MCP server.")
-    p_serve.add_argument("--host", default=os.environ.get("SIDEAR_HOST", "").strip() or "127.0.0.1")
+    asr_help = (
+        "xfyun streams captions with cloud speaker labels. deepseek transcribes speech "
+        "segments. deepseek-diarized splits turns locally before DeepSeek transcription. "
+        "mock emits test captions. Automatic selection tries xfyun, then deepseek, then mock."
+    )
+    speaker_setup = (
+        "deepseek-diarized needs DEEPSEEK_API_KEY and two local files, segmentation.onnx\n"
+        "and embedding.onnx, in ~/.local/share/sidear/models. Set SIDEAR_SPEAKER_MODELS\n"
+        "to use another model directory."
+    )
+    p_serve = sub.add_parser(
+        "serve",
+        help="Serve live captions, the HTTP API, and MCP over HTTP.",
+        description=(
+            "Accept audio from sidear-io and serve captions in a browser.\n"
+            "The default web app is http://127.0.0.1:8765/."
+        ),
+        epilog=(
+            "Start a server with local speaker labels\n"
+            "  uv run --frozen --extra speakers sidear serve --asr deepseek-diarized\n"
+            f"{speaker_setup}\n\n"
+            "Capture system sound and microphone in a second terminal on the audio host\n"
+            "  Windows PowerShell\n"
+            "    .\\sidear-io-windows-x86_64.exe --sys --mic --no-play --no-ptt\n"
+            "  Linux\n"
+            "    ./sidear-io-linux-x86_64 --sys --mic --no-play --no-ptt\n"
+            "On a different host, pass --server URL to sidear-io."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_serve.add_argument(
+        "--host",
+        default=os.environ.get("SIDEAR_HOST", "").strip() or "127.0.0.1",
+        help="Listen address (default $SIDEAR_HOST or 127.0.0.1).",
+    )
     p_serve.add_argument(
         "--port", type=int, default=None, help="Bind port (default: $SIDEAR_PORT or 8765)."
     )
     p_serve.add_argument(
         "--asr",
-        choices=["auto", "xfyun", "deepseek", "mock", "none"],
+        choices=["auto", "xfyun", "deepseek", "deepseek-diarized", "mock", "none"],
         default="auto",
+        help=f"{asr_help} Set none to disable transcription (default auto).",
     )
     p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
     p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
@@ -1065,16 +1119,47 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    p_replay = sub.add_parser("replay", help="Replay a WAV file to terminal CC subtitles.")
+    p_replay = sub.add_parser(
+        "replay",
+        help="Replay a WAV and print captions in this terminal.",
+        description="Replay a local WAV and print its captions at 1x speed by default.",
+        epilog=(
+            "Replay a WAV with local speaker labels\n"
+            "  uv run --frozen --extra speakers sidear replay sample.wav --asr deepseek-diarized\n"
+            f"{speaker_setup}\n"
+            "For browser captions, use sidear serve --replay sample.wav."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p_replay.add_argument("wav", type=Path, help="Path to local WAV file.")
-    p_replay.add_argument("--asr", choices=["xfyun", "deepseek", "mock"], default=None)
+    p_replay.add_argument(
+        "--asr", choices=["xfyun", "deepseek", "deepseek-diarized", "mock"], help=asr_help
+    )
     pacing = p_replay.add_mutually_exclusive_group()
     pacing.add_argument("--fast", action="store_true", help="Replay without 1x pacing.")
     pacing.add_argument("--realtime", action="store_true", help="1x real-time pacing (default).")
 
-    p_mcp = sub.add_parser("mcp", help="Run the Sidear Live MCP server over stdio.")
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run an MCP server over stdio for a local agent.",
+        description=(
+            "Launch this command from an MCP client for a dedicated session over stdio.\n"
+            "To use a running sidear serve session instead, connect to its /mcp endpoint."
+        ),
+        epilog=(
+            "Give a stdio client a WAV replay with local speaker labels\n"
+            "  uv run --frozen --extra speakers sidear mcp --replay sample.wav "
+            "--asr deepseek-diarized\n"
+            f"{speaker_setup}"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p_mcp.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay in bg.")
-    p_mcp.add_argument("--asr", choices=["xfyun", "deepseek", "mock"], default=None)
+    p_mcp.add_argument(
+        "--asr",
+        choices=["xfyun", "deepseek", "deepseek-diarized", "mock"],
+        help=f"Applies with --replay. {asr_help}",
+    )
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
     p_read = sub.add_parser(
@@ -1206,13 +1291,25 @@ def build_parser() -> argparse.ArgumentParser:
     for p in (p_serve, p_replay, p_mcp):
         p.add_argument("--session", default="default", help="Session ID.")
         p.add_argument("--context", action="append", default=[], metavar="[KEY=]PATH")
+    p_help = sub.add_parser("help", help="Show help for a command.")
+    p_help.add_argument("topic", nargs="?", choices=tuple(sub.choices), help="Command to explain.")
+    p_help.set_defaults(topics=sub.choices)
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
-    if load_env:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    options = raw[: raw.index("--")] if "--" in raw else raw
+    show_info = options[:1] == ["help"] or any(
+        arg in {"-h", "--help", "--version"} for arg in options
+    )
+    if load_env and not show_info:
         load_dotenv()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if args.command == "help":
+        (args.topics[args.topic] if args.topic else parser).print_help()
+        return 0
     handlers = {
         "serve": _run_serve,
         "replay": _run_replay,

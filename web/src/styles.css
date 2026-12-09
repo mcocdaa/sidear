@@ -210,6 +210,16 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .form-error { margin: 0; font-size: 13px; color: var(--err-fg); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
+.help-dialog { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow-y: auto; }
+.help-dialog section { display: grid; gap: 6px; min-width: 0; }
+.help-dialog h3, .help-dialog h4, .help-dialog p, .help-dialog pre { margin: 0; }
+.help-dialog h3 { font-size: 15px; }
+.help-dialog h4 { margin-top: 4px; color: var(--muted); font-size: 13px; }
+.help-dialog pre { padding: 8px; border-radius: 6px; background: var(--elevated); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.help-dialog p { overflow-wrap: anywhere; }
+.help-dialog a { color: var(--accent); }
+.help-mode { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+
 @media (max-width: 860px) {
   .topbar { padding: 8px 12px; gap: 8px; }
   .topbar-controls { gap: 6px; }
@@ -225,4 +235,10 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   .topbar-controls .btn, .topbar-controls .icon-btn { width: 30px; height: 30px; }
   .font-readout { display: none; }
   .session-pill { max-width: 112px; height: 28px; padding: 0 8px; }
+}
+
+@media (max-width: 480px) {
+  .topbar, .topbar-controls { flex-wrap: wrap; }
+  .topbar-left { flex-basis: 100%; }
+  .topbar-controls { flex-shrink: 1; }
 }

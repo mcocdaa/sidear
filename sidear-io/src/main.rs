@@ -82,10 +82,10 @@ async fn main() {
         );
     }
 
-    let aec_active = cfg.sys && cfg.mic && cfg.aec;
+    let aec_requested = cfg.sys && cfg.mic && cfg.aec;
     info!(
-        server = %cfg.server, session = %cfg.session,
-        sys = cfg.sys, mic = cfg.mic, aec = aec_active, play = cfg.play, ptt = cfg.ptt,
+        version = env!("CARGO_PKG_VERSION"), server = %cfg.server, session = %cfg.session,
+        sys = cfg.sys, mic = cfg.mic, aec_requested, play = cfg.play, ptt = cfg.ptt,
         chunk_ms = cfg.chunk_ms,
         "starting sidear-io"
     );
@@ -119,12 +119,7 @@ async fn main() {
 
     // 2. Self-excluded system loopback capture (`sys`, role=ambient).
     // When dual-track AEC3 is active, mirror `sys` PCM into a bounded non-blocking channel.
-    let (aec_ref_tx, aec_ref_rx) = if aec_active {
-        let (tx, rx) = mpsc::channel::<Bytes>(64);
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
+    let mut aec_ref_rx = None;
     if cfg.sys {
         let cap_cfg = CaptureConfig {
             kind: CaptureKind::Loopback {
@@ -139,6 +134,11 @@ async fn main() {
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Bytes>(64);
         match backend::spawn_capture(cap_cfg, pcm_tx, cancel.clone()).await {
             Ok(cap_handle) => {
+                let aec_ref_tx = aec_requested.then(|| {
+                    let (tx, rx) = mpsc::channel::<Bytes>(64);
+                    aec_ref_rx = Some(rx);
+                    tx
+                });
                 let (uploader, up_handle) = AudioUploader::spawn(
                     endpoint.clone(),
                     "sys",
@@ -194,7 +194,10 @@ async fn main() {
                 );
                 let (gate_tx, gate_rx) = mpsc::channel::<bool>(16);
                 let aec_pipe = aec_ref_rx.map(|rx| {
-                    info!("WebRTC AEC3 echo cancellation active on mic (far-end reference: sys)");
+                    info!(
+                        aec = true,
+                        "WebRTC AEC3 echo cancellation active on mic (far-end reference: sys)"
+                    );
                     (AecProcessor::new(), rx)
                 });
                 tasks.extend([
@@ -289,70 +292,95 @@ async fn run_mic_router(
     cancel: CancellationToken,
 ) {
     let mut ptt_active = false;
-    let process_mic =
-        |aec: &mut Option<(AecProcessor, mpsc::Receiver<Bytes>)>, pcm: Bytes| -> Bytes {
-            let Some((proc, ref_rx)) = aec.as_mut() else {
-                return pcm;
-            };
-            while let Ok(far) = ref_rx.try_recv() {
-                proc.feed_render_pcm(&far);
-            }
-            proc.process_capture_pcm(&pcm)
-        };
+    let mut gate_open = true;
     loop {
-        tokio::select! {
+        let uploader = if ptt_active {
+            ptt_up.as_ref()
+        } else {
+            Some(&mic_up)
+        };
+        let send = |pcm| {
+            if let Some(up) = uploader {
+                up.try_send_pcm(pcm);
+            }
+        };
+        let deadline = aec_pipe
+            .as_ref()
+            .and_then(|(aec, _)| aec.capture_deadline());
+        let next_gate = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return,
-            ref_chunk = async {
+            _ = cancel.cancelled() => None,
+            reference = async {
                 match aec_pipe.as_mut() {
                     Some((_, rx)) => rx.recv().await,
                     None => std::future::pending().await,
                 }
-            } => match ref_chunk {
-                Some(far) => {
-                    if let Some((proc, _)) = aec_pipe.as_mut() {
-                        proc.feed_render_pcm(&far);
+            } => {
+                if let Some((aec, _)) = aec_pipe.as_mut() {
+                    if let Some(far) = reference {
+                        aec.feed_render_pcm(&far);
+                    } else {
+                        while let Some(pcm) = aec.release_capture() { send(pcm); }
+                        send(aec.finish_capture());
+                        warn!(aec = false, "system loopback reference closed; forwarding mic without AEC");
+                        aec_pipe = None;
                     }
                 }
-                None => {
-                    // `sys` sender closed; keep routing clean mic directly.
-                    aec_pipe = None;
-                }
-            },
-            gate = gate_rx.recv() => match gate {
-                Some(true) if !ptt_active => {
-                    while let Ok(pcm) = pcm_rx.try_recv() {
-                        let out = process_mic(&mut aec_pipe, pcm);
-                        if !out.is_empty() { let _ = mic_up.try_send_pcm(out); }
+                continue;
+            }
+            _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at.into()).await } },
+                if deadline.is_some() => {
+                    if let Some((aec, _)) = aec_pipe.as_mut() {
+                        if let Some(pcm) = aec.release_capture() { send(pcm); }
                     }
-                    ptt_active = true;
+                    continue;
                 }
-                Some(false) | None if ptt_active => {
-                    while let Ok(pcm) = pcm_rx.try_recv() {
-                        let out = process_mic(&mut aec_pipe, pcm);
-                        if !out.is_empty() {
-                            if let Some(up) = &ptt_up { let _ = up.try_send_pcm(out); }
-                        }
-                    }
-                    ptt_active = false;
-                    if let Some(up) = &ptt_up { up.send_eos().await; }
-                }
-                _ => {}
-            },
+            gate = gate_rx.recv(), if gate_open => {
+                gate_open = gate.is_some();
+                let private = gate.unwrap_or(false);
+                if private == ptt_active { continue; }
+                Some(private)
+            }
             chunk = pcm_rx.recv() => match chunk {
-                Some(pcm) if ptt_active => {
-                    let out = process_mic(&mut aec_pipe, pcm);
-                    if !out.is_empty() {
-                        if let Some(up) = &ptt_up { let _ = up.try_send_pcm(out); }
-                    }
-                }
                 Some(pcm) => {
-                    let out = process_mic(&mut aec_pipe, pcm);
-                    if !out.is_empty() { let _ = mic_up.try_send_pcm(out); }
+                    match aec_pipe.as_mut() {
+                        Some((aec, _)) => aec.hold_capture(std::time::Instant::now(), pcm),
+                        None => send(pcm),
+                    }
+                    continue;
                 }
-                None => return,
+                None => None,
+            }
+        };
+
+        // Drain to the outgoing track, including the reference wait and any partial 10ms frame.
+        if let Some((aec, refs)) = aec_pipe.as_mut() {
+            while let Ok(far) = refs.try_recv() {
+                aec.feed_render_pcm(&far);
+            }
+            while let Some(pcm) = aec.release_capture() {
+                send(pcm);
+            }
+            while let Ok(pcm) = pcm_rx.try_recv() {
+                send(aec.process_capture_pcm(&pcm));
+            }
+            send(aec.finish_capture());
+            if next_gate.is_some() {
+                // AEC's internal filter history also carries samples across calls.
+                *aec = AecProcessor::new();
+            }
+        } else {
+            while let Ok(pcm) = pcm_rx.try_recv() {
+                send(pcm);
             }
         }
+        let Some(private) = next_gate else { return };
+        if ptt_active {
+            if let Some(up) = uploader {
+                up.send_eos().await;
+            }
+        }
+        ptt_active = private;
     }
 }
 
@@ -540,6 +568,45 @@ mod tests {
             Some(UploadMsg::Pcm(Bytes::from_static(b"amb2")))
         );
         cancel.cancel();
+        router.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aec_flushes_short_private_frames_before_eos_and_leaves_ambient_silent() {
+        let (pcm_tx, pcm_rx) = mpsc::channel(16);
+        let (gate_tx, gate_rx) = mpsc::channel(16);
+        let (_ref_tx, ref_rx) = mpsc::channel(16);
+        let (mic_up, mut mic_out) = AudioUploader::test_pair();
+        let (ptt_up, mut ptt_out) = AudioUploader::test_pair();
+        let router = tokio::spawn(run_mic_router(
+            pcm_rx,
+            gate_rx,
+            mic_up,
+            Some(ptt_up),
+            Some((AecProcessor::new(), ref_rx)),
+            CancellationToken::new(),
+        ));
+        // The router sends all pre-gate ambient data before enabling private input.
+        pcm_tx.send(Bytes::from(vec![0; 320])).await.unwrap();
+        gate_tx.send(true).await.unwrap();
+        assert!(matches!(mic_out.recv().await, Some(UploadMsg::Pcm(_))));
+        // Two legal 13ms chunks leave a 6ms remainder in AEC3's 10ms framing.
+        let private = Bytes::from(vec![91; 416]);
+        for _ in 0..2 {
+            pcm_tx.send(private.clone()).await.unwrap();
+        }
+        gate_tx.send(false).await.unwrap();
+        let mut n = 0;
+        while let Some(UploadMsg::Pcm(pcm)) = ptt_out.recv().await {
+            n += pcm.len();
+        }
+        assert_eq!(n, 832);
+        pcm_tx.send(Bytes::from(vec![0; 640])).await.unwrap();
+        drop(pcm_tx);
+        assert_eq!(
+            mic_out.recv().await,
+            Some(UploadMsg::Pcm(Bytes::from(vec![0; 640])))
+        );
         router.await.unwrap();
     }
 

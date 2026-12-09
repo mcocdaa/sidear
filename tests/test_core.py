@@ -49,6 +49,32 @@ from sidear.server import _normalize_origin, create_app, signal_shutdown
 from sidear.sources import FileReplaySource, load_wav_as_pcm16
 
 
+async def test_snapshot_reports_attached_asr_for_this_session() -> None:
+    from sidear.processors.deepseek_asr import DeepSeekASRProcessor
+    from sidear.processors.mock_asr import MockASRProcessor
+
+    manager = SessionManager()
+    ctx = manager.create("meeting")
+    manager.create("external")
+    rt = manager.attach_runtime(ctx.session_id, SidearRuntime(ctx))
+    # A custom processor ID does not change its recognition mode.
+    ds = DeepSeekASRProcessor(processor_id="recognizer", turn_splitter=lambda *_: [])
+    rt.add_processor(ds)
+    path = "/api/sessions/meeting/snapshot"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://test"
+    ) as client:
+        assert (await client.get(path)).json()["asr_mode"] == "deepseek-diarized"
+        assert "asr_mode" not in (await client.get("/api/sessions/external/snapshot")).json()
+        await rt.attach_processor(MockASRProcessor())
+        assert (await client.get(path)).json()["asr_mode"] == "deepseek-diarized + mock"
+        await rt.detach_processor(ds)
+        assert (await client.get(path)).json()["asr_mode"] == "mock"
+        await rt.detach_processor("mock-asr")
+        assert (await client.get(path)).json()["asr_mode"] == "none"
+    await manager.close_all()
+
+
 def _make_sine_pcm16(duration_sec: float, *, rate: int = SAMPLE_RATE, freq: float = 440.0) -> bytes:
     n = int(rate * duration_sec)
     samples = array.array(
