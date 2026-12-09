@@ -100,6 +100,8 @@ def test_no_legacy_agy_or_deepseek_chat_in_src() -> None:
 def test_version_single_source_of_truth() -> None:
     import tomllib
 
+    from packaging.version import Version
+
     from sidear import __version__
 
     py_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
@@ -108,7 +110,7 @@ def test_version_single_source_of_truth() -> None:
     cargo_ver = tomllib.loads((REPO_ROOT / "sidear-io" / "Cargo.toml").read_text(encoding="utf-8"))[
         "package"
     ]["version"]
-    assert __version__ == py_ver == cargo_ver, (
+    assert __version__ == py_ver == str(Version(cargo_ver)), (
         f"Version drift detected: __init__={__version__!r}, pyproject={py_ver!r}, "
         f"Cargo.toml={cargo_ver!r}"
     )

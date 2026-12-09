@@ -157,7 +157,7 @@ cd web && npm run dev
 
 `sidear-io` (`sidear-io/`) is a single-binary Rust audio sidecar for **Linux / WSL2** (runtime `dlopen("libpulse-simple.so.0")` for PulseAudio / PipeWire-Pulse / WSLg — zero `-dev` headers needed, with automatic half-duplex anti-loop gating when `--sys` and `--play` share the default sink) and **Windows** (native WASAPI process-excluded loopback, `WH_KEYBOARD_LL` global PTT, and crash-safe `ISimpleAudioVolume` ducking). It speaks only Sidear's frozen HTTP/WS wire contract.
 
-- **Prebuilt binaries**: Git tags matching `v*` automatically build and publish `sidear-io-linux-x86_64` and `sidear-io-windows-x86_64.exe` (with `.sha256` checksums) on [GitHub Releases](https://github.com/mcocdaa/sidear/releases).
+- **Prebuilt binaries**: Git tags matching `v*` automatically build and publish `sidear-io-linux-x86_64` and `sidear-io-windows-x86_64.exe` (with `.sha256` checksums) on [GitHub Releases](https://github.com/mcocdaa/sidear/releases). Linux x86_64 release candidates and releases from v0.3.1-rc.1 are built and smoke-tested on Ubuntu 24.04 (glibc 2.39).
 - **Build from source**: `cd sidear-io && cargo build --release` (outputs `sidear-io/target/release/sidear-io[.exe]`).
 
 **Linux / WSL2:**

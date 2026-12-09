@@ -157,7 +157,7 @@ cd web && npm run dev
 
 `sidear-io`（`sidear-io/`）是面向 **Linux / WSL2**（运行时 `dlopen("libpulse-simple.so.0")` 适配 PulseAudio / PipeWire-Pulse / WSLg，免 `-dev` 头文件，且在 `--sys` + `--play` 共用默认 Sink 时自动启用半双工防自激门控）与 **Windows**（原生 WASAPI 排己回环、`WH_KEYBOARD_LL` 全局 PTT 与崩溃自恢复 `ISimpleAudioVolume` 压低原声）的单一二进制 Rust 侧车，仅通过 Sidear 冻结 HTTP/WS 协议通信。
 
-- **预编译产物**：推送 `v*` 标签时自动构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）至 [GitHub Releases](https://github.com/mcocdaa/sidear/releases)。
+- **预编译产物**：推送 `v*` 标签时自动构建并发布 `sidear-io-linux-x86_64` 与 `sidear-io-windows-x86_64.exe`（附 `.sha256` 校验）至 [GitHub Releases](https://github.com/mcocdaa/sidear/releases)。 从 v0.3.1-rc.1 起，Linux x86_64 发布文件在 Ubuntu 24.04（glibc 2.39）上构建并验证启动。
 - **源码编译**：`cd sidear-io && cargo build --release`（输出 `sidear-io/target/release/sidear-io[.exe]`）。
 
 **Linux / WSL2：**

@@ -1029,7 +1029,7 @@ wheels = [
 
 [[package]]
 name = "sidear"
-version = "0.3.0"
+version = "0.3.1rc1"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

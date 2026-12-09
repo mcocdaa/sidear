@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "sidear-io/Cargo.toml"
   workflow_dispatch:
 
 concurrency:
@@ -22,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             binary_name: sidear-io
             asset_name: sidear-io-linux-x86_64
             strip: "true"
@@ -45,7 +49,7 @@ jobs:
       - name: Build release binary
         working-directory: sidear-io
         shell: bash
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Package binary and SHA-256 checksum
         shell: bash
@@ -63,6 +67,20 @@ jobs:
           (cd dist && sha256sum "${ASSET_NAME}" > "${ASSET_NAME}.sha256")
           ls -lh dist/
           cat "dist/${ASSET_NAME}.sha256"
+
+      - name: Smoke-test packaged binary on Ubuntu 24.04
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm --network none --volume "$PWD/dist:/dist:ro" ubuntu:24.04 \
+            sh -ec '/dist/sidear-io-linux-x86_64 --version && /dist/sidear-io-linux-x86_64 --help >/dev/null'
+
+      - name: Smoke-test packaged binary on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          dist/sidear-io-windows-x86_64.exe --version
+          dist/sidear-io-windows-x86_64.exe --help >/dev/null
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -94,7 +112,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh dist/
-          cat dist/*.sha256
+          (cd dist && sha256sum --check *.sha256)
 
       - name: Create or update GitHub Release
         env:
@@ -105,7 +123,11 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
+            flags=(--verify-tag --generate-notes)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              flags+=(--prerelease --latest=false)
+            fi
             gh release create "$GITHUB_REF_NAME" dist/* \
               --title "Sidear $GITHUB_REF_NAME" \
-              --generate-notes
+              "${flags[@]}"
           fi
