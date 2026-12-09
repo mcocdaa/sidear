@@ -1,6 +1,6 @@
 [package]
 name = "sidear-io"
-version = "0.3.0"
+version = "0.3.1-rc.1"
 edition = "2021"
 description = "Thin native Audio I/O sidecar for Sidear (self-excluded loopback capture, PTT query track, preemptible playback)"
 license = "MIT"
