@@ -6,6 +6,7 @@ import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
+  isFaultAlertCard,
   sanitizeColor,
   type SessionSnapshot,
   type SidearEvent,
@@ -129,9 +130,13 @@ test('speaker cycle guard blocks B->A when A->B and terminates on cyclic snapsho
   assert.ok(['a', 'b'].includes(store.resolveSpeakerId('a')));
 });
 
-test('card ttl_sec <= 0 expires immediately, positive TTL expires on schedule, duplicate card_id upserts', async (t) => {
+test('card ttl_sec <= 0 expires immediately, positive TTL expires on schedule, duplicate card_id upserts', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
   const store = new SidearStore('demo');
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+    t.mock.timers.reset();
+  });
   const nowSec = Date.now() / 1000;
 
   // ttl_sec = 0 and negative expire immediately (never treated as sticky/null)
@@ -159,7 +164,9 @@ test('card ttl_sec <= 0 expires immediately, positive TTL expires on schedule, d
   // Short positive TTL expires automatically via scheduled timer
   store.applyEvent(ev(7, 'card.emit', { card_id: 'c_short', title: 'Brief', body: '', ttl_sec: 0.06 }, Date.now() / 1000));
   assert.equal(store.cards[0]?.card_id, 'c_short');
-  await new Promise((resolve) => setTimeout(resolve, 110));
+  t.mock.timers.tick(59);
+  assert.equal(store.cards[0]?.card_id, 'c_short');
+  t.mock.timers.tick(1);
   assert.deepEqual(store.cards.map((c) => c.card_id), ['c2']);
 
   // Re-emitting existing card_id with ttl_sec <= 0 removes it
@@ -933,38 +940,48 @@ test('states, deepMerge, and sanitizeColor block __proto__/constructor/prototype
 test('upsertSegment stores t_session and keeps empty track instead of faking file', (t) => {
   const store = new SidearStore('demo');
   t.after(() => store.dispose());
+  const byId = (id: string) => store.segments.find((s) => s.seg_id === id);
 
   store.applyEvent(ev(1, 'transcript.delta', {
     seg_id: 's1', track: '', speaker_id: 'spk_1', text: 'Opening', t_start: 0.5, t_end: 1.0, t_session: 3661.2,
   }));
-  assert.equal(store.segments[0]?.track, '');
-  assert.equal(store.segments[0]?.t_session, 3661.2);
+  assert.equal(byId('s1')?.track, '');
+  assert.equal(byId('s1')?.t_session, 3661.2);
+  assert.equal(byId('s1')?.seq, 1);
 
-  // Omitting track & t_session on final preserves prior values
+  // Omitting track & t_session on final preserves prior values and captures final seq
   store.applyEvent(ev(2, 'transcript.final', {
     seg_id: 's1', speaker_id: 'spk_1', text: 'Opening remarks', t_end: 2.0,
   }));
-  assert.equal(store.segments[0]?.track, '');
-  assert.equal(store.segments[0]?.t_session, 3661.2);
+  assert.equal(byId('s1')?.track, '');
+  assert.equal(byId('s1')?.t_session, 3661.2);
+  assert.equal(byId('s1')?.seq, 2);
 
   // Explicit t_session: 0 and non-empty track are preserved
   store.applyEvent(ev(3, 'transcript.final', {
     seg_id: 's2', track: 'mic', speaker_id: 'mic:spk_1', text: 'Start', t_start: 10, t_end: 11, t_session: 0,
   }));
-  assert.equal(store.segments[1]?.track, 'mic');
-  assert.equal(store.segments[1]?.t_session, 0);
+  assert.equal(byId('s2')?.track, 'mic');
+  assert.equal(byId('s2')?.t_session, 0);
 
   // Omitted track on brand new segment stays empty string
   store.applyEvent(ev(4, 'transcript.final', {
     seg_id: 's3', speaker_id: 'spk_2', text: 'No track', t_start: 5, t_end: 6,
   }));
-  assert.equal(store.segments[2]?.track, '');
-  assert.equal(store.segments[2]?.t_session, null);
+  assert.equal(byId('s3')?.track, '');
+  assert.equal(byId('s3')?.t_session, null);
+
+  // segments getter sorts chronologically by (t_session ?? t_start, seq)
+  assert.deepEqual(store.segments.map((s) => s.seg_id), ['s2', 's3', 's1']);
 });
 
-test('activeMedia TTL timer automatically expires muted utterances and promotes queued items', async (t) => {
+test('activeMedia TTL timer automatically expires muted utterances and promotes queued items', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
   const store = new SidearStore('demo');
-  t.after(() => store.dispose());
+  t.after(() => {
+    store.dispose();
+    t.mock.timers.reset();
+  });
 
   const nowSec = Date.now() / 1000;
   store.applyEvent(ev(1, 'media.out', {
@@ -975,7 +992,9 @@ test('activeMedia TTL timer automatically expires muted utterances and promotes 
   }, nowSec));
 
   assert.equal(store.activeMedia?.media_id, 'm_brief');
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  t.mock.timers.tick(59);
+  assert.equal(store.activeMedia?.media_id, 'm_brief');
+  t.mock.timers.tick(1);
   assert.equal(store.activeMedia?.media_id, 'm_next');
 
   // Expiring the final active item clears activeMedia to null
@@ -983,8 +1002,205 @@ test('activeMedia TTL timer automatically expires muted utterances and promotes 
     media_id: 'm_last', action: 'play', channel: 'secretary', interrupt: true, text: 'Last', ttl_sec: 0.06,
   }, Date.now() / 1000));
   assert.equal(store.activeMedia?.media_id, 'm_last');
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  t.mock.timers.tick(59);
+  assert.equal(store.activeMedia?.media_id, 'm_last');
+  t.mock.timers.tick(1);
   assert.equal(store.activeMedia, null);
+});
+
+test('segments sort chronologically across out-of-order t_session and seq tie-breakers', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  // Live events arriving out of chronological order (e.g. dual tracks with async ASR latency)
+  store.applyEvent(ev(1, 'transcript.final', {
+    seg_id: 's_late', track: 'sys', speaker_id: 'sys:spk_1', text: 'Later sentence', t_start: 1.0, t_end: 2.0, t_session: 12.5,
+  }));
+  store.applyEvent(ev(2, 'transcript.final', {
+    seg_id: 's_tie_first', track: 'mic', speaker_id: 'mic:spk_1', text: 'Tie first', t_start: 0.2, t_end: 1.0, t_session: 4.0,
+  }));
+  store.applyEvent(ev(3, 'transcript.final', {
+    seg_id: 's_tie_second', track: 'sys', speaker_id: 'sys:spk_1', text: 'Tie second', t_start: 0.1, t_end: 0.9, t_session: 4.0,
+  }));
+  store.applyEvent(ev(4, 'transcript.final', {
+    seg_id: 's_fallback', track: 'file', speaker_id: 'file:spk_1', text: 'Fallback t_start', t_start: 7.2, t_end: 8.0,
+  }));
+  store.applyEvent(ev(5, 'transcript.delta', {
+    seg_id: 's_earliest', track: 'mic', speaker_id: 'mic:spk_1', text: 'Earliest', t_start: 0.0, t_end: 0.5, t_session: 1.25,
+  }));
+
+  assert.deepEqual(
+    store.segments.map((s) => [s.seg_id, s.seq]),
+    [
+      ['s_earliest', 5],
+      ['s_tie_first', 2],
+      ['s_tie_second', 3],
+      ['s_fallback', 4],
+      ['s_late', 1],
+    ],
+  );
+
+  // Snapshot preserves raw.seq and sorts by (t_session ?? t_start, seq ?? insertionOrder)
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 20,
+    speakers: {},
+    segments: [
+      { seg_id: 'snap_b', track: 'sys', speaker_id: 'sys:spk_1', text: 'B', t_start: 0, t_end: 1, t_session: 5.0, seq: 9, is_final: true },
+      { seg_id: 'snap_a', track: 'mic', speaker_id: 'mic:spk_1', text: 'A', t_start: 0, t_end: 1, t_session: 5.0, seq: 4, is_final: true },
+      { seg_id: 'snap_c', track: 'mic', speaker_id: 'mic:spk_1', text: 'C', t_start: 2.0, t_end: 3.0, is_final: true },
+    ],
+    states: {},
+    cards: [],
+  });
+  assert.deepEqual(
+    store.segments.map((s) => [s.seg_id, s.seq]),
+    [
+      ['snap_c', undefined],
+      ['snap_a', 4],
+      ['snap_b', 9],
+    ],
+  );
+});
+
+test('live speaker.updated with seg_id updates only the targeted segment and metadata', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+
+  let notifications = 0;
+  store.subscribe(() => { notifications += 1; });
+
+  store.applyEvent(ev(1, 'transcript.final', {
+    seg_id: 's1', track: 'sys', speaker_id: 'sys:spk_1', text: 'First sentence', t_start: 0, t_end: 1, t_session: 1,
+  }));
+  store.applyEvent(ev(2, 'transcript.final', {
+    seg_id: 's2', track: 'sys', speaker_id: 'sys:spk_1', text: 'Misattributed sentence', t_start: 1, t_end: 2, t_session: 2,
+  }));
+  store.applyEvent(ev(3, 'speaker.updated', {
+    speaker_id: 'sys:spk_alias', merge_into: 'sys:spk_canon', name: 'Canonical',
+  }));
+  const notifBefore = notifications;
+
+  // Reassign only s2 to a brand-new speaker with metadata
+  store.applyEvent(ev(4, 'speaker.updated', {
+    seg_id: 's2', speaker_id: 'sys:spk_2', name: 'Bob', role: 'Candidate', color: '#10b981',
+  }));
+  assert.equal(notifications, notifBefore + 1);
+  assert.equal(store.segments.find((s) => s.seg_id === 's1')?.speaker_id, 'sys:spk_1');
+  assert.equal(store.segments.find((s) => s.seg_id === 's2')?.speaker_id, 'sys:spk_2');
+  assert.equal(store.speakers['sys:spk_2']?.name, 'Bob');
+  assert.equal(store.speakers['sys:spk_2']?.role, 'Candidate');
+  assert.equal(store.speakers['sys:spk_2']?.color, '#10b981');
+
+  // Reassign s1 to a merged alias resolves to canonical speaker_id
+  store.applyEvent(ev(5, 'speaker.updated', {
+    seg_id: 's1', speaker_id: 'sys:spk_alias',
+  }));
+  assert.equal(store.segments.find((s) => s.seg_id === 's1')?.speaker_id, 'sys:spk_canon');
+  assert.equal(store.segments.find((s) => s.seg_id === 's2')?.speaker_id, 'sys:spk_2');
+
+  // Unknown seg_id does not throw and still applies accompanying speaker updates
+  assert.doesNotThrow(() => {
+    store.applyEvent(ev(6, 'speaker.updated', {
+      seg_id: 'missing_seg', speaker_id: 'sys:spk_2', role: 'Interviewer',
+    }));
+  });
+  assert.equal(store.speakers['sys:spk_2']?.role, 'Interviewer');
+});
+
+test('fault alert filter and card.emit ttl_sec: 0 auto-clear protocol', (t) => {
+  const store = new SidearStore('demo');
+  t.after(() => store.dispose());
+  const nowSec = Date.now() / 1000;
+
+  store.applyEvent(ev(1, 'card.emit', {
+    card_id: 'alert-io-mic', plugin: 'sidear-io', kind: 'error', title: 'Mic capture offline', body: 'Retrying device...', ttl_sec: null,
+  }, nowSec));
+  store.applyEvent(ev(2, 'card.emit', {
+    card_id: 'alert-xfyun-sys', plugin: 'xfyun-asr', kind: 'warning', title: 'Speaker labels reset', body: 'Reconnected stream', ttl_sec: 15,
+  }, nowSec));
+  store.applyEvent(ev(3, 'card.emit', {
+    card_id: 'alert-health', plugin: 'health', kind: 'warning', title: 'ASR lagging', body: 'No finals yet', ttl_sec: 30,
+  }, nowSec));
+  store.applyEvent(ev(4, 'card.emit', {
+    card_id: 'note-warn', plugin: 'notes', kind: 'warning', title: 'Summary note', body: 'Not a fault banner', ttl_sec: 60,
+  }, nowSec));
+  store.applyEvent(ev(5, 'card.emit', {
+    card_id: 'health-info', plugin: 'health', kind: 'info', title: 'Healthy', body: 'OK', ttl_sec: 60,
+  }, nowSec));
+  store.applyEvent(ev(6, 'card.emit', {
+    card_id: 'llm-err', plugin: 'llm', kind: 'error', title: 'LLM error', body: 'Upstream 503', ttl_sec: null,
+  }, nowSec));
+
+  const alertIds = store.cards.filter(isFaultAlertCard).map((c) => c.card_id);
+  assert.deepEqual(alertIds, ['llm-err', 'alert-health', 'alert-xfyun-sys', 'alert-io-mic']);
+
+  // Recovery auto-clear: ttl_sec = 0 immediately removes the matching alert card
+  const versionBefore = store.version;
+  store.applyEvent(ev(7, 'card.emit', {
+    card_id: 'alert-io-mic', plugin: 'sidear-io', kind: 'info', title: 'Recovered', body: '', ttl_sec: 0,
+  }, nowSec + 1));
+  assert.equal(store.version, versionBefore + 1);
+  assert.equal(store.cards.some((c) => c.card_id === 'alert-io-mic'), false);
+  assert.deepEqual(
+    store.cards.filter(isFaultAlertCard).map((c) => c.card_id),
+    ['llm-err', 'alert-health', 'alert-xfyun-sys'],
+  );
+
+  // Dismissing then receiving ttl_sec = 0 resets dismissed state so a later snapshot fault reappears
+  store.dismissCard('alert-health');
+  assert.equal(store.cards.some((c) => c.card_id === 'alert-health'), false);
+  store.applyEvent(ev(8, 'card.emit', {
+    card_id: 'alert-health', plugin: 'health', kind: 'info', title: 'Cleared', body: '', ttl_sec: 0,
+  }, nowSec + 2));
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 9,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [
+      { card_id: 'alert-health', plugin: 'health', kind: 'error', title: 'ASR failed again', body: '2 errors', ts: nowSec + 3, ttl_sec: null },
+    ],
+  });
+  assert.deepEqual(store.cards.filter(isFaultAlertCard).map((c) => c.card_id), ['alert-health']);
+});
+
+test('SidearClient.reassignSegmentSpeaker posts speaker_id to /segments/{seg_id}/speaker without advancing lastSeq', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    return new Response(JSON.stringify({ event: { seq: 42 }, segment: { seg_id: 'seg/1', speaker_id: 'sys:spk_2' } }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('demo/1');
+  t.after(() => store.dispose());
+  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
+  t.after(() => client.stop());
+
+  await client.reassignSegmentSpeaker('  seg/1  ', '  sys:spk_2  ');
+  assert.deepEqual(calls, [
+    {
+      url: 'http://127.0.0.1:8765/api/sessions/demo%2F1/segments/seg%2F1/speaker',
+      method: 'POST',
+      body: { speaker_id: 'sys:spk_2' },
+    },
+  ]);
+  assert.equal(store.lastSeq, 10);
+
+  await assert.rejects(() => client.reassignSegmentSpeaker('   ', 'sys:spk_2'), /Segment ID is required/);
+  await assert.rejects(() => client.reassignSegmentSpeaker('s1', '   '), /Speaker ID is required/);
+
+  globalThis.fetch = (async () => new Response(JSON.stringify({ detail: 'Segment not found: s9' }), { status: 404 })) as typeof fetch;
+  await assert.rejects(() => client.reassignSegmentSpeaker('s9', 'sys:spk_2'), /Could not reassign segment speaker \(Segment not found: s9\)/);
+
+  const badClient = new SidearClient(resolveSinkConfig('?api=javascript:alert(1)'), store);
+  await assert.rejects(() => badClient.reassignSegmentSpeaker('s1', 'sys:spk_2'), /Invalid \?api=/);
 });
 
 test('audioPlayer PCM helpers detect MIME, parse sample rate, and decode odd-byte chunks (LE & BE)', () => {

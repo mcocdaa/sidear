@@ -75,3 +75,16 @@ export const IconMoon = (p: IconProps) => (
     <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
   </Svg>
 );
+export const IconAlert = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+    <path d="M12 9v4M12 17h.01" />
+  </Svg>
+);
+export const IconUserSwitch = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+    <circle cx="9" cy="7" r="4" />
+    <path d="m19 8 3 3-3 3M22 11h-7" />
+  </Svg>
+);

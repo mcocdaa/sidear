@@ -38,6 +38,7 @@ export interface TranscriptSegment {
   t_start: number;
   t_end: number;
   t_session?: number | null;
+  seq?: number;
   is_final: boolean;
 }
 
@@ -139,6 +140,11 @@ const parseTtl = (raw: unknown): number | null =>
   typeof raw === 'number' ? (Number.isFinite(raw) ? raw : 0) : null;
 export const isItemExpired = (item: { ts: number; ttl_sec?: number | null }, now: number): boolean =>
   item.ttl_sec != null && (!Number.isFinite(item.ttl_sec) || item.ttl_sec <= 0 || item.ts + item.ttl_sec * 1000 <= now);
+export function isFaultAlertCard(card: Pick<CardItem, 'kind' | 'plugin'>): boolean {
+  if (card.kind === 'error') return true;
+  if (card.kind !== 'warning') return false;
+  return card.plugin === 'sidear-io' || card.plugin === 'health' || card.plugin.endsWith('-asr');
+}
 const optTrimmed = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
 
@@ -225,6 +231,7 @@ export class SidearStore {
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
 
   private segs = new Map<string, TranscriptSegment>();
+  private sortedSegs: TranscriptSegment[] | null = null;
   private dismissed = new Set<string>();
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private mediaExpiryTimer?: ReturnType<typeof setTimeout>;
@@ -232,7 +239,22 @@ export class SidearStore {
 
   constructor(sessionId: string) { this.sessionId = sessionId; }
 
-  get segments(): TranscriptSegment[] { return [...this.segs.values()]; }
+  get segments(): TranscriptSegment[] {
+    if (!this.sortedSegs) {
+      const items = [...this.segs.values()].map((seg, order) => ({ seg, order }));
+      items.sort((a, b) => {
+        const ta = a.seg.t_session ?? a.seg.t_start;
+        const tb = b.seg.t_session ?? b.seg.t_start;
+        if (ta !== tb) return ta - tb;
+        const sa = a.seg.seq ?? a.order;
+        const sb = b.seg.seq ?? b.order;
+        if (sa !== sb) return sa - sb;
+        return a.order - b.order;
+      });
+      this.sortedSegs = items.map((item) => item.seg);
+    }
+    return [...this.sortedSegs];
+  }
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private notify(): void { this.version += 1; for (const fn of this.listeners) fn(); }
   setTransport(kind: TransportKind, detail: string): void {
@@ -276,7 +298,7 @@ export class SidearStore {
     return [...ids].map((id) => this.getResolvedSpeaker(id)).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  private upsertSegment(raw: Partial<TranscriptSegment>, isFinal: boolean): boolean {
+  private upsertSegment(raw: Partial<TranscriptSegment>, isFinal: boolean, eventSeq?: number): boolean {
     if (!raw.seg_id) return false;
     const prev = this.segs.get(raw.seg_id);
     if (prev?.is_final && !isFinal) return false;
@@ -287,12 +309,17 @@ export class SidearStore {
     const tSession = typeof raw.t_session === 'number' && Number.isFinite(raw.t_session)
       ? raw.t_session
       : (prev?.t_session ?? null);
+    const evSeq = typeof eventSeq === 'number' && Number.isFinite(eventSeq) && eventSeq > 0 ? eventSeq : undefined;
+    const rawSeq = typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : undefined;
+    const seq = evSeq ?? rawSeq ?? prev?.seq;
     this.ensureSpeaker(sid);
     this.segs.set(raw.seg_id, {
       seg_id: raw.seg_id, track, speaker_id: sid, text: raw.text ?? '',
       t_start: tStart, t_end: tEnd, t_session: tSession, is_final: isFinal || Boolean(prev?.is_final),
+      ...(seq !== undefined ? { seq } : {}),
     });
     if (this.segs.size > MAX_SEGMENTS) this.segs.delete(this.segs.keys().next().value!);
+    this.sortedSegs = null;
     return true;
   }
 
@@ -322,6 +349,7 @@ export class SidearStore {
       };
     }
     this.segs.clear();
+    this.sortedSegs = null;
     for (const s of (snap.segments ?? []).slice(-MAX_SEGMENTS)) this.upsertSegment(s, Boolean(s?.is_final));
     const nextStates = Object.create(null) as Record<string, unknown>;
     if (isObj(snap.states)) {
@@ -355,7 +383,7 @@ export class SidearStore {
     }
     const p = isObj(ev.payload) ? ev.payload : {};
     if (ev.type === 'transcript.delta' || ev.type === 'transcript.final') {
-      if (this.upsertSegment(p as unknown as Partial<TranscriptSegment>, ev.type === 'transcript.final')) this.notify();
+      if (this.upsertSegment(p as unknown as Partial<TranscriptSegment>, ev.type === 'transcript.final', ev.seq)) this.notify();
     } else if (ev.type === 'speaker.updated') {
       this.applySpeakerUpdated(p);
     } else if (ev.type === 'state.patch') {
@@ -372,8 +400,8 @@ export class SidearStore {
     } else if (ev.type === 'card.emit') {
       const card = toCard(p as Partial<CardItem>, ev.ts);
       const rest = this.cards.filter((c) => c.card_id !== card.card_id && !isItemExpired(c, now));
-      if (isItemExpired(card, now)) return this.setCards(rest);
       this.dismissed.delete(card.card_id);
+      if (isItemExpired(card, now)) return this.setCards(rest);
       this.setCards([card, ...rest].slice(0, MAX_CARDS), true);
     } else if (ev.type === 'user.input') {
       const input = toUserInput(p as Partial<UserInput>, ev.ts);
@@ -490,10 +518,18 @@ export class SidearStore {
   }
 
   private applySpeakerUpdated(p: Record<string, unknown>): void {
-    const id = typeof p['speaker_id'] === 'string' ? p['speaker_id'] : '';
+    const id = typeof p['speaker_id'] === 'string' ? p['speaker_id'].trim() : '';
     if (!id) return;
     const src = this.ensureSpeaker(id);
     let target = this.ensureSpeaker(this.resolveSpeakerId(id));
+    const segId = typeof p['seg_id'] === 'string' ? p['seg_id'].trim() : '';
+    if (segId) {
+      const seg = this.segs.get(segId);
+      if (seg) {
+        this.segs.set(segId, { ...seg, speaker_id: target.speaker_id });
+        this.sortedSegs = null;
+      }
+    }
     const merge = 'merge_into' in p ? optTrimmed(p['merge_into']) : undefined;
     if (merge === null) {
       src.merged_into = null;

@@ -126,6 +126,18 @@ export class SidearClient {
     await this.postJson(`/speakers/${encodeURIComponent(speakerId)}`, payload, 'update speaker');
   }
 
+  async reassignSegmentSpeaker(segId: string, speakerId: string): Promise<void> {
+    const trimmedSeg = segId.trim();
+    const trimmedSpeaker = speakerId.trim();
+    if (!trimmedSeg) throw new Error('Segment ID is required.');
+    if (!trimmedSpeaker) throw new Error('Speaker ID is required.');
+    await this.postJson(
+      `/segments/${encodeURIComponent(trimmedSeg)}/speaker`,
+      { speaker_id: trimmedSpeaker },
+      'reassign segment speaker',
+    );
+  }
+
   async sendUserInput(text: string, opts?: Omit<UserInputRequest, 'text'>): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Input text is required.');
