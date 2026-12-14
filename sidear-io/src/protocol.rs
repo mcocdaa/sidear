@@ -22,8 +22,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::backend::CAPTURE_SAMPLE_RATE;
-
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const REJECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
@@ -254,11 +252,7 @@ impl ServerEndpoint {
         Ok(url)
     }
 
-    pub fn audio_ws_url(&self, track: &str, role: TrackRole) -> String {
-        self.audio_ws_url_with_rate(track, role, CAPTURE_SAMPLE_RATE)
-    }
-
-    pub fn audio_ws_url_with_rate(&self, track: &str, role: TrackRole, sample_rate: u32) -> String {
+    pub fn audio_ws_url(&self, track: &str, role: TrackRole, sample_rate: u32) -> String {
         let sr = sample_rate.to_string();
         self.url_for(
             true,
@@ -504,15 +498,6 @@ pub struct AudioUploader {
 
 impl AudioUploader {
     pub fn spawn(
-        endpoint: ServerEndpoint,
-        track: impl Into<String>,
-        role: TrackRole,
-        cancel: CancellationToken,
-    ) -> (Self, JoinHandle<()>) {
-        Self::spawn_with_sample_rate(endpoint, track, role, CAPTURE_SAMPLE_RATE, cancel)
-    }
-
-    pub fn spawn_with_sample_rate(
         endpoint: ServerEndpoint,
         track: impl Into<String>,
         role: TrackRole,
@@ -837,7 +822,7 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                 ..
             } => (
                 track.clone(),
-                endpoint.audio_ws_url_with_rate(track, *role, *sample_rate),
+                endpoint.audio_ws_url(track, *role, *sample_rate),
             ),
             WsMode::Events {
                 client,
@@ -1198,8 +1183,7 @@ struct HealthResponse {
     version: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
+#[derive(Deserialize)]
 struct CapabilitiesResponse {
     pairing: bool,
     diagnostics: bool,
@@ -1290,20 +1274,22 @@ impl MediaClient {
         }
     }
 
-    async fn fetch_capabilities(&self) -> (bool, bool) {
-        let resp = match self
+    async fn fetch_capabilities(&self) -> Result<CapabilitiesResponse, String> {
+        let resp = self
             .apply_auth(self.http.get(self.endpoint.capabilities_url()))
             .timeout(Duration::from_secs(3))
             .send()
             .await
-        {
-            Ok(resp) if resp.status().is_success() => resp,
-            _ => return (false, false),
-        };
-        match resp.json::<CapabilitiesResponse>().await {
-            Ok(cap) => (cap.pairing, cap.diagnostics),
-            Err(_) => (false, false),
+            .map_err(|err| format!("GET /api/capabilities failed: {err}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GET /api/capabilities returned HTTP {}",
+                resp.status()
+            ));
         }
+        resp.json::<CapabilitiesResponse>()
+            .await
+            .map_err(|err| format!("invalid /api/capabilities JSON: {err}"))
     }
 
     async fn fetch_snapshot_at(&self, url: &str) -> SnapshotFetch {
@@ -1408,7 +1394,9 @@ impl MediaClient {
     }
 
     /// Probe `GET /api/health`, `GET /api/capabilities`, and `GET /api/sessions` (3s timeout each)
-    /// for desktop connectivity checks. Missing or non-JSON `/api/capabilities` falls back cleanly.
+    /// per `design/app-api.md`. Requires valid JSON `{ pairing, diagnostics }` from `/api/capabilities`;
+    /// when `pairing` is enabled and `/api/sessions` returns HTTP 401, returns `ok: true, pairing: true,
+    /// sessions: []` so the desktop pairing flow can proceed.
     pub async fn check_server(&self) -> ServerCheckResult {
         let fail = |version: Option<String>, pairing: bool, diagnostics: bool, error: String| {
             ServerCheckResult {
@@ -1463,7 +1451,11 @@ impl MediaClient {
             );
         }
 
-        let (pairing, diagnostics) = self.fetch_capabilities().await;
+        let caps = match self.fetch_capabilities().await {
+            Ok(caps) => caps,
+            Err(err) => return fail(health.version, false, false, err),
+        };
+        let (pairing, diagnostics) = (caps.pairing, caps.diagnostics);
 
         let sessions_resp = match self
             .apply_auth(self.http.get(self.endpoint.sessions_url()))
@@ -1481,6 +1473,16 @@ impl MediaClient {
                 )
             }
         };
+        if pairing && sessions_resp.status() == StatusCode::UNAUTHORIZED {
+            return ServerCheckResult {
+                ok: true,
+                version: health.version,
+                sessions: Vec::new(),
+                pairing,
+                diagnostics,
+                error: None,
+            };
+        }
         if !sessions_resp.status().is_success() {
             return fail(
                 health.version,
@@ -1629,10 +1631,16 @@ mod tests {
             "ws://127.0.0.1:8765/ws/sessions/default/audio/sys?role=ambient&sample_rate=16000";
         let expected_ptt =
             "ws://127.0.0.1:8765/ws/sessions/default/audio/ptt?role=query&sample_rate=16000";
-        assert_eq!(ep.audio_ws_url("sys", TrackRole::Ambient), expected_sys);
-        assert_eq!(ep.audio_ws_url("ptt", TrackRole::Query), expected_ptt);
         assert_eq!(
-            ep.audio_ws_url_with_rate("mic", TrackRole::Ambient, 48_000),
+            ep.audio_ws_url("sys", TrackRole::Ambient, 16_000),
+            expected_sys
+        );
+        assert_eq!(
+            ep.audio_ws_url("ptt", TrackRole::Query, 16_000),
+            expected_ptt
+        );
+        assert_eq!(
+            ep.audio_ws_url("mic", TrackRole::Ambient, 48_000),
             "ws://127.0.0.1:8765/ws/sessions/default/audio/mic?role=ambient&sample_rate=48000"
         );
         assert_eq!(
@@ -1684,7 +1692,10 @@ mod tests {
         let ep2 = ServerEndpoint::new("https://a.example:8443/pfx/", "team 1").unwrap();
         let expected_pfx =
             "wss://a.example:8443/pfx/ws/sessions/team%201/audio/ptt?role=query&sample_rate=16000";
-        assert_eq!(ep2.audio_ws_url("ptt", TrackRole::Query), expected_pfx);
+        assert_eq!(
+            ep2.audio_ws_url("ptt", TrackRole::Query, 16_000),
+            expected_pfx
+        );
         assert_eq!(ep2.health_url(), "https://a.example:8443/pfx/api/health");
         assert_eq!(
             ep2.capabilities_url(),
@@ -1850,7 +1861,8 @@ mod tests {
         });
 
         let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
-        let req = build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
+        let req =
+            build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient, 16_000)).unwrap();
         let t0 = Instant::now();
         let err = connect_ws_with_timeout(req, Duration::from_millis(50))
             .await
@@ -2057,7 +2069,8 @@ mod tests {
         );
         assert!(dbg.contains("<redacted>"));
 
-        let ws_req = build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
+        let ws_req =
+            build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient, 16_000)).unwrap();
         assert_eq!(
             ws_req
                 .headers()
@@ -2198,50 +2211,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_server_reports_http_errors_and_preserves_capabilities() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (sock1, _) = listener.accept().await.unwrap();
-            let _ = read_http_head(&sock1).await;
-            write_http_json(&sock1, "200 OK", r#"{"status":"ok","version":"0.3.1rc1"}"#).await;
+    async fn check_server_allows_401_sessions_when_pairing_and_fails_otherwise() {
+        // 1. Pairing enabled + 401 on /api/sessions => ok: true, pairing: true, sessions: []
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (sock1, _) = listener.accept().await.unwrap();
+                let _ = read_http_head(&sock1).await;
+                write_http_json(&sock1, "200 OK", r#"{"status":"ok","version":"0.3.1rc1"}"#).await;
 
-            let (sock2, _) = listener.accept().await.unwrap();
-            let head2 = read_http_head(&sock2).await;
-            assert!(head2.starts_with("GET /api/capabilities HTTP/"));
-            write_http_json(&sock2, "200 OK", r#"{"pairing":true,"diagnostics":false}"#).await;
+                let (sock2, _) = listener.accept().await.unwrap();
+                let head2 = read_http_head(&sock2).await;
+                assert!(head2.starts_with("GET /api/capabilities HTTP/"));
+                write_http_json(&sock2, "200 OK", r#"{"pairing":true,"diagnostics":true}"#).await;
 
-            let (sock3, _) = listener.accept().await.unwrap();
-            let head3 = read_http_head(&sock3).await;
-            assert!(head3.starts_with("GET /api/sessions HTTP/"));
-            write_http_json(&sock3, "401 Unauthorized", r#"{"detail":"missing token"}"#).await;
-        });
+                let (sock3, _) = listener.accept().await.unwrap();
+                let head3 = read_http_head(&sock3).await;
+                assert!(head3.starts_with("GET /api/sessions HTTP/"));
+                write_http_json(&sock3, "401 Unauthorized", r#"{"detail":"missing token"}"#).await;
+            });
 
-        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
-        let client = MediaClient::new(ep).unwrap();
-        let res = client.check_server().await;
-        server.await.unwrap();
+            let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
+            let client = MediaClient::new(ep).unwrap();
+            let res = client.check_server().await;
+            server.await.unwrap();
 
-        assert!(!res.ok);
-        assert_eq!(res.version.as_deref(), Some("0.3.1rc1"));
-        assert!(res.sessions.is_empty());
-        assert!(res.pairing);
-        assert!(!res.diagnostics);
-        assert!(res.error.as_deref().unwrap_or("").contains("401"));
+            assert_eq!(
+                res,
+                ServerCheckResult {
+                    ok: true,
+                    version: Some("0.3.1rc1".into()),
+                    sessions: Vec::new(),
+                    pairing: true,
+                    diagnostics: true,
+                    error: None,
+                }
+            );
+        }
+
+        // 2. Pairing disabled + 401, or pairing enabled + 403 => ok: false preserving capabilities
+        for (caps_json, sess_status, expected_pairing, expected_code) in [
+            (
+                r#"{"pairing":false,"diagnostics":false}"#,
+                "401 Unauthorized",
+                false,
+                "401",
+            ),
+            (
+                r#"{"pairing":true,"diagnostics":false}"#,
+                "403 Forbidden",
+                true,
+                "403",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (sock1, _) = listener.accept().await.unwrap();
+                let _ = read_http_head(&sock1).await;
+                write_http_json(&sock1, "200 OK", r#"{"status":"ok","version":"0.3.1rc1"}"#).await;
+
+                let (sock2, _) = listener.accept().await.unwrap();
+                let head2 = read_http_head(&sock2).await;
+                assert!(head2.starts_with("GET /api/capabilities HTTP/"));
+                write_http_json(&sock2, "200 OK", caps_json).await;
+
+                let (sock3, _) = listener.accept().await.unwrap();
+                let head3 = read_http_head(&sock3).await;
+                assert!(head3.starts_with("GET /api/sessions HTTP/"));
+                write_http_json(&sock3, sess_status, r#"{"detail":"denied"}"#).await;
+            });
+
+            let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
+            let client = MediaClient::new(ep).unwrap();
+            let res = client.check_server().await;
+            server.await.unwrap();
+
+            assert!(!res.ok);
+            assert_eq!(res.version.as_deref(), Some("0.3.1rc1"));
+            assert!(res.sessions.is_empty());
+            assert_eq!(res.pairing, expected_pairing);
+            assert!(!res.diagnostics);
+            assert!(res.error.as_deref().unwrap_or("").contains(expected_code));
+        }
     }
 
     #[tokio::test]
-    async fn check_server_falls_back_cleanly_when_capabilities_404_or_non_json() {
-        for (cap_status, cap_ct, cap_body) in [
+    async fn check_server_requires_valid_capabilities_json() {
+        for (cap_status, cap_ct, cap_body, expected_err) in [
             (
                 "404 Not Found",
                 "application/json",
                 r#"{"detail":"Not Found"}"#,
+                "404",
             ),
             (
                 "200 OK",
                 "text/html",
                 "<html><body>legacy SPA</body></html>",
+                "invalid /api/capabilities JSON",
+            ),
+            (
+                "200 OK",
+                "application/json",
+                r#"{"pairing":true}"#,
+                "invalid /api/capabilities JSON",
+            ),
+            (
+                "200 OK",
+                "application/json",
+                "{}",
+                "invalid /api/capabilities JSON",
             ),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2255,11 +2336,6 @@ mod tests {
                 let head2 = read_http_head(&s2).await;
                 assert!(head2.starts_with("GET /api/capabilities HTTP/"));
                 write_http_response(&s2, cap_status, cap_ct, cap_body).await;
-
-                let (s3, _) = listener.accept().await.unwrap();
-                let head3 = read_http_head(&s3).await;
-                assert!(head3.starts_with("GET /api/sessions HTTP/"));
-                write_http_json(&s3, "200 OK", r#"{"sessions":["default"]}"#).await;
             });
 
             let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
@@ -2267,18 +2343,68 @@ mod tests {
             let res = client.check_server().await;
             server.await.unwrap();
 
-            assert_eq!(
-                res,
-                ServerCheckResult {
-                    ok: true,
-                    version: Some("0.3.0".into()),
-                    sessions: vec!["default".into()],
-                    pairing: false,
-                    diagnostics: false,
-                    error: None,
-                }
+            assert!(!res.ok, "expected failure for {cap_status} / {cap_body}");
+            assert_eq!(res.version.as_deref(), Some("0.3.0"));
+            assert!(res.sessions.is_empty());
+            assert!(!res.pairing);
+            assert!(!res.diagnostics);
+            assert!(
+                res.error.as_deref().unwrap_or("").contains(expected_err),
+                "expected error containing {expected_err:?}, got {:?}",
+                res.error
             );
         }
+    }
+
+    #[tokio::test]
+    async fn audio_uploader_spawn_passes_explicit_sample_rate_and_closes_after_eos() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut uri = String::new();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(sock, |req: &Request, resp: Response| {
+                    uri = req.uri().to_string();
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+            let mut frames = Vec::new();
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Binary(b)) => frames.push(("bin", b.len(), String::new())),
+                    Ok(Message::Text(t)) => frames.push(("txt", t.len(), t.to_string())),
+                    Ok(Message::Close(_)) => frames.push(("close", 0, String::new())),
+                    _ => {}
+                }
+            }
+            (uri, frames)
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "call-1").unwrap();
+        let cancel = CancellationToken::new();
+        let (uploader, handle) = AudioUploader::spawn(ep, "ptt", TrackRole::Query, 48_000, cancel);
+        assert!(uploader.try_send_pcm(Bytes::from_static(&[1, 2, 3, 4])));
+        uploader.send_eos().await;
+        drop(uploader);
+
+        handle.await.unwrap();
+        let (uri, frames) = server.await.unwrap();
+        assert_eq!(
+            uri,
+            "/ws/sessions/call-1/audio/ptt?role=query&sample_rate=48000"
+        );
+        assert_eq!(
+            frames,
+            vec![
+                ("bin", 4, String::new()),
+                ("txt", 14, r#"{"type":"eos"}"#.to_string()),
+                ("close", 0, String::new()),
+            ]
+        );
     }
 
     #[tokio::test]
