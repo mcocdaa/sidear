@@ -78,6 +78,12 @@ export interface MediaOut {
   ts: number;
 }
 
+export interface ServerCapabilities {
+  diagnostics: boolean;
+  diagnosticsPath?: string;
+  readOnly: boolean;
+}
+
 export interface SessionSnapshot {
   session_id: string;
   asr_mode?: string;
@@ -87,6 +93,17 @@ export interface SessionSnapshot {
   states: Record<string, unknown>;
   cards: CardItem[];
   inputs?: UserInput[];
+  capabilities?: {
+    diagnostics?: boolean;
+    diagnostics_path?: string;
+    diagnosticsPath?: string;
+  } | null;
+  permissions?: {
+    edit_speakers?: boolean;
+    flag_anomaly?: boolean;
+    send_input?: boolean;
+  } | null;
+  viewer_role?: string | null;
 }
 
 export interface SidearEvent {
@@ -147,6 +164,27 @@ export function isFaultAlertCard(card: Pick<CardItem, 'kind' | 'plugin'>): boole
 }
 const optTrimmed = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
+
+function normalizeDiagnosticsPath(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  if (!trimmed.startsWith('/') || /^\/[/\\]/.test(trimmed) || /[?#]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function parseServerCapabilities(snap: Partial<SessionSnapshot> | null | undefined): ServerCapabilities {
+  if (!isObj(snap)) return { diagnostics: false, readOnly: false };
+  const caps = isObj(snap.capabilities) ? snap.capabilities : null;
+  const perms = isObj(snap.permissions) ? snap.permissions : null;
+  const viewerRole = typeof snap.viewer_role === 'string' ? snap.viewer_role.trim().toLowerCase() : '';
+
+  const readOnly = perms?.['edit_speakers'] === false || viewerRole === 'viewer';
+  const diagnostics = caps?.['diagnostics'] === true && perms?.['flag_anomaly'] !== false;
+  const diagnosticsPath = normalizeDiagnosticsPath(caps?.['diagnostics_path'] ?? caps?.['diagnosticsPath']);
+
+  return diagnosticsPath ? { diagnostics, diagnosticsPath, readOnly } : { diagnostics, readOnly };
+}
 
 function sanitizeState(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(sanitizeState);
@@ -228,6 +266,7 @@ export class SidearStore {
   activeMedia: MediaOut | null = null;
   mediaQueue: MediaOut[] = [];
   recentMedia: MediaOut[] = [];
+  capabilities: ServerCapabilities = { diagnostics: false, readOnly: false };
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
 
   private segs = new Map<string, TranscriptSegment>();
@@ -329,9 +368,31 @@ export class SidearStore {
     this.inputs = next.length > MAX_INPUTS ? next.slice(-MAX_INPUTS) : next;
   }
 
+  resetSession(sessionId: string): void {
+    this.sessionId = sessionId.trim() || 'default';
+    this.lastSeq = 0;
+    this.speakers = Object.create(null) as Record<string, SpeakerProfile>;
+    this.states = Object.create(null) as Record<string, unknown>;
+    this.segs.clear();
+    this.sortedSegs = null;
+    this.dismissed.clear();
+    this.cards = [];
+    this.inputs = [];
+    this.activeMedia = null;
+    this.mediaQueue = [];
+    this.recentMedia = [];
+    this.capabilities = { diagnostics: false, readOnly: false };
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    clearTimeout(this.mediaExpiryTimer);
+    this.mediaExpiryTimer = undefined;
+    this.notify();
+  }
+
   applySnapshot(snap: SessionSnapshot): void {
     const nextSessionId = snap.session_id || this.sessionId;
     if (nextSessionId !== this.sessionId) {
+      this.dismissed.clear();
       this.activeMedia = null;
       this.mediaQueue = [];
       this.recentMedia = [];
@@ -339,6 +400,7 @@ export class SidearStore {
     }
     this.sessionId = nextSessionId;
     this.lastSeq = snap.last_seq ?? 0;
+    this.capabilities = parseServerCapabilities(snap);
     this.speakers = Object.create(null) as Record<string, SpeakerProfile>;
     for (const [id, p] of Object.entries(snap.speakers ?? {})) {
       const sid = p.speaker_id || id;
