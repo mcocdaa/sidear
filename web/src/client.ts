@@ -15,7 +15,6 @@ import {
 export type SinkConfig = {
   apiBase: string;
   sessionId: string;
-  authToken?: string | null;
   apiError?: string;
 };
 
@@ -77,13 +76,10 @@ export interface ClientRequestError extends Error {
 
 export interface RequestTargetOverride {
   apiBase?: string;
-  authToken?: string | null;
 }
 
 export interface PrepareSessionOptions {
-  mode: 'new' | 'existing';
-  sessionId?: string;
-  pendingNewSessionId?: string | null;
+  pendingSessionId?: string | null;
   diagnostics?: boolean;
   override?: RequestTargetOverride;
   generateId?: () => string;
@@ -112,12 +108,6 @@ const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):
 const AUTH_REQUIRED_DETAIL = 'Pairing required — scan or enter a fresh invite link.';
 const FORBIDDEN_DETAIL = 'Access denied (read-only).';
 const SENSITIVE_URL_PARAMS = new Set(['pair', 'code', 'token', 'auth', 'access_token']);
-
-function normalizeAuthToken(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  return trimmed || null;
-}
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -328,67 +318,58 @@ function normalizeQualitySnapshot(raw: unknown): QualitySnapshot {
 
 export async function prepareSessionForCapture(
   client: SidearClient,
-  opts: PrepareSessionOptions,
+  opts: PrepareSessionOptions = {},
 ): Promise<PrepareSessionResult> {
+  const candidateId = opts.pendingSessionId?.trim() || (opts.generateId ?? generateSessionId)();
   let resolvedId: string;
-  let created = false;
 
-  if (opts.mode === 'new') {
-    const customId = opts.sessionId?.trim() || '';
-    const candidateId = customId || opts.pendingNewSessionId?.trim() || (opts.generateId ?? generateSessionId)();
-    try {
-      const res = await client.createSession(candidateId, {
-        ...(opts.override ?? {}),
-        diagnostics: Boolean(opts.diagnostics),
-      });
-      resolvedId = res.session_id || candidateId;
-      created = true;
-    } catch (err) {
-      const reqErr = err as ClientRequestError | undefined;
-      const status = reqErr?.status;
-      if (status === 409) {
-        const conflictSnap = await client.getSnapshot(candidateId, undefined, opts.override).catch(() => null);
-        const detail = conflictSnap
-          ? `status: ${conflictSnap.status ?? 'unknown'}, ASR: ${conflictSnap.asr_mode ?? 'unknown'}`
-          : 'HTTP 409';
-        const conflictErr = new Error(
-          `Session "${candidateId}" already exists (${detail}). Select it explicitly to join if running, or start with a new session ID.`,
-        ) as PrepareSessionError;
-        conflictErr.status = 409;
-        conflictErr.retrySessionId = null;
-        conflictErr.conflictSnapshot = conflictSnap;
-        conflictErr.conflictSessionId = candidateId;
-        throw conflictErr;
-      }
-      const isTransient = status === undefined || status >= 500 || status === 408;
-      const wrapped = (err instanceof Error ? err : new Error('Could not create session.')) as PrepareSessionError;
-      wrapped.retrySessionId = isTransient && !customId ? candidateId : null;
-      throw wrapped;
+  try {
+    const res = await client.createSession(candidateId, {
+      ...(opts.override ?? {}),
+      diagnostics: Boolean(opts.diagnostics),
+    });
+    resolvedId = res.session_id || candidateId;
+  } catch (err) {
+    const reqErr = err as ClientRequestError | undefined;
+    const status = reqErr?.status;
+    if (status === 409) {
+      const conflictSnap = await client.getSnapshot(candidateId, undefined, opts.override).catch(() => null);
+      const detail = conflictSnap
+        ? `status: ${conflictSnap.status ?? 'unknown'}, ASR: ${conflictSnap.asr_mode ?? 'unknown'}`
+        : 'HTTP 409';
+      const conflictErr = new Error(
+        `Session "${candidateId}" already exists (${detail}). Start again to generate a fresh session ID.`,
+      ) as PrepareSessionError;
+      conflictErr.status = 409;
+      conflictErr.retrySessionId = null;
+      conflictErr.conflictSnapshot = conflictSnap;
+      conflictErr.conflictSessionId = candidateId;
+      throw conflictErr;
     }
-  } else {
-    resolvedId = opts.sessionId?.trim() || '';
-    if (!resolvedId) {
-      throw new Error('Select an existing session or start a new session.');
-    }
+    const isTransient = status === undefined || status >= 500 || status === 408;
+    const wrapped = (err instanceof Error ? err : new Error('Could not create session.')) as PrepareSessionError;
+    wrapped.retrySessionId = isTransient ? candidateId : null;
+    throw wrapped;
   }
 
   const snapshot = await client.getSnapshot(resolvedId, undefined, opts.override);
-  if (snapshot.status !== undefined && snapshot.status !== 'running') {
+  if (snapshot.status !== 'running') {
     const statusErr = new Error(
-      `Cannot start capture: session "${resolvedId}" is ${snapshot.status} (must be running). Start a new session instead.`,
+      `Cannot start capture: session "${resolvedId}" is ${snapshot.status ?? 'unknown'} (must be running).`,
     ) as PrepareSessionError;
     statusErr.retrySessionId = null;
     throw statusErr;
   }
-  if (typeof snapshot.asr_mode === 'string' && snapshot.asr_mode.trim().toLowerCase() === 'none') {
+  const asrMode = typeof snapshot.asr_mode === 'string' ? snapshot.asr_mode.trim().toLowerCase() : '';
+  if (!asrMode || asrMode === 'none') {
     const asrErr = new Error(
-      'Cannot start capture: server has no ASR engine active (asr_mode=none). Configure an ASR backend on the server before capturing.',
+      `Cannot start capture: server has no ASR engine active (asr_mode=${asrMode || 'missing'}). Configure an ASR backend on the server before capturing.`,
     ) as PrepareSessionError;
     asrErr.retrySessionId = null;
     throw asrErr;
   }
 
-  return { sessionId: resolvedId, snapshot, created };
+  return { sessionId: resolvedId, snapshot, created: true };
 }
 
 export class SidearClient {
@@ -401,13 +382,12 @@ export class SidearClient {
   private timer?: ReturnType<typeof setTimeout>;
   private nativeUnlisten?: () => void;
   private nativeSubscribed = false;
+  private nativeSubQueue: Promise<void> = Promise.resolve();
   private gen = 0;
   private attempt = 0;
 
   constructor(config: SinkConfig, store: SidearStore, bridge?: HostBridge) {
-    const token = normalizeAuthToken(config.authToken);
-    const base = config.apiError ? config : { ...config, ...parseApiBase(config.apiBase) };
-    this.config = token ? { ...base, authToken: token } : base;
+    this.config = config.apiError ? { ...config } : { ...config, ...parseApiBase(config.apiBase) };
     this.store = store;
     this.bridge = bridge;
   }
@@ -430,31 +410,39 @@ export class SidearClient {
     }
   }
 
-  private assertWritable(action: string): void {
+  private assertCanEditSpeakers(action: string): void {
     this.assertNotViewer(action);
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    if (!this.store.capabilities.editSpeakers) {
+      throw new Error(`Cannot ${action}: speaker editing is disabled.`);
+    }
+  }
+
+  private assertCanSendInput(action: string): void {
+    this.assertNotViewer(action);
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    if (!this.store.capabilities.sendInput) {
+      throw new Error(`Cannot ${action}: sending input is disabled.`);
+    }
+  }
+
+  private assertNotReadOnly(action: string): void {
+    this.assertNotViewer(action);
+    if (this.config.apiError) throw new Error(this.config.apiError);
     if (this.store.capabilities.readOnly) {
       throw new Error(`Cannot ${action} in read-only mode.`);
     }
   }
 
-  private resolveTarget(override?: RequestTargetOverride): { apiBase: string; authToken: string | null; apiError?: string } {
-    const authToken = override?.authToken !== undefined
-      ? normalizeAuthToken(override.authToken)
-      : normalizeAuthToken(this.config.authToken);
+  private resolveTarget(override?: RequestTargetOverride): { apiBase: string; apiError?: string } {
     if (override?.apiBase !== undefined) {
       const parsed = parseApiBase(override.apiBase);
-      return { apiBase: parsed.apiBase, authToken, ...(parsed.apiError ? { apiError: parsed.apiError } : {}) };
+      return { apiBase: parsed.apiBase, ...(parsed.apiError ? { apiError: parsed.apiError } : {}) };
     }
     return {
       apiBase: this.config.apiBase,
-      authToken,
       ...(this.config.apiError ? { apiError: this.config.apiError } : {}),
     };
-  }
-
-  private buildHeaders(token: string | null, extra?: Record<string, string>): Record<string, string> | undefined {
-    if (!token) return extra ? { ...extra } : undefined;
-    return { ...(extra ?? {}), Authorization: `Bearer ${token}` };
   }
 
   private sessionApiPath(path: string, sessionId = this.config.sessionId): string {
@@ -480,7 +468,6 @@ export class SidearClient {
     if (this.isDesktop && this.bridge) {
       const res = await this.bridge.serverRequest({
         serverUrl: target.apiBase,
-        authToken: target.authToken,
         method,
         path: apiPath,
         ...(opts?.body !== undefined ? { body: opts.body } : {}),
@@ -493,17 +480,12 @@ export class SidearClient {
       };
     }
 
-    const headers = this.buildHeaders(
-      target.authToken,
-      opts?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    );
     const init: RequestInit = {
       method,
       cache: 'no-store',
       credentials: 'same-origin',
       ...(opts?.signal ? { signal: opts.signal } : {}),
-      ...(headers ? { headers } : {}),
-      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      ...(opts?.body !== undefined ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts.body) } : {}),
     };
     const res = await fetch(`${target.apiBase}${apiPath}`, init);
     const text = await res.text();
@@ -521,6 +503,36 @@ export class SidearClient {
     return error;
   }
 
+  private teardownLocal(): void {
+    this.gen += 1;
+    clearTimeout(this.timer);
+    this.abort?.abort();
+    this.ws?.close();
+    this.sse?.close();
+    this.nativeUnlisten?.();
+    this.timer = this.abort = this.ws = this.sse = this.nativeUnlisten = undefined;
+  }
+
+  private enqueueNativeSub(op: () => Promise<void>): Promise<void> {
+    const next = this.nativeSubQueue.then(op, op);
+    this.nativeSubQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  private enqueueNativeUnsubscribe(expectedGen: number): void {
+    const bridge = this.bridge;
+    if (!this.nativeSubscribed || !bridge?.isDesktopHost) return;
+    this.nativeSubscribed = false;
+    void this.enqueueNativeSub(async () => {
+      if (expectedGen !== this.gen) return;
+      try {
+        await bridge.unsubscribeSessionEvents();
+      } catch {
+        /* Ignore teardown unsubscribe errors */
+      }
+    });
+  }
+
   reconfigure(next: Partial<SinkConfig>): void {
     const prevApiBase = this.config.apiBase;
     const prevSessionId = this.config.sessionId;
@@ -533,46 +545,32 @@ export class SidearClient {
       ? (next.sessionId.trim() || 'default')
       : this.config.sessionId;
 
-    const nextToken = next.authToken !== undefined
-      ? normalizeAuthToken(next.authToken)
-      : normalizeAuthToken(this.config.authToken);
-
     const nextConfig: SinkConfig = {
       apiBase: parsedApi.apiBase,
       sessionId: nextSessionId,
-      ...(nextToken ? { authToken: nextToken } : {}),
       ...(parsedApi.apiError ? { apiError: parsedApi.apiError } : {}),
     };
 
     const targetChanged = nextConfig.apiBase !== prevApiBase || nextConfig.sessionId !== prevSessionId;
 
-    this.stop();
+    this.teardownLocal();
     this.config = nextConfig;
     if (targetChanged) {
       this.store.resetSession(nextConfig.sessionId);
     }
     this.attempt = 0;
-    void this.connect();
+    void this.connect(this.gen);
   }
 
   start(): void {
-    this.stop();
+    this.teardownLocal();
     this.attempt = 0;
-    void this.connect();
+    void this.connect(this.gen);
   }
 
   stop(): void {
-    this.gen += 1;
-    clearTimeout(this.timer);
-    this.abort?.abort();
-    this.ws?.close();
-    this.sse?.close();
-    this.nativeUnlisten?.();
-    this.timer = this.abort = this.ws = this.sse = this.nativeUnlisten = undefined;
-    if (this.nativeSubscribed && this.bridge?.isDesktopHost) {
-      this.nativeSubscribed = false;
-      void this.bridge.unsubscribeSessionEvents().catch(() => undefined);
-    }
+    this.teardownLocal();
+    this.enqueueNativeUnsubscribe(this.gen);
   }
 
   mediaUrl(mediaId: string): string {
@@ -618,12 +616,11 @@ export class SidearClient {
 
   async checkCapabilities(signal?: AbortSignal, override?: RequestTargetOverride): Promise<ServerCapabilitiesInfo> {
     const res = await this.requestRaw('GET', '/api/capabilities', { signal, override });
-    if (res.status === 404) return { pairing: false, diagnostics: false };
     if (!res.ok) throw this.toRequestError(res, 'check server capabilities');
-    const obj = isObj(res.body) ? res.body : {};
+    if (!isObj(res.body)) throw new Error('Invalid server capabilities response.');
     return {
-      pairing: obj['pairing'] === true,
-      diagnostics: obj['diagnostics'] === true,
+      pairing: res.body['pairing'] === true,
+      diagnostics: res.body['diagnostics'] === true,
     };
   }
 
@@ -635,13 +632,14 @@ export class SidearClient {
     return Array.isArray(data['sessions']) ? data['sessions'].filter((s): s is string => typeof s === 'string') : [];
   }
 
-  async createSession(sessionId?: string, options?: CreateSessionOptions): Promise<CreateSessionResult> {
+  async createSession(sessionId: string, options?: CreateSessionOptions): Promise<CreateSessionResult> {
     this.assertNotViewer('create session');
-    const trimmed = sessionId?.trim();
-    const body: { session_id?: string; diagnostics: boolean } = {
+    const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!trimmed) throw new Error('Session ID is required.');
+    const body = {
+      session_id: trimmed,
       diagnostics: Boolean(options?.diagnostics),
     };
-    if (trimmed) body.session_id = trimmed;
     const res = await this.requestRaw('POST', '/api/sessions', { body, override: options });
     if (!res.ok) throw this.toRequestError(res, 'create session');
     return res.body as CreateSessionResult;
@@ -670,10 +668,9 @@ export class SidearClient {
     return res.body as { ok: boolean; session_id: string };
   }
 
-  async fetchQuality(signal?: AbortSignal, override?: RequestTargetOverride): Promise<QualitySnapshot | null> {
+  async fetchQuality(signal?: AbortSignal, override?: RequestTargetOverride): Promise<QualitySnapshot> {
     this.assertNotViewer('read session quality');
     const res = await this.requestRaw('GET', this.sessionApiPath('/quality'), { signal, override });
-    if (res.status === 404) return null;
     if (!res.ok) throw this.toRequestError(res, 'read session quality');
     return normalizeQualitySnapshot(res.body);
   }
@@ -716,12 +713,12 @@ export class SidearClient {
 
   // Mutations return void intentionally: ordered WS/SSE delivers state updates so lastSeq never skips ahead.
   async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
-    this.assertWritable('update speaker');
+    this.assertCanEditSpeakers('update speaker');
     await this.postJson(`/speakers/${encodeURIComponent(speakerId)}`, payload, 'update speaker');
   }
 
   async reassignSegmentSpeaker(segId: string, speakerId: string): Promise<void> {
-    this.assertWritable('reassign segment speaker');
+    this.assertCanEditSpeakers('reassign segment speaker');
     const trimmedSeg = segId.trim();
     const trimmedSpeaker = speakerId.trim();
     if (!trimmedSeg) throw new Error('Segment ID is required.');
@@ -739,20 +736,15 @@ export class SidearClient {
     if (segId !== undefined && !segId.trim()) {
       throw new Error('Segment ID is required.');
     }
-    const caps = this.store.capabilities;
-    if (!caps.diagnostics) {
-      throw new Error('Diagnostics anomaly flagging is not supported by this server.');
+    if (!this.store.capabilities.flagAnomaly) {
+      throw new Error('Diagnostics anomaly flagging is not enabled for this session.');
     }
-    const diagPath = caps.diagnosticsPath;
-    const apiPath = diagPath
-      ? (diagPath.startsWith('/api/') ? diagPath : this.sessionApiPath(diagPath))
-      : this.sessionApiPath('/markers');
     const body: { seg_id?: string; note?: string } = {};
     if (segId !== undefined) body.seg_id = segId.trim();
     const trimmedNote = note?.trim();
     if (trimmedNote) body.note = trimmedNote;
 
-    const res = await this.requestRaw('POST', apiPath, { body });
+    const res = await this.requestRaw('POST', this.sessionApiPath('/markers'), { body });
     if (!res.ok) {
       const detail = extractBodyReason(res.body, res.text);
       let msg: string;
@@ -782,7 +774,7 @@ export class SidearClient {
   }
 
   async sendUserInput(text: string, opts?: Omit<UserInputRequest, 'text'>): Promise<void> {
-    this.assertWritable('send input');
+    this.assertCanSendInput('send input');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Input text is required.');
     const body: UserInputRequest = { text: trimmed, modality: opts?.modality ?? 'text' };
@@ -792,17 +784,19 @@ export class SidearClient {
   }
 
   async stopMedia(opts?: MediaStopRequest): Promise<void> {
-    this.assertWritable('stop media');
+    this.assertNotReadOnly('stop media');
     const body: { channel?: string; media_id?: string } = {};
     if (opts?.channel) body.channel = opts.channel;
     if (opts?.media_id) body.media_id = opts.media_id;
     await this.postJson('/media/stop', body, 'stop media');
   }
 
-  private async connect(): Promise<void> {
-    this.stop();
-    const gen = this.gen;
-    if (this.config.apiError) return this.store.setTransport('error', this.config.apiError);
+  private async connect(gen: number): Promise<void> {
+    if (gen !== this.gen) return;
+    if (this.config.apiError) {
+      this.enqueueNativeUnsubscribe(gen);
+      return this.store.setTransport('error', this.config.apiError);
+    }
 
     if (this.isDesktop && this.bridge) {
       await this.connectDesktop(gen);
@@ -840,56 +834,55 @@ export class SidearClient {
 
   private async connectDesktop(gen: number): Promise<void> {
     const bridge = this.bridge;
-    if (!bridge) return;
-    if (!this.config.apiBase) {
+    if (!bridge || gen !== this.gen) return;
+    const serverUrl = this.config.apiBase;
+    const sessionId = this.config.sessionId;
+    if (!serverUrl) {
+      this.enqueueNativeUnsubscribe(gen);
       this.store.setTransport('connecting', 'Waiting for desktop server configuration…');
       return;
     }
     this.store.setTransport('connecting', 'Connecting…');
-    try {
-      const unlisten = await bridge.subscribeNativeSession({
-        onSnapshot: (snap) => {
-          if (gen !== this.gen) return;
-          this.store.applySnapshot(snap);
-        },
-        onEvent: (ev) => {
-          if (gen !== this.gen) return;
-          this.store.applyEvent(ev);
-        },
-        onTransport: (t) => {
-          if (gen !== this.gen) return;
-          const detail = t.detail
-            || (t.kind === 'auth_required'
-              ? AUTH_REQUIRED_DETAIL
-              : t.kind === 'forbidden'
-                ? FORBIDDEN_DETAIL
-                : '');
-          this.store.setTransport(t.kind, detail);
-        },
-      });
-      if (gen !== this.gen) {
-        unlisten();
-        return;
+
+    await this.enqueueNativeSub(async () => {
+      if (gen !== this.gen) return;
+      try {
+        const unlisten = await bridge.subscribeNativeSession({
+          onSnapshot: (snap) => {
+            if (gen !== this.gen) return;
+            this.store.applySnapshot(snap);
+          },
+          onEvent: (ev) => {
+            if (gen !== this.gen) return;
+            this.store.applyEvent(ev);
+          },
+          onTransport: (t) => {
+            if (gen !== this.gen) return;
+            const detail = t.detail
+              || (t.kind === 'auth_required'
+                ? AUTH_REQUIRED_DETAIL
+                : t.kind === 'forbidden'
+                  ? FORBIDDEN_DETAIL
+                  : '');
+            this.store.setTransport(t.kind, detail);
+          },
+        });
+        if (gen !== this.gen) {
+          unlisten();
+          return;
+        }
+        this.nativeUnlisten = unlisten;
+        this.nativeSubscribed = true;
+        await bridge.subscribeSessionEvents({ serverUrl, sessionId });
+      } catch (err) {
+        if (gen === this.gen) {
+          this.nativeUnlisten?.();
+          this.nativeUnlisten = undefined;
+          this.nativeSubscribed = false;
+          this.store.setTransport('error', err instanceof Error ? err.message : 'Unable to subscribe to session events.');
+        }
       }
-      this.nativeUnlisten = unlisten;
-      this.nativeSubscribed = true;
-      await bridge.subscribeSessionEvents({
-        serverUrl: this.config.apiBase,
-        sessionId: this.config.sessionId,
-        authToken: normalizeAuthToken(this.config.authToken),
-      });
-      if (gen !== this.gen) {
-        this.nativeSubscribed = false;
-        void bridge.unsubscribeSessionEvents().catch(() => undefined);
-      }
-    } catch (err) {
-      if (gen === this.gen) {
-        this.nativeUnlisten?.();
-        this.nativeUnlisten = undefined;
-        this.nativeSubscribed = false;
-        this.store.setTransport('error', err instanceof Error ? err.message : 'Unable to subscribe to session events.');
-      }
-    }
+    });
   }
 
   private onFrame(gen: number, raw: unknown): void {
@@ -898,6 +891,46 @@ export class SidearClient {
       const ev = JSON.parse(raw) as Partial<SidearEvent>;
       if (typeof ev?.type === 'string') this.store.applyEvent(ev as SidearEvent);
     } catch { /* Ignore keepalive frames */ }
+  }
+
+  private async handleStreamEnded(gen: number, reason: string, streamKind: 'ws' | 'sse'): Promise<void> {
+    if (gen !== this.gen) return;
+    this.ws?.close();
+    this.sse?.close();
+    this.ws = this.sse = undefined;
+    this.abort?.abort();
+    const ac = new AbortController();
+    this.abort = ac;
+
+    try {
+      const res = await this.requestRaw('GET', this.sessionApiPath('/snapshot'), { signal: ac.signal });
+      if (gen !== this.gen) return;
+      if (res.status === 401) {
+        this.store.setTransport('auth_required', AUTH_REQUIRED_DETAIL);
+        return;
+      }
+      if (res.status === 403) {
+        this.store.setTransport('forbidden', FORBIDDEN_DETAIL);
+        return;
+      }
+      if (res.status === 404) {
+        this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
+        return;
+      }
+      if (res.ok && isObj(res.body)) {
+        const snap = res.body as unknown as SessionSnapshot;
+        this.store.applySnapshot(snap);
+        if (snap.status === 'finished') {
+          this.attempt = 0;
+          this.store.setTransport(streamKind, 'Session finished');
+          return;
+        }
+      }
+    } catch {
+      if (gen !== this.gen) return;
+      /* Fall through to reconnect backoff */
+    }
+    if (gen === this.gen) this.retry(reason);
   }
 
   private openWs(gen: number): void {
@@ -919,8 +952,8 @@ export class SidearClient {
       if (ev.code === 4401) this.store.setTransport('auth_required', AUTH_REQUIRED_DETAIL);
       else if (ev.code === 4403) this.store.setTransport('forbidden', FORBIDDEN_DETAIL);
       else if (ev.code === 4404) this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (WS 4404).`);
-      else if (!opened) this.openSse(gen);
-      else this.retry('WebSocket closed');
+      else if (ev.code === 1000 || opened) void this.handleStreamEnded(gen, 'WebSocket closed', 'ws');
+      else this.openSse(gen);
     };
   }
 
@@ -937,15 +970,24 @@ export class SidearClient {
     };
     src.onmessage = onMsg;
     for (const t of LIVE_EVENT_TYPES) src.addEventListener(t, onMsg as EventListener);
-    src.onerror = () => gen === this.gen && this.retry('Event stream interrupted');
+    src.onerror = () => {
+      if (gen !== this.gen) return;
+      src.close();
+      this.sse = undefined;
+      void this.handleStreamEnded(gen, 'Event stream interrupted', 'sse');
+    };
   }
 
   private retry(reason: string): void {
-    this.stop();
+    this.teardownLocal();
     const gen = this.gen;
     this.attempt += 1;
     const delay = Math.round(Math.min(10_000, 800 * Math.pow(1.8, Math.min(this.attempt - 1, 5))) + Math.random() * 350);
     this.store.setTransport(this.attempt >= 4 ? 'error' : 'reconnecting', `${reason} — retrying in ${(delay / 1000).toFixed(1)}s`);
-    this.timer = setTimeout(() => gen === this.gen && void this.connect(), delay);
+    this.timer = setTimeout(() => {
+      if (gen !== this.gen) return;
+      this.teardownLocal();
+      void this.connect(this.gen);
+    }, delay);
   }
 }

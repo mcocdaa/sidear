@@ -33,8 +33,8 @@ export interface TelemetrySnapshot {
 export interface DesktopConfig {
   server_url: string;
   session_id: string;
-  auth_token?: string | null;
   has_auth_token?: boolean;
+  paired_server_url?: string | null;
   sys: boolean;
   mic: boolean;
   sys_device?: string | null;
@@ -45,6 +45,12 @@ export interface DesktopConfig {
   ptt_key: string;
   duck?: number | null;
 }
+
+export type DesktopPairingState =
+  | { status: 'unpaired' }
+  | { status: 'paired_match'; pairedServerUrl: string }
+  | { status: 'paired_mismatch'; pairedServerUrl: string; targetOrigin: string }
+  | { status: 'paired_unbound'; pairedServerUrl: string | null };
 
 export interface ServerCheckResult {
   ok: boolean;
@@ -64,7 +70,6 @@ export interface ServerHttpResponse {
 
 export interface ServerRequestParams {
   serverUrl: string;
-  authToken?: string | null;
   method: string;
   path: string;
   body?: unknown;
@@ -73,7 +78,6 @@ export interface ServerRequestParams {
 export interface SubscribeSessionEventsParams {
   serverUrl: string;
   sessionId: string;
-  authToken?: string | null;
 }
 
 export interface PairDesktopParams {
@@ -125,7 +129,7 @@ export interface HostBridge {
   listAudioDevices(): Promise<AudioDevice[]>;
   loadConfig(): Promise<DesktopConfig>;
   saveConfig(config: DesktopConfig): Promise<DesktopConfig>;
-  checkServer(serverUrl: string, authToken?: string | null): Promise<ServerCheckResult>;
+  checkServer(serverUrl: string): Promise<ServerCheckResult>;
   startCapture(config: DesktopConfig): Promise<TelemetrySnapshot>;
   stopCapture(): Promise<TelemetrySnapshot>;
   getCaptureStatus(): Promise<TelemetrySnapshot>;
@@ -149,7 +153,8 @@ export interface LocalCaptureAlert {
 export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   server_url: 'http://127.0.0.1:8765',
   session_id: 'default',
-  auth_token: null,
+  has_auth_token: false,
+  paired_server_url: null,
   sys: true,
   mic: true,
   sys_device: null,
@@ -160,6 +165,37 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   ptt_key: 'F9',
   duck: null,
 };
+
+export function serverOriginKey(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function describeDesktopPairingState(
+  serverUrl: string,
+  hasAuthToken?: boolean,
+  pairedServerUrl?: string | null,
+): DesktopPairingState {
+  if (!hasAuthToken) return { status: 'unpaired' };
+  const trimmedPaired = pairedServerUrl?.trim() || null;
+  const pairedOrigin = serverOriginKey(trimmedPaired);
+  const targetOrigin = serverOriginKey(serverUrl);
+  if (pairedOrigin && targetOrigin) {
+    if (pairedOrigin === targetOrigin) {
+      return { status: 'paired_match', pairedServerUrl: trimmedPaired! };
+    }
+    return { status: 'paired_mismatch', pairedServerUrl: trimmedPaired!, targetOrigin };
+  }
+  return { status: 'paired_unbound', pairedServerUrl: trimmedPaired };
+}
 
 const BROWSER_HOST_INFO: HostInfo = {
   platform: 'web',
@@ -329,10 +365,7 @@ export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
     listAudioDevices: () => invoke<AudioDevice[]>('list_audio_devices'),
     loadConfig: () => invoke<DesktopConfig>('load_client_config'),
     saveConfig: (config: DesktopConfig) => invoke<DesktopConfig>('save_client_config', { config }),
-    checkServer: (serverUrl: string, authToken?: string | null) => invoke<ServerCheckResult>('check_server', {
-      serverUrl,
-      authToken: authToken?.trim() || null,
-    }),
+    checkServer: (serverUrl: string) => invoke<ServerCheckResult>('check_server', { serverUrl }),
     startCapture: (config: DesktopConfig) => invoke<TelemetrySnapshot>('start_capture', { config }),
     stopCapture: () => invoke<TelemetrySnapshot>('stop_capture'),
     getCaptureStatus: () => invoke<TelemetrySnapshot>('get_capture_status'),
@@ -376,7 +409,6 @@ export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
     },
     serverRequest: (req: ServerRequestParams) => invoke<ServerHttpResponse>('server_request', {
       serverUrl: req.serverUrl,
-      authToken: req.authToken?.trim() || null,
       method: req.method,
       path: req.path,
       ...(req.body !== undefined ? { body: req.body } : {}),
@@ -384,7 +416,6 @@ export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
     subscribeSessionEvents: (req: SubscribeSessionEventsParams) => invoke<void>('subscribe_session_events', {
       serverUrl: req.serverUrl,
       sessionId: req.sessionId,
-      authToken: req.authToken?.trim() || null,
     }),
     unsubscribeSessionEvents: () => invoke<void>('unsubscribe_session_events'),
     pairDesktop: (req: PairDesktopParams) => invoke<DesktopPairResult>('pair_desktop', {

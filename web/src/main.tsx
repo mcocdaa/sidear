@@ -161,30 +161,30 @@ export function App() {
   }, []);
 
   const isViewer = store.isViewer;
-  const readOnly = store.capabilities.readOnly || isViewer;
+  const canEditSpeakers = store.capabilities.editSpeakers && !isViewer;
+  const canControlMedia = !store.capabilities.readOnly && !isViewer;
   const canExport = store.canExport;
-  const canFlagAnomaly = store.capabilities.diagnostics && !isViewer;
+  const canFlagAnomaly = store.capabilities.flagAnomaly && !isViewer;
   const healthy = store.transport.kind === 'ws' || store.transport.kind === 'sse';
 
   useEffect(() => {
-    if (!healthy || store.sessionStatus !== 'running' || readOnly || isViewer) return;
+    if (!canEditSpeakers && editingSpeaker) setEditingSpeaker(null);
+  }, [canEditSpeakers, editingSpeaker]);
+
+  useEffect(() => {
+    if (!healthy || store.sessionStatus !== 'running' || isViewer) return;
     let cancelled = false;
     let inFlight = false;
-    let legacyMissing = false;
     const sessionIdAtStart = store.sessionId;
     let ac: AbortController | null = null;
 
     const poll = async () => {
-      if (cancelled || inFlight || legacyMissing) return;
+      if (cancelled || inFlight) return;
       inFlight = true;
       ac = new AbortController();
       try {
         const snap = await client.fetchQuality(ac.signal);
         if (cancelled || !mountedRef.current || store.sessionId !== sessionIdAtStart) return;
-        if (snap === null) {
-          legacyMissing = true;
-          return;
-        }
         store.setQuality(snap);
       } catch {
         /* Ignore transient quality poll failures */
@@ -196,7 +196,7 @@ export function App() {
 
     void poll();
     const timer = setInterval(() => {
-      if (!legacyMissing) void poll();
+      void poll();
     }, QUALITY_POLL_MS);
 
     return () => {
@@ -204,7 +204,7 @@ export function App() {
       clearInterval(timer);
       ac?.abort();
     };
-  }, [client, store, store.sessionId, store.sessionStatus, healthy, readOnly, isViewer]);
+  }, [client, store, store.sessionId, store.sessionStatus, healthy, isViewer]);
 
   const stepFont = (d: number) => setFontIdx((i) => Math.min(FONT_STEPS.length - 1, Math.max(0, i + d)));
   const toggleRail = () => {
@@ -242,7 +242,7 @@ export function App() {
     setAudioNotice(null);
     const opts = channel ? { channel } : undefined;
     store.stopMedia(opts);
-    if (!readOnly) {
+    if (canControlMedia) {
       void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
     }
   };
@@ -252,11 +252,11 @@ export function App() {
   };
 
   const refreshQualityNow = () => {
-    if (readOnly || isViewer || store.sessionStatus !== 'running') return;
+    if (isViewer || store.sessionStatus !== 'running') return;
     const sid = store.sessionId;
     void client.fetchQuality().then(
       (q) => {
-        if (mountedRef.current && store.sessionId === sid && q) {
+        if (mountedRef.current && store.sessionId === sid) {
           store.setQuality(q);
         }
       },
@@ -495,8 +495,7 @@ export function App() {
     || store.transport.kind === 'error'
     || isAuthRequired
     || isForbidden;
-  const hasAuthToken = Boolean(client.getConfig().authToken);
-  const useAuthenticatedExport = bridge.isDesktopHost || hasAuthToken;
+  const useAuthenticatedExport = bridge.isDesktopHost;
 
   let exportMdUrl: string | null = null;
   if (canExport && store.transport.kind !== 'not_found' && !isAuthRequired && !isForbidden) {
@@ -841,7 +840,7 @@ export function App() {
                   const segMarker = markerBySegId.get(seg.seg_id);
                   const isFlagged = flaggedSegs.has(seg.seg_id) || Boolean(segMarker);
                   const isFlagging = flaggingSegs.has(seg.seg_id);
-                  const hasSegActions = !readOnly || canFlagAnomaly;
+                  const hasSegActions = canEditSpeakers || canFlagAnomaly;
                   const flagTitle = segMarker
                     ? `Diagnostic marker ${segMarker.status}${segMarker.error ? `: ${segMarker.error}` : ''}`
                     : isFlagged
@@ -851,7 +850,7 @@ export function App() {
                     <article key={seg.seg_id} class={`turn${grouped ? ' turn-cont' : ''}`} style={{ '--spk': spk.color } as Record<string, string>}>
                       {!grouped && (
                         <header class="turn-head">
-                          {readOnly ? (
+                          {!canEditSpeakers ? (
                             <span class="speaker-pill speaker-pill-readonly">
                               <span class="spk-dot" aria-hidden="true" />
                               <span>{spk.name}</span>
@@ -879,7 +878,7 @@ export function App() {
                         </p>
                         {hasSegActions && (
                           <span class="seg-actions">
-                            {!readOnly && (
+                            {canEditSpeakers && (
                               <button
                                 type="button"
                                 class="seg-action"
@@ -934,7 +933,7 @@ export function App() {
       </div>
 
       {helpOpen && <HelpDialog client={client} connected={healthy} onClose={() => setHelpOpen(false)} />}
-      {editingSpeaker && !readOnly && (
+      {editingSpeaker && canEditSpeakers && (
         <SpeakerDialog
           key={`${editingSpeaker.speakerId}:${editingSpeaker.segId ?? ''}:${editingSpeaker.initialFocus ?? ''}`}
           speakerId={editingSpeaker.speakerId}

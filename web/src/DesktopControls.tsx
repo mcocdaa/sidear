@@ -9,6 +9,7 @@ import {
 import {
   DEFAULT_DESKTOP_CONFIG,
   createIdleTelemetry,
+  describeDesktopPairingState,
   perceptualMeterLevel,
   type AudioDevice,
   type DesktopConfig,
@@ -20,6 +21,7 @@ import {
   type TrackTelemetry,
 } from './hostBridge.ts';
 import {
+  IconAlert,
   IconCheck,
   IconClose,
   IconCopy,
@@ -32,8 +34,6 @@ import {
   IconTrash,
 } from './icons.tsx';
 import type { SidearStore } from './store.ts';
-
-const NEW_SESSION_VALUE = '__new__';
 
 const TRACK_STATE_LABELS: Record<TrackState, string> = {
   idle: 'Idle',
@@ -74,8 +74,8 @@ function normalizeConfigForCompare(cfg: DesktopConfig): DesktopConfig {
   return {
     server_url: cfg.server_url.trim().replace(/\/+$/, ''),
     session_id: cfg.session_id.trim() || 'default',
-    auth_token: cfg.auth_token?.trim() || null,
-    ...(cfg.has_auth_token !== undefined ? { has_auth_token: Boolean(cfg.has_auth_token) } : {}),
+    has_auth_token: Boolean(cfg.has_auth_token),
+    paired_server_url: cfg.paired_server_url?.trim() || null,
     sys: Boolean(cfg.sys),
     mic: Boolean(cfg.mic),
     sys_device: cfg.sys_device?.trim() || null,
@@ -92,8 +92,6 @@ function configsEqual(a: DesktopConfig, b: DesktopConfig): boolean {
   const na = normalizeConfigForCompare(a);
   const nb = normalizeConfigForCompare(b);
   return na.server_url === nb.server_url
-    && na.session_id === nb.session_id
-    && na.auth_token === nb.auth_token
     && na.sys === nb.sys
     && na.mic === nb.mic
     && na.sys_device === nb.sys_device
@@ -205,10 +203,7 @@ export function DesktopControls({
   const [draft, setDraft] = useState<DesktopConfig>(() => ({ ...DEFAULT_DESKTOP_CONFIG }));
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
-  const [sessions, setSessions] = useState<string[]>([]);
   const [serverCaps, setServerCaps] = useState<ServerCapabilitiesInfo>({ pairing: false, diagnostics: false });
-  const [sessionMode, setSessionMode] = useState<'existing' | 'new'>('new');
-  const [newSessionId, setNewSessionId] = useState('');
   const [diagnosticsOptIn, setDiagnosticsOptIn] = useState(false);
   const [pairCode, setPairCode] = useState('');
   const [pairStatus, setPairStatus] = useState<string | null>(null);
@@ -236,7 +231,12 @@ export function DesktopControls({
     && store.transport.kind !== 'not_found'
     && store.sessionStatus !== 'finished'
     && (running || store.sessionStatus === 'running');
-  const hasStoredAuth = Boolean(savedConfig.has_auth_token || draft.auth_token);
+  const hasStoredAuth = Boolean(savedConfig.has_auth_token);
+  const pairingState = describeDesktopPairingState(
+    draft.server_url,
+    savedConfig.has_auth_token,
+    savedConfig.paired_server_url,
+  );
   const showPairingSection = serverCaps.pairing || store.transport.kind === 'auth_required' || hasStoredAuth;
 
   const openDialog = () => {
@@ -254,7 +254,7 @@ export function DesktopControls({
     onDialogOpenChange(false);
   };
 
-  async function resolveCapabilities(serverUrl: string, authToken: string | null | undefined, check: ServerCheckResult) {
+  async function resolveCapabilities(serverUrl: string, check: ServerCheckResult) {
     if (check.pairing !== undefined || check.diagnostics !== undefined) {
       if (mountedRef.current) {
         setServerCaps({
@@ -265,7 +265,7 @@ export function DesktopControls({
       return;
     }
     try {
-      const caps = await client.checkCapabilities(undefined, { apiBase: serverUrl, authToken: authToken ?? null });
+      const caps = await client.checkCapabilities(undefined, { apiBase: serverUrl });
       if (mountedRef.current) setServerCaps(caps);
     } catch {
       if (mountedRef.current) setServerCaps({ pairing: false, diagnostics: false });
@@ -333,7 +333,6 @@ export function DesktopControls({
       };
       setSavedConfig(mergedCfg);
       setDraft(mergedCfg);
-      setSessionMode(loadedStatus?.running ? 'existing' : 'new');
       setDiagnosticsOptIn(false);
 
       const initialClientCfg = client.getConfig();
@@ -342,17 +341,15 @@ export function DesktopControls({
       client.reconfigure({
         apiBase: targetApi,
         sessionId: targetSession,
-        authToken: mergedCfg.auth_token ?? null,
       });
 
       const norm = normalizeServerUrl(targetApi);
       if (norm.url) {
-        void bridge.checkServer(norm.url, mergedCfg.auth_token).then(
+        void bridge.checkServer(norm.url).then(
           async (res) => {
             if (!mountedRef.current) return;
             setCheckResult(res);
-            if (res.ok) setSessions(res.sessions);
-            await resolveCapabilities(norm.url, mergedCfg.auth_token, res);
+            await resolveCapabilities(norm.url, res);
           },
           () => { /* Non-fatal background check */ },
         );
@@ -406,13 +403,10 @@ export function DesktopControls({
       return;
     }
     await runBusy('test', async () => {
-      const res = await bridge.checkServer(norm.url, draft.auth_token);
+      const res = await bridge.checkServer(norm.url);
       if (!mountedRef.current) return;
       setCheckResult(res);
-      if (res.ok) {
-        setSessions(res.sessions);
-      }
-      await resolveCapabilities(norm.url, draft.auth_token, res);
+      await resolveCapabilities(norm.url, res);
     });
   }
 
@@ -429,13 +423,10 @@ export function DesktopControls({
       setActionError(norm.error);
       return;
     }
-    const desiredSession = sessionMode === 'existing'
-      ? (draft.session_id.trim() || 'default')
-      : (savedConfig.session_id.trim() || 'default');
     const nextConfig: DesktopConfig = {
       ...normalizeConfigForCompare(draft),
       server_url: norm.url,
-      session_id: desiredSession,
+      session_id: savedConfig.session_id.trim() || 'default',
     };
 
     const persisted = await runBusy('save', async () => bridge.saveConfig(nextConfig));
@@ -446,7 +437,6 @@ export function DesktopControls({
       client.reconfigure({
         apiBase: persisted.server_url,
         sessionId: persisted.session_id,
-        authToken: persisted.auth_token ?? null,
       });
     }
     setSavedFeedback(true);
@@ -475,29 +465,36 @@ export function DesktopControls({
         throw new Error('Desktop pairing did not complete.');
       }
       setPairCode('');
-      const reloaded = await bridge.loadConfig().catch(() => ({ ...draft, has_auth_token: true, auth_token: null }));
+      const reloaded = await bridge.loadConfig().catch(() => ({
+        ...savedConfig,
+        has_auth_token: true,
+        paired_server_url: norm.url,
+      }));
       if (!mountedRef.current) return;
-      const merged: DesktopConfig = {
+      const nextSaved: DesktopConfig = {
         ...DEFAULT_DESKTOP_CONFIG,
         ...reloaded,
-        server_url: norm.url,
         has_auth_token: reloaded.has_auth_token ?? true,
-        auth_token: null,
+        paired_server_url: reloaded.paired_server_url ?? norm.url,
       };
-      setSavedConfig(merged);
-      setDraft(merged);
+      const nextDraft: DesktopConfig = {
+        ...draft,
+        server_url: norm.url,
+        has_auth_token: nextSaved.has_auth_token,
+        paired_server_url: nextSaved.paired_server_url,
+      };
+      setSavedConfig(nextSaved);
+      setDraft(nextDraft);
       setPairStatus(`Paired (${res.role}${res.device_id ? ` · ${res.device_id}` : ''}).`);
 
-      const check = await bridge.checkServer(norm.url, null);
+      const check = await bridge.checkServer(norm.url);
       if (!mountedRef.current) return;
       setCheckResult(check);
-      if (check.ok) setSessions(check.sessions);
-      await resolveCapabilities(norm.url, null, check);
+      await resolveCapabilities(norm.url, check);
 
       client.reconfigure({
         apiBase: norm.url,
-        sessionId: res.session_id || merged.session_id,
-        authToken: null,
+        sessionId: res.session_id || nextSaved.session_id,
       });
     });
   }
@@ -507,19 +504,18 @@ export function DesktopControls({
     await runBusy('clear_auth', async () => {
       await bridge.clearDesktopAuth();
       if (!mountedRef.current) return;
-      const cleared: DesktopConfig = { ...draft, auth_token: null, has_auth_token: false };
-      setSavedConfig((prev) => ({ ...prev, auth_token: null, has_auth_token: false }));
+      const cleared: DesktopConfig = { ...draft, has_auth_token: false, paired_server_url: null };
+      setSavedConfig((prev) => ({ ...prev, has_auth_token: false, paired_server_url: null }));
       setDraft(cleared);
       setPairStatus('Stored desktop credential cleared.');
       const norm = normalizeServerUrl(cleared.server_url);
       if (norm.url) {
-        const check = await bridge.checkServer(norm.url, null).catch(() => null);
+        const check = await bridge.checkServer(norm.url).catch(() => null);
         if (mountedRef.current && check) {
           setCheckResult(check);
-          setSessions(check.ok ? check.sessions : []);
-          await resolveCapabilities(norm.url, null, check);
+          await resolveCapabilities(norm.url, check);
         }
-        client.reconfigure({ apiBase: norm.url, sessionId: cleared.session_id, authToken: null });
+        client.reconfigure({ apiBase: norm.url, sessionId: cleared.session_id });
       }
     });
   }
@@ -581,28 +577,16 @@ export function DesktopControls({
     }
 
     const started = await runBusy('start', async () => {
-      const token = draft.auth_token?.trim() || null;
       let prepared;
       try {
         prepared = await prepareSessionForCapture(client, {
-          mode: sessionMode,
-          sessionId: sessionMode === 'new' ? newSessionId : draft.session_id,
-          pendingNewSessionId: pendingNewSessionIdRef.current,
+          pendingSessionId: pendingNewSessionIdRef.current,
           diagnostics: serverCaps.diagnostics && diagnosticsOptIn,
-          override: { apiBase: norm.url, authToken: token },
+          override: { apiBase: norm.url },
         });
       } catch (err) {
         const prepErr = err as PrepareSessionError | undefined;
         pendingNewSessionIdRef.current = prepErr?.retrySessionId ?? null;
-        if (
-          prepErr?.status === 409
-          && prepErr.conflictSessionId
-          && prepErr.conflictSnapshot?.status === 'running'
-          && mountedRef.current
-        ) {
-          const conflictId = prepErr.conflictSessionId;
-          setSessions((prev) => (prev.includes(conflictId) ? prev : [...prev, conflictId]));
-        }
         throw err;
       }
 
@@ -612,14 +596,12 @@ export function DesktopControls({
         ...normalizeConfigForCompare(draft),
         server_url: norm.url,
         session_id: prepared.sessionId,
-        auth_token: token,
       };
       const persisted = await bridge.saveConfig(nextConfig);
 
       client.reconfigure({
         apiBase: persisted.server_url,
         sessionId: persisted.session_id,
-        authToken: persisted.auth_token ?? null,
       });
       store.applySnapshot(prepared.snapshot);
 
@@ -634,12 +616,9 @@ export function DesktopControls({
     }
     setSavedConfig(started.persisted);
     setDraft(started.persisted);
-    setSessionMode('existing');
-    setNewSessionId('');
     setDiagnosticsOptIn(false);
     setPendingFinishSessionId(null);
     setActiveInvite(null);
-    setSessions((prev) => (prev.includes(started.persisted.session_id) ? prev : [...prev, started.persisted.session_id]));
     onTelemetry(started.snap);
     if (dialogOpen) closeDialog();
   }
@@ -659,7 +638,6 @@ export function DesktopControls({
         setPendingFinishSessionId(null);
         setDiagnosticsOptIn(false);
         setActiveInvite(null);
-        setSessionMode('new');
       } catch (err) {
         if (mountedRef.current) {
           setPendingFinishSessionId(activeSid);
@@ -680,7 +658,6 @@ export function DesktopControls({
       setPendingFinishSessionId(null);
       setDiagnosticsOptIn(false);
       setActiveInvite(null);
-      setSessionMode('new');
     });
   }
 
@@ -693,8 +670,6 @@ export function DesktopControls({
       client.stop();
       store.resetSession('default');
       store.setTransport('connecting', 'Session released — click Start for a new session.');
-      setSessions((prev) => prev.filter((id) => id !== targetSid));
-      setSessionMode('new');
       setDiagnosticsOptIn(false);
       setPendingFinishSessionId(null);
       setActiveInvite(null);
@@ -705,11 +680,6 @@ export function DesktopControls({
   const micDevices = devices.filter((d) => d.kind === 'mic');
   const hasSavedSysDevice = Boolean(draft.sys_device && !loopbackDevices.some((d) => d.id === draft.sys_device));
   const hasSavedMicDevice = Boolean(draft.mic_device && !micDevices.some((d) => d.id === draft.mic_device));
-
-  const sessionOptions = sessionMode === 'existing' && draft.session_id && !sessions.includes(draft.session_id)
-    ? [draft.session_id, ...sessions]
-    : sessions;
-  const selectSessionValue = sessionMode === 'new' ? NEW_SESSION_VALUE : (draft.session_id || '');
 
   const topbarSysTrack: TrackTelemetry = running
     ? currentTelemetry.sys
@@ -888,10 +858,10 @@ export function DesktopControls({
                   onInput={(e) => {
                     pendingNewSessionIdRef.current = null;
                     setDraft((prev) => ({ ...prev, server_url: e.currentTarget.value }));
-                    setSessions([]);
                     setCheckResult(null);
                     setServerCaps({ pairing: false, diagnostics: false });
                     setDiagnosticsOptIn(false);
+                    setPairStatus(null);
                     setSavedFeedback(false);
                   }}
                 />
@@ -922,57 +892,25 @@ export function DesktopControls({
               )}
             </div>
 
-            <label class="field">
-              Session
-              <select
-                value={selectSessionValue}
-                onChange={(e) => {
-                  const val = e.currentTarget.value;
-                  pendingNewSessionIdRef.current = null;
-                  setDiagnosticsOptIn(false);
-                  if (val === NEW_SESSION_VALUE) {
-                    setSessionMode('new');
-                  } else {
-                    setSessionMode('existing');
-                    setDraft((prev) => ({ ...prev, session_id: val }));
-                  }
-                  setSavedFeedback(false);
-                }}
-              >
-                <option value={NEW_SESSION_VALUE}>Start new session (fresh UUID)</option>
-                {sessionOptions.map((sid) => (
-                  <option key={sid} value={sid}>Join existing: {sid}</option>
-                ))}
-              </select>
-            </label>
-
-            {sessionMode === 'new' && (
-              <label class="field">
-                Optional custom session ID
-                <input
-                  type="text"
-                  value={newSessionId}
-                  maxLength={64}
-                  placeholder="Leave blank for fresh call-<uuid> (recommended)"
-                  onInput={(e) => {
-                    pendingNewSessionIdRef.current = null;
-                    setNewSessionId(e.currentTarget.value);
-                  }}
-                />
-              </label>
-            )}
+            <p class="card-meta">
+              {running ? (
+                <>Active session: <code>{currentTelemetry.session_id}</code></>
+              ) : store.sessionStatus === 'finished' ? (
+                <>Last session <code>{store.sessionId}</code> finished — Start creates a fresh session.</>
+              ) : (
+                'Each Start automatically creates a fresh call session.'
+              )}
+            </p>
 
             {serverCaps.diagnostics && (
               <label
-                class={`check-label consent-check${sessionMode !== 'new' ? ' is-dimmed' : ''}`}
-                title={sessionMode === 'new'
-                  ? 'Off by default for every new session; never remembered across calls'
-                  : 'Diagnostics opt-in can only be chosen when creating a new session'}
+                class="check-label consent-check"
+                title="Off by default for every new session; never remembered across calls"
               >
                 <input
                   type="checkbox"
-                  disabled={running || busy || sessionMode !== 'new'}
-                  checked={sessionMode === 'new' && diagnosticsOptIn}
+                  disabled={running || busy}
+                  checked={diagnosticsOptIn}
                   onChange={(e) => {
                     pendingNewSessionIdRef.current = null;
                     setDiagnosticsOptIn(e.currentTarget.checked);
@@ -1000,12 +938,29 @@ export function DesktopControls({
                     </button>
                   )}
                 </div>
+                {pairingState.status === 'paired_match' ? (
+                  <p class="check-ok" role="status">
+                    <IconCheck class="inline-icon" />
+                    <span>Paired with {pairingState.pairedServerUrl}</span>
+                  </p>
+                ) : pairingState.status === 'paired_mismatch' ? (
+                  <p class="check-warn" role="status">
+                    <IconAlert class="inline-icon" />
+                    <span>Paired with {pairingState.pairedServerUrl} — does not match {pairingState.targetOrigin}</span>
+                  </p>
+                ) : pairingState.status === 'paired_unbound' ? (
+                  <p class="card-meta" role="status">
+                    Stored credential ({pairingState.pairedServerUrl ?? 'unbound'}) — enter a valid server URL or pair again.
+                  </p>
+                ) : (
+                  <p class="card-meta" role="status">Not paired with this server.</p>
+                )}
                 <div class="input-action-row">
                   <input
                     type="password"
                     autocomplete="off"
                     value={pairCode}
-                    placeholder="One-time desktop pairing code"
+                    placeholder={pairingState.status === 'paired_match' ? 'New one-time pairing code (optional)' : 'One-time desktop pairing code'}
                     aria-label="Desktop pairing code"
                     onInput={(e) => setPairCode(e.currentTarget.value)}
                   />
@@ -1026,20 +981,6 @@ export function DesktopControls({
                 )}
               </div>
             )}
-
-            <label class="field">
-              Manual bearer token
-              <input
-                type="password"
-                autocomplete="off"
-                value={draft.auth_token ?? ''}
-                placeholder={savedConfig.has_auth_token ? 'Stored securely by host — leave blank to keep' : 'Optional bearer token'}
-                onInput={(e) => {
-                  setDraft((prev) => ({ ...prev, auth_token: e.currentTarget.value || null }));
-                  setSavedFeedback(false);
-                }}
-              />
-            </label>
           </fieldset>
 
           <fieldset class="capture-fieldset" disabled={running || busy}>
