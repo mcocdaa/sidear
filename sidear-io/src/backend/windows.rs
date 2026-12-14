@@ -28,15 +28,18 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use wasapi::{
-    AudioClient, BufferFlags, Device, DeviceEnumerator, Direction, SampleType, StreamMode,
+    AudioClient, AudioClientProperties, BufferFlags, Device, DeviceEnumerator,
+    DeviceEventCallbacks, DeviceEventRegistration, Direction, SampleType, StreamMode, StreamOption,
     WasapiError, WaveFormat,
 };
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, HRESULT, PWSTR};
 use windows::Win32::Foundation::{LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eRender, AudioSessionStateActive, AudioSessionStateExpired,
     IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
-    MMDeviceEnumerator, AUDCLNT_E_DEVICE_INVALIDATED,
+    MMDeviceEnumerator, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
+    AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_RESOURCES_INVALIDATED,
+    AUDCLNT_E_SERVICE_NOT_RUNNING,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -54,12 +57,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use super::{validate_pcm_format, CaptureConfig, CaptureKind, PttEvent};
+use super::{
+    notify_capture_status, sleep_thread_cancellable, validate_pcm_format, CaptureConfig,
+    CaptureKind, CaptureStatus, PttEvent, CAPTURE_REOPEN_INITIAL, CAPTURE_REOPEN_MAX,
+};
 
 const HNS_PER_MS: i64 = 10_000;
 const CAPTURE_EVENT_TIMEOUT_MS: u32 = 50;
-const CAPTURE_REOPEN_INITIAL: Duration = Duration::from_millis(200);
-const CAPTURE_REOPEN_MAX: Duration = Duration::from_secs(2);
+const DISCONTINUITY_WARN_INTERVAL: Duration = Duration::from_secs(5);
 const PLAYBACK_BUFFER_HNS: i64 = 25 * HNS_PER_MS;
 const PLAYBACK_EVENT_TIMEOUT_MS: u32 = 5;
 const PTT_REPEAT_WINDOW_MS: u32 = 1_500;
@@ -174,23 +179,53 @@ fn open_device(direction: Direction, name: Option<&str>) -> Result<Device, Strin
     ))
 }
 
-fn is_device_invalidated(err: &WasapiError) -> bool {
-    matches!(err, WasapiError::Windows(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED)
+fn is_recoverable_capture_hresult(code: HRESULT) -> bool {
+    matches!(
+        code,
+        AUDCLNT_E_DEVICE_INVALIDATED
+            | AUDCLNT_E_RESOURCES_INVALIDATED
+            | AUDCLNT_E_SERVICE_NOT_RUNNING
+            | AUDCLNT_E_DEVICE_IN_USE
+            | AUDCLNT_E_BUFFER_ERROR
+            | AUDCLNT_E_ENDPOINT_CREATE_FAILED
+    )
 }
 
-fn sleep_thread_cancellable(delay: Duration, cancel: &CancellationToken) -> bool {
-    let deadline = Instant::now() + delay;
-    while Instant::now() < deadline {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        std::thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50)),
-        );
+fn is_recoverable_capture_error(err: &WasapiError) -> bool {
+    matches!(err, WasapiError::Windows(e) if is_recoverable_capture_hresult(e.code()))
+}
+
+fn watched_default_direction(kind: &CaptureKind) -> Option<Direction> {
+    let has_explicit =
+        |d: &Option<String>| d.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+    match kind {
+        CaptureKind::Loopback { device, .. } if !has_explicit(device) => Some(Direction::Render),
+        CaptureKind::Mic { device, .. } if !has_explicit(device) => Some(Direction::Capture),
+        _ => None,
     }
-    !cancel.is_cancelled()
+}
+
+fn register_default_device_watcher(
+    direction: Direction,
+    changed: Arc<AtomicBool>,
+) -> Result<DeviceEventRegistration, WasapiError> {
+    let enumerator = DeviceEnumerator::new()?;
+    let mut callbacks = DeviceEventCallbacks::new();
+    callbacks.set_default_device_callback(move |dir, _role, _id| {
+        if dir == direction {
+            changed.store(true, Ordering::Release);
+        }
+    });
+    enumerator.register_notification_callback(callbacks)
+}
+
+fn should_log_discontinuity(last_warn: &mut Option<Instant>, now: Instant) -> bool {
+    if last_warn.is_none_or(|prev| now.duration_since(prev) >= DISCONTINUITY_WARN_INTERVAL) {
+        *last_warn = Some(now);
+        true
+    } else {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +235,7 @@ fn sleep_thread_cancellable(delay: Duration, cancel: &CancellationToken) -> bool
 pub async fn spawn_capture(
     cfg: CaptureConfig,
     tx: mpsc::Sender<Bytes>,
+    status_tx: Option<mpsc::Sender<CaptureStatus>>,
     cancel: CancellationToken,
 ) -> Result<JoinHandle<()>, String> {
     validate_pcm_format(cfg.sample_rate, 1)?;
@@ -217,9 +253,15 @@ pub async fn spawn_capture(
             let mut init_tx = Some(init_tx);
             match ComGuard::init_mta() {
                 Ok(com) => {
-                    if let Err(err) =
-                        run_capture_thread(&cfg, chunk_bytes, label, &tx, &cancel, &mut init_tx)
-                    {
+                    if let Err(err) = run_capture_thread(
+                        &cfg,
+                        chunk_bytes,
+                        label,
+                        &tx,
+                        status_tx.as_ref(),
+                        &cancel,
+                        &mut init_tx,
+                    ) {
                         if let Some(itx) = init_tx.take() {
                             let _ = itx.send(Err(err));
                         } else {
@@ -287,7 +329,7 @@ fn open_capture_client(
                 Ok((c, false))
             }
         }
-        CaptureKind::Mic { device } => {
+        CaptureKind::Mic { device, .. } => {
             let explicit = device.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let c = match explicit {
                 Some(name) => open_device(Direction::Capture, Some(name))?
@@ -316,6 +358,7 @@ fn run_capture_thread(
     chunk_bytes: usize,
     label: &'static str,
     tx: &mpsc::Sender<Bytes>,
+    status_tx: Option<&mpsc::Sender<CaptureStatus>>,
     cancel: &CancellationToken,
     init_tx: &mut Option<oneshot::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
@@ -323,17 +366,42 @@ fn run_capture_thread(
 
     while !cancel.is_cancelled() && !tx.is_closed() {
         let started = Instant::now();
-        match run_capture_session(cfg, chunk_bytes, label, tx, cancel, init_tx) {
+        match run_capture_session(cfg, chunk_bytes, label, tx, status_tx, cancel, init_tx) {
             Ok(CaptureOutcome::Done) => return Ok(()),
             Ok(CaptureOutcome::Invalidated(reason)) => {
                 if started.elapsed() >= Duration::from_secs(2) {
                     backoff = CAPTURE_REOPEN_INITIAL;
                 }
+                notify_capture_status(
+                    status_tx,
+                    CaptureStatus::Reopening {
+                        track: label,
+                        reason: reason.clone(),
+                    },
+                );
                 warn!(track = label, reason = %reason, retry_ms = backoff.as_millis() as u64, "WASAPI capture invalidated; reopening");
             }
-            Ok(CaptureOutcome::Fatal(err)) => return Err(err),
+            Ok(CaptureOutcome::Fatal(err)) => {
+                if init_tx.is_none() {
+                    notify_capture_status(
+                        status_tx,
+                        CaptureStatus::Failed {
+                            track: label,
+                            reason: err.clone(),
+                        },
+                    );
+                }
+                return Err(err);
+            }
             Err(err) if init_tx.is_some() => return Err(err),
             Err(err) => {
+                notify_capture_status(
+                    status_tx,
+                    CaptureStatus::Reopening {
+                        track: label,
+                        reason: err.clone(),
+                    },
+                );
                 warn!(track = label, error = %err, retry_ms = backoff.as_millis() as u64, "WASAPI capture reopen failed; retrying");
             }
         }
@@ -350,10 +418,44 @@ fn run_capture_session(
     chunk_bytes: usize,
     label: &'static str,
     tx: &mpsc::Sender<Bytes>,
+    status_tx: Option<&mpsc::Sender<CaptureStatus>>,
     cancel: &CancellationToken,
     init_tx: &mut Option<oneshot::Sender<Result<(), String>>>,
 ) -> Result<CaptureOutcome, String> {
+    let default_changed = Arc::new(AtomicBool::new(false));
+    let device_watcher =
+        watched_default_direction(&cfg.kind).and_then(|dir| match register_default_device_watcher(
+            dir,
+            default_changed.clone(),
+        ) {
+            Ok(reg) => Some(reg),
+            Err(err) => {
+                warn!(
+                    track = label,
+                    direction = %dir,
+                    error = %err,
+                    "failed to register default audio device watcher; continuing"
+                );
+                None
+            }
+        });
+
     let (mut audio_client, is_process_loopback) = open_capture_client(cfg, label)?;
+    if matches!(cfg.kind, CaptureKind::Mic { raw_mode: true, .. }) {
+        let props = AudioClientProperties::new().set_option(StreamOption::Raw);
+        if let Err(err) = audio_client.set_properties(props) {
+            debug!(
+                track = label,
+                error = %err,
+                "WASAPI raw mic mode unsupported by driver; continuing normally"
+            );
+        } else {
+            info!(
+                track = label,
+                "WASAPI raw mic mode enabled (bypassing OEM APO)"
+            );
+        }
+    }
     let desired = pcm16_wave_format(cfg.sample_rate, 1);
     let req_hns = (cfg.chunk_ms as i64) * HNS_PER_MS;
     // CRITICAL: Never call `get_device_period()` on process loopback (`E_NOTIMPL`).
@@ -391,8 +493,10 @@ fn run_capture_session(
 
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(chunk_bytes * 4);
     let mut outcome = CaptureOutcome::Done;
+    let mut last_discontinuity_warn: Option<Instant> = None;
+    let mut reported_healthy = false;
     let classify = |ctx: &str, err: WasapiError| {
-        if is_device_invalidated(&err) {
+        if is_recoverable_capture_error(&err) {
             CaptureOutcome::Invalidated(err.to_string())
         } else {
             CaptureOutcome::Fatal(format!("{ctx}: {err}"))
@@ -400,21 +504,53 @@ fn run_capture_session(
     };
 
     'capture: while !cancel.is_cancelled() && !tx.is_closed() {
+        if default_changed.load(Ordering::Acquire) {
+            outcome = CaptureOutcome::Invalidated("default audio device changed".to_string());
+            break 'capture;
+        }
         loop {
             if cancel.is_cancelled() || tx.is_closed() {
                 break 'capture;
             }
+            if default_changed.load(Ordering::Acquire) {
+                outcome = CaptureOutcome::Invalidated("default audio device changed".to_string());
+                break 'capture;
+            }
             match cap.get_next_packet_size() {
-                Ok(Some(0)) | Ok(None) => break,
-                Ok(Some(_)) => {}
+                Ok(Some(0)) | Ok(None) => {
+                    if !reported_healthy {
+                        reported_healthy = true;
+                        notify_capture_status(status_tx, CaptureStatus::Healthy { track: label });
+                    }
+                    break;
+                }
+                Ok(Some(_)) => {
+                    if !reported_healthy {
+                        reported_healthy = true;
+                        notify_capture_status(status_tx, CaptureStatus::Healthy { track: label });
+                    }
+                }
                 Err(err) => {
                     outcome = classify("GetNextPacketSize", err);
                     break 'capture;
                 }
             }
-            if let Err(err) = cap.read_from_device_to_deque(&mut queue) {
-                outcome = classify("read_from_device_to_deque", err);
-                break 'capture;
+            match cap.read_from_device_to_deque(&mut queue) {
+                Ok(info) => {
+                    if info.flags.data_discontinuity
+                        && should_log_discontinuity(&mut last_discontinuity_warn, Instant::now())
+                    {
+                        warn!(
+                            track = label,
+                            index = info.index,
+                            "WASAPI capture data discontinuity detected"
+                        );
+                    }
+                }
+                Err(err) => {
+                    outcome = classify("read_from_device_to_deque", err);
+                    break 'capture;
+                }
             }
             while queue.len() >= chunk_bytes {
                 match tx.try_send(take_chunk_from_deque(&mut queue, chunk_bytes)) {
@@ -436,6 +572,8 @@ fn run_capture_session(
     }
 
     let _ = audio_client.stop_stream();
+    // Unregister COM endpoint notifications before `ComGuard` drops in `spawn_capture`.
+    drop(device_watcher);
     Ok(outcome)
 }
 
@@ -1290,5 +1428,65 @@ mod tests {
         assert_eq!(pcm16_wave_format(24_000, 2).get_blockalign(), 4);
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<DuckGuard>();
+    }
+
+    #[test]
+    fn recoverable_hresults_device_watcher_and_discontinuity_rate_limit() {
+        for hr in [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_RESOURCES_INVALIDATED,
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            AUDCLNT_E_DEVICE_IN_USE,
+            AUDCLNT_E_BUFFER_ERROR,
+            AUDCLNT_E_ENDPOINT_CREATE_FAILED,
+        ] {
+            assert!(is_recoverable_capture_hresult(hr));
+        }
+        assert!(!is_recoverable_capture_hresult(S_OK));
+
+        assert_eq!(
+            watched_default_direction(&CaptureKind::Loopback {
+                exclude_self: true,
+                include_pid: None,
+                device: None,
+                mute_gate: None,
+            }),
+            Some(Direction::Render)
+        );
+        assert_eq!(
+            watched_default_direction(&CaptureKind::Loopback {
+                exclude_self: false,
+                include_pid: None,
+                device: Some("Headphones".into()),
+                mute_gate: None,
+            }),
+            None
+        );
+        assert_eq!(
+            watched_default_direction(&CaptureKind::Mic {
+                device: None,
+                raw_mode: true,
+            }),
+            Some(Direction::Capture)
+        );
+        assert_eq!(
+            watched_default_direction(&CaptureKind::Mic {
+                device: Some("USB Mic".into()),
+                raw_mode: true,
+            }),
+            None
+        );
+
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(should_log_discontinuity(&mut last, t0));
+        assert!(!should_log_discontinuity(
+            &mut last,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(should_log_discontinuity(
+            &mut last,
+            t0 + DISCONTINUITY_WARN_INTERVAL
+        ));
     }
 }
