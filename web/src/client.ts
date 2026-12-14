@@ -8,9 +8,38 @@ import {
   type UserInputRequest,
 } from './store.ts';
 
-export type SinkConfig = { apiBase: string; sessionId: string; apiError?: string };
+export type SinkConfig = {
+  apiBase: string;
+  sessionId: string;
+  authToken?: string | null;
+  apiError?: string;
+};
+
+export interface HealthResponse {
+  status: string;
+  version?: string;
+}
+
+export interface CreateSessionResult {
+  session_id: string;
+}
+
+export interface ClientRequestError extends Error {
+  status?: number;
+}
+
+export interface RequestTargetOverride {
+  apiBase?: string;
+  authToken?: string | null;
+}
 
 const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
+
+function normalizeAuthToken(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
 
 function formatErrorDetail(raw: unknown): string | null {
   if (typeof raw === 'string') return raw.trim() || null;
@@ -25,7 +54,7 @@ function formatErrorDetail(raw: unknown): string | null {
   return raw != null && typeof raw === 'object' ? JSON.stringify(raw) : raw == null ? null : String(raw);
 }
 
-function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
+export function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
   const s = raw.trim();
   if (!s) return { apiBase: '' };
   if (/[\s\u0000-\u001f\u007f]/.test(s)) return { apiBase: '', apiError: badApi(s) };
@@ -49,7 +78,7 @@ export function resolveSinkConfig(search = globalThis.location?.search ?? ''): S
 }
 
 export class SidearClient {
-  private readonly config: SinkConfig;
+  private config: SinkConfig;
   private readonly store: SidearStore;
   private ws?: WebSocket;
   private sse?: EventSource;
@@ -59,8 +88,38 @@ export class SidearClient {
   private attempt = 0;
 
   constructor(config: SinkConfig, store: SidearStore) {
-    this.config = config.apiError ? config : { ...config, ...parseApiBase(config.apiBase) };
+    const token = normalizeAuthToken(config.authToken);
+    const base = config.apiError ? config : { ...config, ...parseApiBase(config.apiBase) };
+    this.config = token ? { ...base, authToken: token } : base;
     this.store = store;
+  }
+
+  getConfig(): Readonly<SinkConfig> {
+    return { ...this.config };
+  }
+
+  private resolveTarget(override?: RequestTargetOverride): { apiBase: string; authToken: string | null; apiError?: string } {
+    const authToken = override?.authToken !== undefined
+      ? normalizeAuthToken(override.authToken)
+      : normalizeAuthToken(this.config.authToken);
+    if (override?.apiBase !== undefined) {
+      const parsed = parseApiBase(override.apiBase);
+      return { apiBase: parsed.apiBase, authToken, ...(parsed.apiError ? { apiError: parsed.apiError } : {}) };
+    }
+    return {
+      apiBase: this.config.apiBase,
+      authToken,
+      ...(this.config.apiError ? { apiError: this.config.apiError } : {}),
+    };
+  }
+
+  private buildHeaders(token: string | null, extra?: Record<string, string>): Record<string, string> | undefined {
+    if (!token) return extra ? { ...extra } : undefined;
+    return { ...(extra ?? {}), Authorization: `Bearer ${token}` };
+  }
+
+  private apiRoot(path: string, apiBase = this.config.apiBase): string {
+    return `${apiBase}/api${path}`;
   }
 
   private url(path: string, ws = false): string {
@@ -69,6 +128,40 @@ export class SidearClient {
     const wsOrigin = `${loc?.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc?.host || 'localhost'}`;
     const wsRoot = /^https?:\/\//.test(api) ? api.replace(/^http/, 'ws') : `${wsOrigin}${api}`;
     return `${ws ? wsRoot : api}${ws ? '/ws' : '/api'}/sessions/${encodeURIComponent(this.config.sessionId)}${path}`;
+  }
+
+  reconfigure(next: Partial<SinkConfig>): void {
+    const prevApiBase = this.config.apiBase;
+    const prevSessionId = this.config.sessionId;
+
+    const parsedApi = next.apiBase !== undefined
+      ? parseApiBase(next.apiBase)
+      : (this.config.apiError ? { apiBase: '', apiError: this.config.apiError } : { apiBase: this.config.apiBase });
+
+    const nextSessionId = next.sessionId !== undefined
+      ? (next.sessionId.trim() || 'default')
+      : this.config.sessionId;
+
+    const nextToken = next.authToken !== undefined
+      ? normalizeAuthToken(next.authToken)
+      : normalizeAuthToken(this.config.authToken);
+
+    const nextConfig: SinkConfig = {
+      apiBase: parsedApi.apiBase,
+      sessionId: nextSessionId,
+      ...(nextToken ? { authToken: nextToken } : {}),
+      ...(parsedApi.apiError ? { apiError: parsedApi.apiError } : {}),
+    };
+
+    const targetChanged = nextConfig.apiBase !== prevApiBase || nextConfig.sessionId !== prevSessionId;
+
+    this.stop();
+    this.config = nextConfig;
+    if (targetChanged) {
+      this.store.resetSession(nextConfig.sessionId);
+    }
+    this.attempt = 0;
+    void this.connect();
   }
 
   start(): void {
@@ -96,8 +189,26 @@ export class SidearClient {
     return this.url(`/export?format=${encodeURIComponent(format)}`);
   }
 
+  async fetchExportText(format: 'md' | 'json' = 'md'): Promise<string> {
+    const target = this.resolveTarget();
+    if (target.apiError) throw new Error(target.apiError);
+    const headers = this.buildHeaders(target.authToken);
+    const res = await fetch(this.exportUrl(format), headers ? { cache: 'no-store', headers } : { cache: 'no-store' });
+    if (!res.ok) throw await this.toRequestError(res, 'export session');
+    return res.text();
+  }
+
+  private async toRequestError(res: Response, action: string): Promise<ClientRequestError> {
+    const err = (await res.json().catch(() => null)) as { detail?: unknown; message?: unknown } | null;
+    const reason = formatErrorDetail(err?.detail) ?? formatErrorDetail(err?.message) ?? `HTTP ${res.status}`;
+    const error = new Error(`Could not ${action} (${reason})`) as ClientRequestError;
+    error.status = res.status;
+    return error;
+  }
+
   private fetchSnapshot(signal: AbortSignal): Promise<Response> {
-    return fetch(this.url('/snapshot'), { signal, cache: 'no-store' });
+    const headers = this.buildHeaders(normalizeAuthToken(this.config.authToken));
+    return fetch(this.url('/snapshot'), headers ? { signal, cache: 'no-store', headers } : { signal, cache: 'no-store' });
   }
 
   async readAsrMode(signal: AbortSignal): Promise<string | undefined> {
@@ -107,18 +218,69 @@ export class SidearClient {
     return typeof snap.asr_mode === 'string' ? snap.asr_mode : undefined;
   }
 
-  private async postJson(path: string, body: unknown, action: string): Promise<void> {
-    if (this.config.apiError) throw new Error(this.config.apiError);
-    const res = await fetch(this.url(path), {
+  async checkHealth(signal?: AbortSignal, override?: RequestTargetOverride): Promise<HealthResponse> {
+    const target = this.resolveTarget(override);
+    if (target.apiError) throw new Error(target.apiError);
+    const headers = this.buildHeaders(target.authToken);
+    const init: RequestInit = { cache: 'no-store', ...(signal ? { signal } : {}), ...(headers ? { headers } : {}) };
+    const res = await fetch(this.apiRoot('/health', target.apiBase), init);
+    if (!res.ok) throw await this.toRequestError(res, 'check server health');
+    return (await res.json()) as HealthResponse;
+  }
+
+  async listSessions(signal?: AbortSignal, override?: RequestTargetOverride): Promise<string[]> {
+    const target = this.resolveTarget(override);
+    if (target.apiError) throw new Error(target.apiError);
+    const headers = this.buildHeaders(target.authToken);
+    const init: RequestInit = { cache: 'no-store', ...(signal ? { signal } : {}), ...(headers ? { headers } : {}) };
+    const res = await fetch(this.apiRoot('/sessions', target.apiBase), init);
+    if (!res.ok) throw await this.toRequestError(res, 'list sessions');
+    const data = (await res.json()) as { sessions?: unknown };
+    return Array.isArray(data.sessions) ? data.sessions.filter((s): s is string => typeof s === 'string') : [];
+  }
+
+  async createSession(sessionId?: string, override?: RequestTargetOverride): Promise<CreateSessionResult> {
+    const target = this.resolveTarget(override);
+    if (target.apiError) throw new Error(target.apiError);
+    const trimmed = sessionId?.trim();
+    const body = trimmed ? { session_id: trimmed } : {};
+    const headers = this.buildHeaders(target.authToken, { 'Content-Type': 'application/json' });
+    const res = await fetch(this.apiRoot('/sessions', target.apiBase), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(body),
     });
-    if (!res.ok) {
-      const err = (await res.json().catch(() => null)) as { detail?: unknown; message?: unknown } | null;
-      const reason = formatErrorDetail(err?.detail) ?? formatErrorDetail(err?.message) ?? `HTTP ${res.status}`;
-      throw new Error(`Could not ${action} (${reason})`);
-    }
+    if (!res.ok) throw await this.toRequestError(res, 'create session');
+    return (await res.json()) as CreateSessionResult;
+  }
+
+  async deleteSession(sessionId?: string, override?: RequestTargetOverride): Promise<{ ok: boolean; session_id: string }> {
+    const target = this.resolveTarget(override);
+    if (target.apiError) throw new Error(target.apiError);
+    const id = (sessionId ?? this.config.sessionId).trim();
+    if (!id) throw new Error('Session ID is required.');
+    const headers = this.buildHeaders(target.authToken);
+    const res = await fetch(
+      this.apiRoot(`/sessions/${encodeURIComponent(id)}`, target.apiBase),
+      headers ? { method: 'DELETE', headers } : { method: 'DELETE' },
+    );
+    if (!res.ok) throw await this.toRequestError(res, 'delete session');
+    return (await res.json()) as { ok: boolean; session_id: string };
+  }
+
+  private async postEndpoint(endpoint: string, body: unknown, action: string): Promise<void> {
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    const headers = this.buildHeaders(normalizeAuthToken(this.config.authToken), { 'Content-Type': 'application/json' });
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw await this.toRequestError(res, action);
+  }
+
+  private async postJson(path: string, body: unknown, action: string): Promise<void> {
+    await this.postEndpoint(this.url(path), body, action);
   }
 
   // Mutations return void intentionally: ordered WS/SSE delivers state updates so lastSeq never skips ahead.
@@ -136,6 +298,24 @@ export class SidearClient {
       { speaker_id: trimmedSpeaker },
       'reassign segment speaker',
     );
+  }
+
+  async flagSegmentAnomaly(segId: string, note?: string): Promise<void> {
+    if (this.config.apiError) throw new Error(this.config.apiError);
+    const trimmedSeg = segId.trim();
+    if (!trimmedSeg) throw new Error('Segment ID is required.');
+    const caps = this.store.capabilities;
+    if (!caps.diagnostics) {
+      throw new Error('Diagnostics anomaly flagging is not supported by this server.');
+    }
+    const diagPath = caps.diagnosticsPath;
+    const endpoint = diagPath
+      ? (diagPath.startsWith('/api/') ? `${this.config.apiBase}${diagPath}` : this.url(diagPath))
+      : this.url('/diagnostics/mark');
+    const trimmedNote = note?.trim();
+    const body: { seg_id: string; note?: string } = { seg_id: trimmedSeg };
+    if (trimmedNote) body.note = trimmedNote;
+    await this.postEndpoint(endpoint, body, 'flag segment anomaly');
   }
 
   async sendUserInput(text: string, opts?: Omit<UserInputRequest, 'text'>): Promise<void> {

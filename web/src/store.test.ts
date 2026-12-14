@@ -1,12 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
-import { SidearClient, resolveSinkConfig } from './client.ts';
+import { SidearClient, resolveSinkConfig, type ClientRequestError } from './client.ts';
+import {
+  DEFAULT_DESKTOP_CONFIG,
+  createHostBridge,
+  createIdleTelemetry,
+  extractLocalCaptureAlerts,
+  isTauriRuntime,
+  perceptualMeterLevel,
+  type AudioDevice,
+  type DesktopConfig,
+  type HostInfo,
+  type ServerCheckResult,
+  type TauriEvent,
+  type TauriGlobal,
+  type TelemetrySnapshot,
+} from './hostBridge.ts';
 import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
   isFaultAlertCard,
+  parseServerCapabilities,
   sanitizeColor,
   type SessionSnapshot,
   type SidearEvent,
@@ -1230,4 +1246,402 @@ test('audioPlayer PCM helpers detect MIME, parse sample rate, and decode odd-byt
   assert.equal(be.samples.length, 1);
   assert.equal(be.samples[0], 0.5);
   assert.equal(be.carry, null);
+});
+
+test('createHostBridge browser fallback sets isDesktopHost=false and stays safe without __TAURI__', async () => {
+  assert.equal(isTauriRuntime(null), false);
+  assert.equal(isTauriRuntime({}), false);
+  assert.equal(isTauriRuntime({ core: {} }), false);
+
+  const bridge = createHostBridge(null);
+  assert.equal(bridge.isDesktopHost, false);
+  assert.deepEqual(await bridge.getHostInfo(), { platform: 'web', version: '0.0.0', supports_capture: false });
+  assert.deepEqual(await bridge.listAudioDevices(), []);
+  assert.deepEqual(await bridge.loadConfig(), DEFAULT_DESKTOP_CONFIG);
+  assert.equal((await bridge.getCaptureStatus()).running, false);
+  assert.equal((await bridge.stopCapture()).running, false);
+
+  const check = await bridge.checkServer('http://127.0.0.1:8765');
+  assert.equal(check.ok, false);
+  assert.deepEqual(check.sessions, []);
+
+  await assert.rejects(() => bridge.saveConfig(DEFAULT_DESKTOP_CONFIG), /unavailable in browser mode/);
+  await assert.rejects(() => bridge.startCapture(DEFAULT_DESKTOP_CONFIG), /unavailable in browser mode/);
+
+  const unsub = bridge.subscribeTelemetry(() => {
+    throw new Error('should never fire in browser mode');
+  });
+  assert.doesNotThrow(() => unsub());
+});
+
+test('createHostBridge wires frozen Tauri IPC invoke commands and telemetry/status listeners', async (t) => {
+  const invoked: { cmd: string; args?: Record<string, unknown> }[] = [];
+  const handlers = new Map<string, (ev: TauriEvent<TelemetrySnapshot>) => void>();
+  const unlistened: string[] = [];
+
+  const mockDevices: AudioDevice[] = [
+    { id: 'loop-1', name: 'Speakers (Loopback)', kind: 'loopback', is_default: true },
+    { id: 'mic-1', name: 'USB Mic', kind: 'mic', is_default: true },
+  ];
+  const mockHost: HostInfo = { platform: 'windows', version: '0.3.1-rc.1', supports_capture: true };
+  const mockConfig: DesktopConfig = {
+    ...DEFAULT_DESKTOP_CONFIG,
+    server_url: 'http://192.168.1.20:8765',
+    session_id: 'interview-1',
+    auth_token: 'tok-abc',
+  };
+  const mockCheck: ServerCheckResult = { ok: true, version: '0.3.1-rc.1', sessions: ['default', 'interview-1'], error: null };
+  const mockRunning: TelemetrySnapshot = {
+    running: true,
+    server_url: 'http://192.168.1.20:8765',
+    session_id: 'interview-1',
+    aec_active: true,
+    sys: { enabled: true, state: 'healthy', rms: 0.16, peak: 0.4, active: true, error: null },
+    mic: { enabled: true, state: 'healthy', rms: 0.04, peak: 0.1, active: true, error: null },
+    error: null,
+  };
+  const mockStopped = createIdleTelemetry('http://192.168.1.20:8765', 'interview-1');
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        invoked.push(args ? { cmd, args } : { cmd });
+        switch (cmd) {
+          case 'get_host_info': return mockHost as T;
+          case 'list_audio_devices': return mockDevices as T;
+          case 'load_client_config': return mockConfig as T;
+          case 'save_client_config': return (args?.['config'] ?? mockConfig) as T;
+          case 'check_server': return mockCheck as T;
+          case 'start_capture': return mockRunning as T;
+          case 'stop_capture': return mockStopped as T;
+          case 'get_capture_status': return mockRunning as T;
+          default: throw new Error(`Unexpected command: ${cmd}`);
+        }
+      },
+    },
+    event: {
+      listen: async <T = unknown>(eventName: string, cb: (ev: TauriEvent<T>) => void) => {
+        handlers.set(eventName, cb as (ev: TauriEvent<TelemetrySnapshot>) => void);
+        return () => {
+          unlistened.push(eventName);
+          handlers.delete(eventName);
+        };
+      },
+    },
+  };
+
+  assert.equal(isTauriRuntime(mockTauri), true);
+  const bridge = createHostBridge(mockTauri);
+  assert.equal(bridge.isDesktopHost, true);
+
+  assert.deepEqual(await bridge.getHostInfo(), mockHost);
+  assert.deepEqual(await bridge.listAudioDevices(), mockDevices);
+  assert.deepEqual(await bridge.loadConfig(), mockConfig);
+  assert.deepEqual(await bridge.saveConfig(mockConfig), mockConfig);
+  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765', '  tok-abc  '), mockCheck);
+  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765', '   '), mockCheck);
+  assert.deepEqual(await bridge.startCapture(mockConfig), mockRunning);
+  assert.deepEqual(await bridge.getCaptureStatus(), mockRunning);
+  assert.deepEqual(await bridge.stopCapture(), mockStopped);
+
+  assert.deepEqual(invoked, [
+    { cmd: 'get_host_info' },
+    { cmd: 'list_audio_devices' },
+    { cmd: 'load_client_config' },
+    { cmd: 'save_client_config', args: { config: mockConfig } },
+    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765', authToken: 'tok-abc' } },
+    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765', authToken: null } },
+    { cmd: 'start_capture', args: { config: mockConfig } },
+    { cmd: 'get_capture_status' },
+    { cmd: 'stop_capture' },
+  ]);
+
+  const received: TelemetrySnapshot[] = [];
+  const unsub = bridge.subscribeTelemetry((snap) => received.push(snap));
+  t.after(() => unsub());
+  await flushMicrotasks();
+
+  assert.deepEqual([...handlers.keys()].sort(), ['sidear://status', 'sidear://telemetry']);
+  handlers.get('sidear://telemetry')?.({ payload: mockRunning });
+  handlers.get('sidear://status')?.({ payload: mockStopped });
+  assert.equal(received.length, 2);
+  assert.equal(received[0]?.running, true);
+  assert.equal(received[1]?.running, false);
+
+  unsub();
+  assert.deepEqual([...unlistened].sort(), ['sidear://status', 'sidear://telemetry']);
+  assert.equal(handlers.size, 0);
+
+  // Calling cleanup before listen() resolves still runs unlisten when the promise resolves
+  let resolveDelayed!: (fn: () => void) => void;
+  let delayedCleaned = 0;
+  const raceBridge = createHostBridge({
+    core: { invoke: async () => undefined as never },
+    event: {
+      listen: () => new Promise((resolve) => {
+        resolveDelayed = resolve;
+      }),
+    },
+  });
+  const unsubEarly = raceBridge.subscribeTelemetry(() => undefined);
+  unsubEarly();
+  resolveDelayed(() => { delayedCleaned += 1; });
+  await flushMicrotasks();
+  assert.equal(delayedCleaned, 1);
+});
+
+test('extractLocalCaptureAlerts surfaces local capture faults and perceptualMeterLevel clamps safely', () => {
+  assert.deepEqual(extractLocalCaptureAlerts(null), []);
+  assert.deepEqual(extractLocalCaptureAlerts(createIdleTelemetry()), []);
+
+  const faultSnap: TelemetrySnapshot = {
+    running: true,
+    server_url: 'http://127.0.0.1:8765',
+    session_id: 'demo',
+    aec_active: false,
+    sys: { enabled: true, state: 'failed', rms: 0, peak: 0, active: false, error: 'WASAPI device invalidated' },
+    mic: { enabled: true, state: 'reopening', rms: 0, peak: 0, active: false, error: 'Reopening mic' },
+    error: 'Server WS upload timed out',
+  };
+  const alerts = extractLocalCaptureAlerts(faultSnap);
+  assert.deepEqual(
+    alerts.map((a) => [a.id, a.kind, a.detail, a.source]),
+    [
+      ['local-capture-error', 'error', 'Server WS upload timed out', 'desktop-host'],
+      ['local-capture-sys', 'error', 'WASAPI device invalidated', 'desktop-host'],
+      ['local-capture-mic-reopening', 'warning', 'Reopening mic', 'desktop-host'],
+    ],
+  );
+
+  assert.equal(perceptualMeterLevel(0), 0);
+  assert.equal(perceptualMeterLevel(-0.5), 0);
+  assert.equal(perceptualMeterLevel(Number.NaN), 0);
+  assert.equal(perceptualMeterLevel(0.25), 0.5);
+  assert.equal(perceptualMeterLevel(2.5), 1);
+});
+
+test('SidearClient.reconfigure switches server/session, resets store, and injects Bearer auth header', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  const fetched: { url: string; method: string; auth: string | null; body?: unknown }[] = [];
+  const wsLog: { url: string; closed: boolean }[] = [];
+
+  globalThis.WebSocket = class FakeWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    private entry: { url: string; closed: boolean };
+    constructor(url: string) {
+      this.entry = { url, closed: false };
+      wsLog.push(this.entry);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() {
+      this.entry.closed = true;
+    }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    fetched.push({
+      url,
+      method: init?.method ?? 'GET',
+      auth: headers.get('Authorization'),
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    if (url.endsWith('/api/sessions/s1/snapshot')) {
+      const snap: SessionSnapshot = {
+        session_id: 's1',
+        last_seq: 7,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Alice', color: '#10b981' } },
+        segments: [{ seg_id: 'old_seg', track: 'mic', speaker_id: 'mic:spk_1', text: 'Old session text', t_start: 0, t_end: 1, is_final: true }],
+        states: { summary: { topic: 'Old' } },
+        cards: [{ card_id: 'c1', plugin: 'notes', kind: 'info', title: 'Old card', body: 'hi', ts: Date.now() / 1000 }],
+        capabilities: { diagnostics: true },
+        viewer_role: 'viewer',
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions/s2/snapshot')) {
+      const snap: SessionSnapshot = {
+        session_id: 's2',
+        last_seq: 2,
+        speakers: {},
+        segments: [{ seg_id: 'new_seg', track: 'sys', speaker_id: 'sys:spk_1', text: 'New session text', t_start: 0, t_end: 1, is_final: true }],
+        states: {},
+        cards: [],
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    if (url.endsWith('/api/health')) {
+      return new Response(JSON.stringify({ status: 'ok', version: '0.3.1-rc.1' }), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions') && (init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify({ sessions: ['default', 's2'] }), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions') && init?.method === 'POST') {
+      const body = init.body ? (JSON.parse(String(init.body)) as { session_id?: string }) : {};
+      if (body.session_id === 'exists') {
+        return new Response(JSON.stringify({ detail: 'Session already exists: exists' }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ session_id: body.session_id || 'session-generated' }), { status: 201 });
+    }
+    if (url.endsWith('/api/sessions/s2') && init?.method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true, session_id: 's2' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('s1');
+  const client = new SidearClient({ apiBase: 'http://server-a:8765', sessionId: 's1' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.sessionId, 's1');
+  assert.equal(store.segments[0]?.seg_id, 'old_seg');
+  assert.equal(store.capabilities.diagnostics, true);
+  assert.equal(store.capabilities.readOnly, true);
+  assert.equal(wsLog[0]?.url, 'ws://server-a:8765/ws/sessions/s1/events?since_seq=7');
+  assert.equal(fetched[0]?.auth, null);
+
+  // Switch server + session + Bearer auth token cleanly at runtime
+  client.reconfigure({ apiBase: 'http://server-b:8765/', sessionId: 's2', authToken: '  secret-token  ' });
+  // Immediately after reconfigure (before fetch resolves), old WS is closed and old session state is cleared
+  assert.equal(wsLog[0]?.closed, true);
+  assert.equal(store.sessionId, 's2');
+  assert.equal(store.segments.length, 0);
+  assert.equal(store.cards.length, 0);
+  assert.equal(store.lastSeq, 0);
+  assert.deepEqual(store.capabilities, { diagnostics: false, readOnly: false });
+
+  await flushMicrotasks();
+  assert.equal(store.segments[0]?.seg_id, 'new_seg');
+  assert.equal(wsLog[1]?.url, 'ws://server-b:8765/ws/sessions/s2/events?since_seq=2');
+  assert.equal(fetched[1]?.url, 'http://server-b:8765/api/sessions/s2/snapshot');
+  assert.equal(fetched[1]?.auth, 'Bearer secret-token');
+
+  // Session management helpers inject Bearer auth header and propagate HTTP status
+  assert.deepEqual(await client.checkHealth(), { status: 'ok', version: '0.3.1-rc.1' });
+  assert.deepEqual(await client.listSessions(), ['default', 's2']);
+  assert.deepEqual(await client.createSession('interview-9'), { session_id: 'interview-9' });
+  assert.deepEqual(await client.createSession(), { session_id: 'session-generated' });
+  await assert.rejects(
+    () => client.createSession('exists'),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal((err as ClientRequestError).status, 409);
+      return true;
+    },
+  );
+  assert.deepEqual(await client.deleteSession('s2'), { ok: true, session_id: 's2' });
+
+  for (const call of fetched.slice(1)) {
+    assert.equal(call.auth, 'Bearer secret-token');
+  }
+
+  // Clearing authToken removes Authorization header on subsequent requests
+  client.reconfigure({ authToken: null });
+  await flushMicrotasks();
+  assert.equal(fetched[fetched.length - 1]?.auth, null);
+});
+
+test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never call unadvertised endpoints', async (t) => {
+  assert.deepEqual(parseServerCapabilities(null), { diagnostics: false, readOnly: false });
+  assert.deepEqual(parseServerCapabilities({}), { diagnostics: false, readOnly: false });
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true, diagnostics_path: '/diagnostics/custom' },
+      permissions: { edit_speakers: false },
+    }),
+    { diagnostics: true, diagnosticsPath: '/diagnostics/custom', readOnly: true },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true, diagnostics_path: '//evil.example/steal' },
+      viewer_role: 'viewer',
+    }),
+    { diagnostics: true, readOnly: true },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { flag_anomaly: false, edit_speakers: true },
+    }),
+    { diagnostics: false, readOnly: false },
+  );
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; auth: string | null; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      auth: headers.get('Authorization'),
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('demo');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo', authToken: 'diag-tok' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // Default: diagnostics not advertised -> rejects with explicit unsupported error and ZERO fetch calls
+  assert.deepEqual(store.capabilities, { diagnostics: false, readOnly: false });
+  await assert.rejects(() => client.flagSegmentAnomaly('seg_1', 'overlap'), /not supported by this server/);
+  assert.equal(calls.length, 0);
+
+  // Advertised diagnostics without custom path -> posts to session /diagnostics/mark
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 1,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [],
+    capabilities: { diagnostics: true },
+    viewer_role: 'host',
+  });
+  assert.deepEqual(store.capabilities, { diagnostics: true, readOnly: false });
+  await client.flagSegmentAnomaly('  seg_1  ', '  speaker drift  ');
+  assert.deepEqual(calls, [
+    {
+      url: 'http://127.0.0.1:8765/api/sessions/demo/diagnostics/mark',
+      method: 'POST',
+      auth: 'Bearer diag-tok',
+      body: { seg_id: 'seg_1', note: 'speaker drift' },
+    },
+  ]);
+
+  // Advertised diagnostics with explicit server diagnostics_path -> posts to advertised path
+  store.applySnapshot({
+    session_id: 'demo',
+    last_seq: 2,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [],
+    capabilities: { diagnostics: true, diagnostics_path: '/api/diagnostics/flag' },
+    viewer_role: 'viewer',
+  });
+  assert.deepEqual(store.capabilities, { diagnostics: true, diagnosticsPath: '/api/diagnostics/flag', readOnly: true });
+  await client.flagSegmentAnomaly('seg_2');
+  assert.deepEqual(calls[1], {
+    url: 'http://127.0.0.1:8765/api/diagnostics/flag',
+    method: 'POST',
+    auth: 'Bearer diag-tok',
+    body: { seg_id: 'seg_2' },
+  });
+
+  await assert.rejects(() => client.flagSegmentAnomaly('   '), /Segment ID is required/);
 });

@@ -4,12 +4,16 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { WebAudioPlayer } from './audioPlayer.ts';
 import { SidearClient, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
+import { DesktopControls } from './DesktopControls.tsx';
 import { HelpDialog } from './HelpDialog.tsx';
 import faviconUrl from './favicon.svg';
+import { createHostBridge, extractLocalCaptureAlerts, type TelemetrySnapshot } from './hostBridge.ts';
 import {
   IconAlert,
   IconArrowDown,
+  IconCheck,
   IconDownload,
+  IconFlag,
   IconFocus,
   IconHelp,
   IconMinus,
@@ -60,10 +64,11 @@ const fmtTime = (sec: number): string => {
 };
 
 export function App() {
-  const { store, client, player } = useMemo(() => {
+  const { store, client, player, bridge } = useMemo(() => {
+    const b = createHostBridge();
     const cfg = resolveSinkConfig();
     const s = new SidearStore(cfg.sessionId);
-    return { store: s, client: new SidearClient(cfg, s), player: new WebAudioPlayer() };
+    return { store: s, client: new SidearClient(cfg, s), player: new WebAudioPlayer(), bridge: b };
   }, []);
 
   const [, setTick] = useState(0);
@@ -73,23 +78,40 @@ export function App() {
   const [isDark, setIsDark] = useState(detectDarkTheme);
   const [editingSpeaker, setEditingSpeaker] = useState<SpeakerEditTarget | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [desktopDialogOpen, setDesktopDialogOpen] = useState(false);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [dismissedLocalAlerts, setDismissedLocalAlerts] = useState<Record<string, string>>({});
+  const [flaggingSegs, setFlaggingSegs] = useState<ReadonlySet<string>>(() => new Set());
+  const [flaggedSegs, setFlaggedSegs] = useState<ReadonlySet<string>>(() => new Set());
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [pausedScroll, setPausedScroll] = useState(false);
   const [webAudio, setWebAudio] = useState(readWebAudioPref);
   const [audioNotice, setAudioNotice] = useState<AudioNotice | null>(null);
   const [audioRetry, setAudioRetry] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const mutedSkipIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     const unsub = store.subscribe(() => setTick(store.version));
-    client.start();
+    if (!bridge.isDesktopHost) {
+      client.start();
+    }
     return () => {
+      mountedRef.current = false;
       unsub();
       player.dispose();
       client.stop();
       store.dispose();
     };
-  }, [client, player, store]);
+  }, [bridge, client, player, store]);
+
+  useEffect(() => {
+    setFlaggedSegs(new Set());
+    setFlaggingSegs(new Set());
+    setActionNotice(null);
+  }, [store.sessionId]);
 
   useEffect(() => {
     if (typeof matchMedia !== 'function') return;
@@ -98,6 +120,9 @@ export function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  const readOnly = store.capabilities.readOnly;
+  const canFlagAnomaly = store.capabilities.diagnostics;
 
   const stepFont = (d: number) => setFontIdx((i) => Math.min(FONT_STEPS.length - 1, Math.max(0, i + d)));
   const toggleRail = () => {
@@ -135,11 +160,36 @@ export function App() {
     setAudioNotice(null);
     const opts = channel ? { channel } : undefined;
     store.stopMedia(opts);
-    void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
+    if (!readOnly) {
+      void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
+    }
   };
   const jumpLive = () => {
     setPausedScroll(false);
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  };
+
+  const flagAnomaly = (segId: string) => {
+    if (!canFlagAnomaly || flaggingSegs.has(segId)) return;
+    setActionNotice(null);
+    setFlaggingSegs((prev) => new Set(prev).add(segId));
+    void client.flagSegmentAnomaly(segId).then(
+      () => {
+        if (!mountedRef.current) return;
+        setFlaggedSegs((prev) => new Set(prev).add(segId));
+      },
+      (err: unknown) => {
+        if (!mountedRef.current) return;
+        setActionNotice(err instanceof Error ? err.message : 'Could not flag segment anomaly.');
+      },
+    ).finally(() => {
+      if (!mountedRef.current) return;
+      setFlaggingSegs((prev) => {
+        const next = new Set(prev);
+        next.delete(segId);
+        return next;
+      });
+    });
   };
 
   const activeMedia = store.activeMedia;
@@ -209,13 +259,31 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || editingSpeaker || helpOpen) return;
+      if (
+        e.isComposing
+        || e.keyCode === 229
+        || e.ctrlKey
+        || e.metaKey
+        || e.altKey
+        || editingSpeaker
+        || helpOpen
+        || desktopDialogOpen
+      ) {
+        return;
+      }
       const el = e.target as HTMLElement | null;
       if (el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? '')) return;
-      if (e.key === 'Escape' && focusMode) {
-        setFocusMode(false);
-        e.preventDefault();
-        return;
+      if (e.key === 'Escape') {
+        if (focusMode) {
+          setFocusMode(false);
+          e.preventDefault();
+          return;
+        }
+        if (railOpen && typeof matchMedia === 'function' && matchMedia('(max-width: 860px)').matches) {
+          setRailOpen(false);
+          e.preventDefault();
+          return;
+        }
       }
       const k = e.key.toLowerCase();
       if (k === 'f') setFocusMode((v) => !v);
@@ -228,22 +296,56 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingSpeaker, focusMode, helpOpen]);
+  }, [editingSpeaker, focusMode, helpOpen, desktopDialogOpen, railOpen]);
 
   const segments = store.segments;
   const faultAlerts = store.cards.filter(isFaultAlertCard);
+  const rawLocalAlerts = bridge.isDesktopHost ? extractLocalCaptureAlerts(telemetry) : [];
+  useEffect(() => {
+    const activeIds = new Set(rawLocalAlerts.map((a) => a.id));
+    setDismissedLocalAlerts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeIds.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        const val = prev[k];
+        if (activeIds.has(k) && val !== undefined) next[k] = val;
+      }
+      return next;
+    });
+  }, [telemetry]);
+  const localAlerts = rawLocalAlerts.filter((a) => dismissedLocalAlerts[a.id] !== `${a.kind}:${a.detail}`);
   const lastFinal = segments.findLast((s) => s.is_final && s.text.trim());
   const liveAnnouncement = lastFinal ? `${store.getResolvedSpeaker(lastFinal.speaker_id).name}: ${lastFinal.text}` : '';
   const showRail = railOpen && !focusMode;
   const scale = FONT_STEPS[fontIdx] ?? 1;
   const healthy = store.transport.kind === 'ws' || store.transport.kind === 'sse';
   const isError = store.transport.kind === 'not_found' || store.transport.kind === 'error';
+  const hasAuthToken = Boolean(client.getConfig().authToken);
 
   let exportMdUrl: string | null = null;
   if (store.transport.kind !== 'not_found') {
     try { exportMdUrl = client.exportUrl('md'); } catch { exportMdUrl = null; }
   }
   const exportFile = `${store.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'session'}.md`;
+
+  const downloadAuthenticatedExport = () => {
+    setActionNotice(null);
+    void client.fetchExportText('md').then(
+      (md) => {
+        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = exportFile;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+      },
+      (err: unknown) => {
+        if (mountedRef.current) setActionNotice(err instanceof Error ? err.message : 'Export failed.');
+      },
+    );
+  };
 
   const retryPlayback = () => {
     player.unlock();
@@ -264,94 +366,142 @@ export function App() {
             <span class={`dot dot-${store.transport.kind}`} aria-hidden="true" />
             <span class="session-id">{store.sessionId}</span>
           </span>
+          {bridge.isDesktopHost && (
+            <DesktopControls
+              bridge={bridge}
+              client={client}
+              telemetry={telemetry}
+              onTelemetry={setTelemetry}
+              onDialogOpenChange={setDesktopDialogOpen}
+            />
+          )}
         </div>
-        <div class="topbar-group topbar-controls" role="toolbar" aria-label="Controls">
-          <div class="font-group">
-            <button type="button" class="icon-btn" aria-label="Smaller text" title="Smaller text (-)" disabled={fontIdx === 0} onClick={() => stepFont(-1)}>
-              <IconMinus />
-            </button>
-            <span class="tabular font-readout">{Math.round(scale * 100)}%</span>
-            <button type="button" class="icon-btn" aria-label="Larger text" title="Larger text (+)" disabled={fontIdx === FONT_STEPS.length - 1} onClick={() => stepFont(1)}>
-              <IconPlus />
-            </button>
-          </div>
-          <button
-            type="button"
-            class={`btn${webAudio ? ' btn-primary' : ''}`}
-            aria-pressed={webAudio}
-            aria-label={webAudio ? 'Mute Web Audio' : 'Enable Web Audio'}
-            title={webAudio
-              ? 'Web Audio ON — mute if a host loopback sidecar is active'
-              : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
-            onClick={toggleWebAudio}
-          >
-            {webAudio ? <IconVolumeOn /> : <IconVolumeOff />}
-            <span class="btn-label">Web Audio</span>
-          </button>
-          {activeMedia && (
+        <div class="topbar-controls" role="toolbar" aria-label="Controls">
+          <div class="topbar-controls-inner">
+            <div class="font-group">
+              <button type="button" class="icon-btn" aria-label="Smaller text" title="Smaller text (-)" disabled={fontIdx === 0} onClick={() => stepFont(-1)}>
+                <IconMinus />
+              </button>
+              <span class="tabular font-readout">{Math.round(scale * 100)}%</span>
+              <button type="button" class="icon-btn" aria-label="Larger text" title="Larger text (+)" disabled={fontIdx === FONT_STEPS.length - 1} onClick={() => stepFont(1)}>
+                <IconPlus />
+              </button>
+            </div>
             <button
               type="button"
-              class="btn btn-stop"
-              aria-label={`Stop ${activeMedia.channel} playback`}
-              title={`Stop ${activeMedia.channel} playback`}
-              onClick={() => stopPlayback(activeMedia.channel)}
+              class={`btn${webAudio ? ' btn-primary' : ''}`}
+              aria-pressed={webAudio}
+              aria-label={webAudio ? 'Mute Web Audio' : 'Enable Web Audio'}
+              title={webAudio
+                ? 'Web Audio ON — mute if a host loopback sidecar is active'
+                : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
+              onClick={toggleWebAudio}
             >
-              <IconStop />
-              <span class="btn-label">Stop</span>
+              {webAudio ? <IconVolumeOn /> : <IconVolumeOff />}
+              <span class="btn-label">Web Audio</span>
             </button>
-          )}
-          <button
-            type="button"
-            class={`btn${focusMode ? ' btn-primary' : ''}`}
-            aria-pressed={focusMode}
-            aria-label="CC Focus Mode"
-            title="CC Focus Mode (F, Esc to exit)"
-            onClick={() => setFocusMode((v) => !v)}
-          >
-            <IconFocus />
-            <span class="btn-label">CC Focus</span>
-          </button>
-          {exportMdUrl ? (
-            <a
-              class="btn"
-              href={exportMdUrl}
-              download={exportFile}
-              aria-label="Export Markdown"
-              title="Export session as Markdown"
+            {activeMedia && (
+              <button
+                type="button"
+                class="btn btn-stop"
+                aria-label={`Stop ${activeMedia.channel} playback`}
+                title={`Stop ${activeMedia.channel} playback`}
+                onClick={() => stopPlayback(activeMedia.channel)}
+              >
+                <IconStop />
+                <span class="btn-label">Stop</span>
+              </button>
+            )}
+            <button
+              type="button"
+              class={`btn${focusMode ? ' btn-primary' : ''}`}
+              aria-pressed={focusMode}
+              aria-label="CC Focus Mode"
+              title="CC Focus Mode (F, Esc to exit)"
+              onClick={() => setFocusMode((v) => !v)}
             >
-              <IconDownload />
-              <span class="btn-label">Export</span>
-            </a>
-          ) : (
-            <button type="button" class="btn" disabled aria-label="Export Markdown" title="Export unavailable">
-              <IconDownload />
-              <span class="btn-label">Export</span>
+              <IconFocus />
+              <span class="btn-label">CC Focus</span>
             </button>
-          )}
-          <button type="button" class="icon-btn" aria-label="Toggle companion rail" aria-expanded={showRail} title="Companion Rail (R)" onClick={toggleRail}>
-            <IconPanelRight />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-            title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-            onClick={toggleTheme}
-          >
-            {isDark ? <IconSun /> : <IconMoon />}
-          </button>
-          <button type="button" class="btn" aria-label="Help" aria-haspopup="dialog" title="Session help" onClick={() => setHelpOpen(true)}>
-            <IconHelp /><span class="btn-label">Help</span>
-          </button>
+            {exportMdUrl && !hasAuthToken ? (
+              <a
+                class="btn"
+                href={exportMdUrl}
+                download={exportFile}
+                aria-label="Export Markdown"
+                title="Export session as Markdown"
+              >
+                <IconDownload />
+                <span class="btn-label">Export</span>
+              </a>
+            ) : exportMdUrl ? (
+              <button
+                type="button"
+                class="btn"
+                aria-label="Export Markdown"
+                title="Export session as Markdown"
+                onClick={downloadAuthenticatedExport}
+              >
+                <IconDownload />
+                <span class="btn-label">Export</span>
+              </button>
+            ) : (
+              <button type="button" class="btn" disabled aria-label="Export Markdown" title="Export unavailable">
+                <IconDownload />
+                <span class="btn-label">Export</span>
+              </button>
+            )}
+            <button type="button" class="icon-btn" aria-label="Toggle companion rail" aria-expanded={showRail} title="Companion Rail (R)" onClick={toggleRail}>
+              <IconPanelRight />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+              onClick={toggleTheme}
+            >
+              {isDark ? <IconSun /> : <IconMoon />}
+            </button>
+            <button type="button" class="btn" aria-label="Help" aria-haspopup="dialog" title="Session help" onClick={() => setHelpOpen(true)}>
+              <IconHelp /><span class="btn-label">Help</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {!healthy && (
         <div class={`banner${isError ? ' banner-error' : ''}`} role={isError ? 'alert' : 'status'}>
-          <span>{store.transport.detail}</span>
-          <button type="button" class="chip-btn" onClick={() => client.start()}>Reconnect</button>
+          <span class="banner-text">{store.transport.detail}</span>
+          <span class="banner-actions">
+            <button type="button" class="chip-btn" onClick={() => client.start()}>Reconnect</button>
+          </span>
         </div>
       )}
+      {localAlerts.map((alert) => (
+        <div
+          key={alert.id}
+          class={`banner ${alert.kind === 'error' ? 'banner-error' : 'banner-warn'} banner-fault`}
+          role={alert.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span class="banner-text">
+            <IconAlert class="inline-icon" />
+            <strong>{alert.title}</strong>
+            {alert.detail && <span class="banner-detail">{alert.detail}</span>}
+            <span class="banner-source">{alert.source}</span>
+          </span>
+          <span class="banner-actions">
+            <button
+              type="button"
+              class="chip-btn"
+              aria-label={`Dismiss ${alert.title}`}
+              onClick={() => setDismissedLocalAlerts((prev) => ({ ...prev, [alert.id]: `${alert.kind}:${alert.detail}` }))}
+            >
+              Dismiss
+            </button>
+          </span>
+        </div>
+      ))}
       {faultAlerts.map((card) => {
         const isFaultErr = card.kind === 'error';
         const summary = card.body.trim().replace(/\s+/g, ' ');
@@ -380,9 +530,17 @@ export function App() {
           </div>
         );
       })}
+      {actionNotice && (
+        <div class="banner banner-error" role="alert">
+          <span class="banner-text">{actionNotice}</span>
+          <span class="banner-actions">
+            <button type="button" class="chip-btn" onClick={() => setActionNotice(null)}>Dismiss</button>
+          </span>
+        </div>
+      )}
       {audioNotice && webAudio && (
         <div class={`banner${audioNotice.kind === 'error' ? ' banner-error' : ''}`} role={audioNotice.kind === 'error' ? 'alert' : 'status'}>
-          <span>{audioNotice.text}</span>
+          <span class="banner-text">{audioNotice.text}</span>
           <span class="banner-actions">
             {activeMedia && (
               <button type="button" class="chip-btn" onClick={retryPlayback}>
@@ -412,19 +570,30 @@ export function App() {
                   const spk = store.getResolvedSpeaker(seg.speaker_id);
                   const prev = segments[i - 1];
                   const grouped = Boolean(prev && prev.track === seg.track && store.resolveSpeakerId(prev.speaker_id) === spk.speaker_id);
+                  const isFlagged = flaggedSegs.has(seg.seg_id);
+                  const isFlagging = flaggingSegs.has(seg.seg_id);
+                  const hasSegActions = !readOnly || canFlagAnomaly;
                   return (
                     <article key={seg.seg_id} class={`turn${grouped ? ' turn-cont' : ''}`} style={{ '--spk': spk.color } as Record<string, string>}>
                       {!grouped && (
                         <header class="turn-head">
-                          <button
-                            type="button"
-                            class="speaker-pill"
-                            onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'speaker' })}
-                          >
-                            <span class="spk-dot" aria-hidden="true" />
-                            <span>{spk.name}</span>
-                            {spk.role && <span class="spk-role">{spk.role}</span>}
-                          </button>
+                          {readOnly ? (
+                            <span class="speaker-pill speaker-pill-readonly">
+                              <span class="spk-dot" aria-hidden="true" />
+                              <span>{spk.name}</span>
+                              {spk.role && <span class="spk-role">{spk.role}</span>}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              class="speaker-pill"
+                              onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'speaker' })}
+                            >
+                              <span class="spk-dot" aria-hidden="true" />
+                              <span>{spk.name}</span>
+                              {spk.role && <span class="spk-role">{spk.role}</span>}
+                            </button>
+                          )}
                           {seg.track && <span class="track-badge">{seg.track}</span>}
                           <time class="turn-time tabular">{fmtTime(seg.t_session ?? seg.t_start)}</time>
                         </header>
@@ -434,15 +603,33 @@ export function App() {
                           {seg.text}
                           {!seg.is_final && <span class="live-caret" aria-hidden="true" />}
                         </p>
-                        <button
-                          type="button"
-                          class="seg-action"
-                          aria-label={`Reassign speaker for sentence by ${spk.name}`}
-                          title="Reassign speaker for this sentence"
-                          onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'segment' })}
-                        >
-                          <IconUserSwitch class="inline-icon" />
-                        </button>
+                        {hasSegActions && (
+                          <span class="seg-actions">
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                class="seg-action"
+                                aria-label={`Reassign speaker for sentence by ${spk.name}`}
+                                title="Reassign speaker for this sentence"
+                                onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'segment' })}
+                              >
+                                <IconUserSwitch class="inline-icon" />
+                              </button>
+                            )}
+                            {canFlagAnomaly && (
+                              <button
+                                type="button"
+                                class={`seg-action${isFlagged ? ' seg-action-flagged' : ''}`}
+                                disabled={isFlagging}
+                                aria-label={isFlagged ? `Segment by ${spk.name} flagged for diagnostics` : `Flag anomaly for sentence by ${spk.name}`}
+                                title={isFlagged ? 'Flagged for diagnostics' : 'Flag audio or transcription anomaly'}
+                                onClick={() => flagAnomaly(seg.seg_id)}
+                              >
+                                {isFlagged ? <IconCheck class="inline-icon" /> : <IconFlag class="inline-icon" />}
+                              </button>
+                            )}
+                          </span>
+                        )}
                       </div>
                     </article>
                   );
@@ -459,17 +646,21 @@ export function App() {
           <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
         </main>
         {showRail && (
-          <CompanionRail
-            store={store}
-            client={client}
-            webAudio={webAudio}
-            onStopMedia={stopPlayback}
-          />
+          <>
+            <div class="rail-backdrop" aria-hidden="true" onClick={() => setRailOpen(false)} />
+            <CompanionRail
+              store={store}
+              client={client}
+              webAudio={webAudio}
+              onStopMedia={stopPlayback}
+              onClose={() => setRailOpen(false)}
+            />
+          </>
         )}
       </div>
 
       {helpOpen && <HelpDialog client={client} connected={healthy} onClose={() => setHelpOpen(false)} />}
-      {editingSpeaker && (
+      {editingSpeaker && !readOnly && (
         <SpeakerDialog
           key={`${editingSpeaker.speakerId}:${editingSpeaker.segId ?? ''}:${editingSpeaker.initialFocus ?? ''}`}
           speakerId={editingSpeaker.speakerId}

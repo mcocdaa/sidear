@@ -88,3 +88,35 @@ export const IconUserSwitch = (p: IconProps) => (
     <path d="m19 8 3 3-3 3M22 11h-7" />
   </Svg>
 );
+export const IconPlay = (p: IconProps) => (
+  <Svg class={p.class}>
+    <polygon points="6 4 20 12 6 20 6 4" />
+  </Svg>
+);
+export const IconSliders = (p: IconProps) => (
+  <Svg class={p.class}>
+    <line x1="4" y1="6" x2="20" y2="6" />
+    <line x1="4" y1="12" x2="20" y2="12" />
+    <line x1="4" y1="18" x2="20" y2="18" />
+    <circle cx="9" cy="6" r="2" />
+    <circle cx="15" cy="12" r="2" />
+    <circle cx="11" cy="18" r="2" />
+  </Svg>
+);
+export const IconRefresh = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <polyline points="21 3 21 9 15 9" />
+  </Svg>
+);
+export const IconFlag = (p: IconProps) => (
+  <Svg class={p.class}>
+    <path d="M4 22V4" />
+    <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1" />
+  </Svg>
+);
+export const IconCheck = (p: IconProps) => (
+  <Svg class={p.class}>
+    <polyline points="20 6 9 17 4 12" />
+  </Svg>
+);
