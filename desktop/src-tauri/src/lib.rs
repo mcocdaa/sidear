@@ -1,19 +1,21 @@
 //! Thin Tauri v2 desktop host for Sidear.
 //!
-//! Exposes the 13 IPC commands consumed by `web/src/hostBridge.ts`, manages the
-//! single active `sidear_io::runtime::CaptureHandle`, proxies authenticated REST
-//! calls and native Bearer-authenticated `RawEventSubscriber` streams
-//! (`sidear://session-snapshot`, `sidear://session-event`, `sidear://session-transport`),
-//! bridges ~12 Hz audio telemetry (`sidear://telemetry`) and status transitions
-//! (`sidear://status`), keeps Bearer credentials natively on disk (`0600`) without
-//! exposing raw tokens to WebView, and owns the system tray + close-to-tray + clean
-//! `audio.eos` / WS-close / `finish_session` stop & quit lifecycle.
+//! Exposes the 13 single-path IPC commands consumed by `web/src/hostBridge.ts`
+//! (with zero raw `auth_token` arguments or WebView config fields), manages the
+//! single active `sidear_io::runtime::CaptureHandle`, proxies origin-bound
+//! Bearer-authenticated REST calls and generation-guarded `RawEventSubscriber`
+//! streams (`sidear://session-snapshot`, `sidear://session-event`,
+//! `sidear://session-transport`), bridges ~12 Hz audio telemetry
+//! (`sidear://telemetry`) and status transitions (`sidear://status`), keeps
+//! Bearer credentials natively on disk (`0600`) bound to `paired_server_url`,
+//! and owns the system tray + close-to-tray + clean `audio.eos` / WS-close /
+//! `finish_session` stop & quit lifecycle.
 
 pub mod settings;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,7 @@ use sidear_io::protocol::{
     ServerHttpResponse,
 };
 use sidear_io::runtime::{
-    CaptureHandle, CaptureRuntime, TelemetrySnapshot, TrackState, TrackTelemetry,
+    CaptureHandle, CaptureOptions, CaptureRuntime, TelemetrySnapshot, TrackState, TrackTelemetry,
 };
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -35,7 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::settings::DesktopConfig;
+use crate::settings::{DesktopConfig, PersistedConfig};
 
 const EVENT_TELEMETRY: &str = "sidear://telemetry";
 const EVENT_STATUS: &str = "sidear://status";
@@ -88,13 +90,11 @@ struct ActiveCapture {
     forwarder: JoinHandle<()>,
     server_url: String,
     session_id: String,
-    auth_token: Option<String>,
 }
 
 struct StoppedSession {
     server_url: String,
     session_id: String,
-    auth_token: Option<String>,
 }
 
 struct ActiveEventSub {
@@ -108,11 +108,12 @@ struct TrayHandles {
     stop_item: MenuItem<Wry>,
 }
 
-/// Managed desktop host state owning serialized capture lifecycle, independent native
-/// event subscription lifecycle, and tray handles.
+/// Managed desktop host state owning serialized capture lifecycle, independent
+/// generation-guarded native event subscription lifecycle, and tray handles.
 pub struct HostState {
     active: AsyncMutex<Option<ActiveCapture>>,
     events: AsyncMutex<Option<ActiveEventSub>>,
+    event_gen: Arc<AtomicU64>,
     last_snapshot: StdMutex<TelemetrySnapshot>,
     tray: StdMutex<Option<TrayHandles>>,
     quitting: AtomicBool,
@@ -123,6 +124,7 @@ impl HostState {
         Self {
             active: AsyncMutex::new(None),
             events: AsyncMutex::new(None),
+            event_gen: Arc::new(AtomicU64::new(0)),
             last_snapshot: StdMutex::new(idle_snapshot(
                 &initial_cfg.server_url,
                 &initial_cfg.session_id,
@@ -266,6 +268,37 @@ fn map_raw_event_to_ipc(msg: RawEventMsg) -> (&'static str, serde_json::Value) {
     }
 }
 
+async fn run_event_forwarder<F>(
+    mut rx: mpsc::Receiver<RawEventMsg>,
+    cancel: CancellationToken,
+    event_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    mut emit: F,
+) where
+    F: FnMut(&'static str, serde_json::Value) -> Result<(), String>,
+{
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            next = rx.recv() => match next {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
+        if cancel.is_cancelled() || event_gen.load(Ordering::Acquire) != my_gen {
+            break;
+        }
+        let (event_name, payload) = map_raw_event_to_ipc(msg);
+        if event_gen.load(Ordering::Acquire) != my_gen {
+            break;
+        }
+        if let Err(err) = emit(event_name, payload) {
+            debug!(event = event_name, error = %err, "failed to emit native session event");
+        }
+    }
+}
+
 async fn stop_active_event_sub(mut sub: ActiveEventSub) {
     sub.cancel.cancel();
     if tokio::time::timeout(EVENT_SUB_STOP_TIMEOUT, &mut sub.subscriber)
@@ -284,8 +317,45 @@ async fn stop_active_event_sub(mut sub: ActiveEventSub) {
     }
 }
 
+async fn replace_event_sub_inner<SpawnSub, Emit>(
+    state: &HostState,
+    spawn_subscriber: SpawnSub,
+    emit: Emit,
+) -> u64
+where
+    SpawnSub: FnOnce(mpsc::Sender<RawEventMsg>, CancellationToken) -> JoinHandle<()>,
+    Emit: FnMut(&'static str, serde_json::Value) -> Result<(), String> + Send + 'static,
+{
+    let mut guard = state.events.lock().await;
+    // Advance generation before cancelling the previous subscriber so a torn-down
+    // forwarder can never emit stale events or transport frames.
+    let next_gen = state.event_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Some(prev) = guard.take() {
+        stop_active_event_sub(prev).await;
+    }
+
+    let cancel = CancellationToken::new();
+    let (tx, rx) = mpsc::channel::<RawEventMsg>(EVENT_SUB_CHANNEL_CAP);
+    let subscriber = spawn_subscriber(tx, cancel.clone());
+    let forwarder = tokio::spawn(run_event_forwarder(
+        rx,
+        cancel.clone(),
+        Arc::clone(&state.event_gen),
+        next_gen,
+        emit,
+    ));
+
+    *guard = Some(ActiveEventSub {
+        cancel,
+        subscriber,
+        forwarder,
+    });
+    next_gen
+}
+
 async fn unsubscribe_session_events_inner(state: &HostState) {
     let mut guard = state.events.lock().await;
+    state.event_gen.fetch_add(1, Ordering::AcqRel);
     if let Some(prev) = guard.take() {
         stop_active_event_sub(prev).await;
     }
@@ -310,7 +380,6 @@ async fn stop_capture_inner(
         let session = StoppedSession {
             server_url: active.server_url.clone(),
             session_id: active.session_id.clone(),
-            auth_token: active.auth_token.clone(),
         };
         (stop_active_capture(active).await, Some(session))
     } else {
@@ -368,13 +437,21 @@ async fn finish_session_with_token(
     }
 }
 
+async fn finish_session_with_persisted(
+    server_url: &str,
+    session_id: &str,
+    persisted: &PersistedConfig,
+) -> Option<serde_json::Value> {
+    let resolved_token = settings::resolve_token_for_server(server_url, persisted);
+    finish_session_with_token(server_url, session_id, resolved_token).await
+}
+
 async fn stop_and_finish_from_tray(app: &AppHandle, state: &HostState) {
     let (_snap, stopped_session) = stop_capture_inner(app, state).await;
     if let Some(session) = stopped_session {
-        let resolved_token =
-            settings::resolve_auth_token(session.auth_token, settings::load_stored_auth_token());
+        let persisted = settings::load_persisted_config().unwrap_or_default();
         if let Some(final_snapshot) =
-            finish_session_with_token(&session.server_url, &session.session_id, resolved_token)
+            finish_session_with_persisted(&session.server_url, &session.session_id, &persisted)
                 .await
         {
             if let Err(err) = app.emit(EVENT_SESSION_SNAPSHOT, &final_snapshot) {
@@ -417,27 +494,44 @@ async fn check_server_inner(server_url: String, auth_token: Option<String>) -> S
     client.check_server().await
 }
 
-async fn check_server_with_stored(
+async fn check_server_with_persisted(
     server_url: String,
-    explicit_auth_token: Option<String>,
-    stored_auth_token: Option<String>,
+    persisted: &PersistedConfig,
 ) -> ServerCheckResult {
-    let resolved = settings::resolve_auth_token(explicit_auth_token, stored_auth_token);
+    let resolved = settings::resolve_token_for_server(&server_url, persisted);
     check_server_inner(server_url, resolved).await
 }
 
-async fn server_request_with_stored(
+async fn server_request_with_persisted(
     server_url: String,
-    explicit_auth_token: Option<String>,
-    stored_auth_token: Option<String>,
+    persisted: &PersistedConfig,
     method: String,
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<ServerHttpResponse, String> {
-    let resolved = settings::resolve_auth_token(explicit_auth_token, stored_auth_token);
+    let resolved = settings::resolve_token_for_server(&server_url, persisted);
     let endpoint = ServerEndpoint::new(&server_url, DEFAULT_SESSION)?.with_auth_token(resolved);
     let client = MediaClient::new(endpoint)?;
     client.request_raw(&method, &path, body).await
+}
+
+fn build_session_event_endpoint(
+    server_url: &str,
+    session_id: &str,
+    persisted: &PersistedConfig,
+) -> Result<ServerEndpoint, String> {
+    let resolved = settings::resolve_token_for_server(server_url, persisted);
+    Ok(ServerEndpoint::new(server_url, session_id)?.with_auth_token(resolved))
+}
+
+fn build_capture_options_with_persisted(
+    config: &DesktopConfig,
+    persisted: &PersistedConfig,
+) -> Result<(DesktopConfig, CaptureOptions), String> {
+    let clean_prefs = settings::validate_desktop_config(config)?;
+    let resolved_token = settings::resolve_token_for_server(&clean_prefs.server_url, persisted);
+    let opts = clean_prefs.to_capture_options(resolved_token)?;
+    Ok((clean_prefs, opts))
 }
 
 #[derive(Default, Deserialize)]
@@ -556,36 +650,29 @@ async fn list_audio_devices() -> Result<Vec<AudioDevice>, String> {
 
 #[tauri::command]
 fn load_client_config() -> Result<DesktopConfig, String> {
-    settings::load_config().map(|cfg| settings::sanitize_for_webview(&cfg))
+    settings::load_persisted_config().map(|cfg| cfg.to_webview_config())
 }
 
 #[tauri::command]
 fn save_client_config(config: DesktopConfig) -> Result<DesktopConfig, String> {
-    settings::save_config_preserving_auth(&config).map(|cfg| settings::sanitize_for_webview(&cfg))
+    settings::save_preferences(&config).map(|cfg| cfg.to_webview_config())
 }
 
 #[tauri::command]
-async fn check_server(server_url: String, auth_token: Option<String>) -> ServerCheckResult {
-    check_server_with_stored(server_url, auth_token, settings::load_stored_auth_token()).await
+async fn check_server(server_url: String) -> ServerCheckResult {
+    let persisted = settings::load_persisted_config().unwrap_or_default();
+    check_server_with_persisted(server_url, &persisted).await
 }
 
 #[tauri::command]
 async fn server_request(
     server_url: String,
-    auth_token: Option<String>,
     method: String,
     path: String,
     body: Option<serde_json::Value>,
 ) -> Result<ServerHttpResponse, String> {
-    server_request_with_stored(
-        server_url,
-        auth_token,
-        settings::load_stored_auth_token(),
-        method,
-        path,
-        body,
-    )
-    .await
+    let persisted = settings::load_persisted_config().unwrap_or_default();
+    server_request_with_persisted(server_url, &persisted, method, path, body).await
 }
 
 #[tauri::command]
@@ -594,47 +681,22 @@ async fn subscribe_session_events(
     state: State<'_, HostState>,
     server_url: String,
     session_id: String,
-    auth_token: Option<String>,
 ) -> Result<(), String> {
-    let resolved = settings::resolve_auth_token(auth_token, settings::load_stored_auth_token());
-    let endpoint = ServerEndpoint::new(&server_url, &session_id)?.with_auth_token(resolved);
+    let persisted = settings::load_persisted_config().unwrap_or_default();
+    let endpoint = build_session_event_endpoint(&server_url, &session_id, &persisted)?;
     let client = MediaClient::new(endpoint.clone())?;
 
-    let mut guard = state.events.lock().await;
-    if let Some(prev) = guard.take() {
-        stop_active_event_sub(prev).await;
-    }
-
-    let cancel = CancellationToken::new();
-    let (tx, mut rx) = mpsc::channel::<RawEventMsg>(EVENT_SUB_CHANNEL_CAP);
-    let subscriber = RawEventSubscriber::spawn(endpoint, client, tx, cancel.clone());
-    let fwd_cancel = cancel.clone();
     let app_fwd = app.clone();
-    let forwarder = tokio::spawn(async move {
-        loop {
-            let msg = tokio::select! {
-                biased;
-                _ = fwd_cancel.cancelled() => break,
-                next = rx.recv() => match next {
-                    Some(msg) => msg,
-                    None => break,
-                },
-            };
-            if fwd_cancel.is_cancelled() {
-                break;
-            }
-            let (event_name, payload) = map_raw_event_to_ipc(msg);
-            if let Err(err) = app_fwd.emit(event_name, &payload) {
-                debug!(event = event_name, error = %err, "failed to emit native session event");
-            }
-        }
-    });
-
-    *guard = Some(ActiveEventSub {
-        cancel,
-        subscriber,
-        forwarder,
-    });
+    replace_event_sub_inner(
+        state.inner(),
+        move |tx, cancel| RawEventSubscriber::spawn(endpoint, client, tx, cancel),
+        move |event_name, payload| {
+            app_fwd
+                .emit(event_name, &payload)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .await;
     Ok(())
 }
 
@@ -667,13 +729,8 @@ async fn start_capture(
             std::env::consts::OS
         ));
     }
-    let stored_token = settings::load_stored_auth_token();
-    let effective_cfg = DesktopConfig {
-        auth_token: settings::resolve_auth_token(config.auth_token.clone(), stored_token),
-        ..config
-    };
-    let clean_cfg = settings::validate_config(&effective_cfg)?;
-    let opts = clean_cfg.to_capture_options()?;
+    let persisted_before = settings::load_persisted_config().unwrap_or_default();
+    let (clean_prefs, opts) = build_capture_options_with_persisted(&config, &persisted_before)?;
 
     let mut guard = state.active.lock().await;
     if let Some(prev) = guard.take() {
@@ -683,7 +740,7 @@ async fn start_capture(
         update_tray_from_snapshot(&app, state.inner(), &stopped);
     }
 
-    let persisted = settings::save_config(&clean_cfg)?;
+    let persisted = settings::save_preferences(&clean_prefs)?;
     let handle = match CaptureRuntime::start(opts).await {
         Ok(h) => h,
         Err(err) => {
@@ -732,7 +789,6 @@ async fn start_capture(
         forwarder,
         server_url: persisted.server_url,
         session_id: persisted.session_id,
-        auth_token: persisted.auth_token,
     });
     Ok(initial)
 }
@@ -822,10 +878,12 @@ pub fn run() {
         )
         .try_init();
 
-    let initial_cfg = settings::load_config().unwrap_or_else(|err| {
-        warn!(error = %err, "failed to load initial desktop config; using defaults");
-        DesktopConfig::default()
-    });
+    let initial_cfg = settings::load_persisted_config()
+        .map(|cfg| cfg.to_webview_config())
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "failed to load initial desktop config; using defaults");
+            DesktopConfig::default()
+        });
 
     let app = tauri::Builder::default()
         .manage(HostState::new(&initial_cfg))
@@ -1010,7 +1068,6 @@ mod tests {
     }
 
     fn unique_test_config_path(label: &str) -> std::path::PathBuf {
-        use std::sync::atomic::AtomicU64;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir()
@@ -1022,7 +1079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_server_validates_inputs_and_probes_health_capabilities_and_sessions() {
+    async fn check_server_attaches_bearer_only_for_matching_origin() {
         let bad_url = check_server_inner("not-a-url".into(), None).await;
         assert!(!bad_url.ok);
         assert!(bad_url.error.is_some());
@@ -1036,24 +1093,27 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let mut heads = Vec::new();
-            for body in [
-                r#"{"status":"ok","version":"0.3.1-rc.1"}"#,
-                r#"{"pairing":true,"diagnostics":true}"#,
-                r#"{"sessions":["default","interview-1"]}"#,
-            ] {
-                let (sock, _) = listener.accept().await.unwrap();
-                heads.push(read_http_head(&sock).await);
-                write_http_json(&sock, "200 OK", body).await;
+            for _ in 0..2 {
+                for body in [
+                    r#"{"status":"ok","version":"0.3.1-rc.1"}"#,
+                    r#"{"pairing":true,"diagnostics":true}"#,
+                    r#"{"sessions":["default","interview-1"]}"#,
+                ] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    heads.push(read_http_head(&sock).await);
+                    write_http_json(&sock, "200 OK", body).await;
+                }
             }
             heads
         });
 
-        let res = check_server_with_stored(
-            format!("http://127.0.0.1:{port}"),
-            None,
-            Some("  tok-xyz  ".into()),
-        )
-        .await;
+        let target_url = format!("http://127.0.0.1:{port}");
+        let matching_persisted = PersistedConfig {
+            auth_token: Some("  tok-xyz  ".into()),
+            paired_server_url: Some(format!("http://127.0.0.1:{port}/prefix")),
+            ..PersistedConfig::default()
+        };
+        let res = check_server_with_persisted(target_url.clone(), &matching_persisted).await;
         assert_eq!(
             res,
             ServerCheckResult {
@@ -1066,19 +1126,35 @@ mod tests {
             }
         );
 
+        // Switching to a different origin (even different port or host) must NEVER leak Bearer token.
+        let other_origin_persisted = PersistedConfig {
+            auth_token: Some("secret-other-host".into()),
+            paired_server_url: Some("https://paired.other.example".into()),
+            ..PersistedConfig::default()
+        };
+        let res2 = check_server_with_persisted(target_url, &other_origin_persisted).await;
+        assert!(res2.ok);
+
         let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 6);
         assert!(heads[0].starts_with("GET /api/health HTTP/"));
         assert!(heads[1].starts_with("GET /api/capabilities HTTP/"));
         assert!(heads[2].starts_with("GET /api/sessions HTTP/"));
-        for head in heads {
+        for head in &heads[0..3] {
             assert!(head
                 .lines()
                 .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-xyz")));
         }
+        for head in &heads[3..6] {
+            assert!(
+                !head.to_ascii_lowercase().contains("authorization:"),
+                "cross-origin check_server leaked Authorization header:\n{head}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn pair_desktop_persists_token_natively_hides_it_from_webview_and_preserves_on_error() {
+    async fn pair_desktop_binds_token_to_paired_server_url_hides_it_and_preserves_on_error() {
         let cfg_path = unique_test_config_path("pair");
         let dir = cfg_path.parent().unwrap().to_path_buf();
 
@@ -1087,7 +1163,7 @@ mod tests {
             mic_device: Some("Studio Mic".into()),
             ..DesktopConfig::default()
         };
-        settings::save_config_to(&cfg_path, &initial).unwrap();
+        settings::save_preferences_to(&cfg_path, &initial).unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1134,15 +1210,30 @@ mod tests {
         assert!(serialized.get("token").is_none());
         assert!(!serialized.to_string().contains("secret-pair-token-77"));
 
-        // Verify token and normalized server_url were persisted natively (0600 on Unix).
-        let persisted = settings::load_config_from(&cfg_path).unwrap();
-        assert_eq!(persisted.server_url, format!("http://127.0.0.1:{port}"));
+        // Verify token, server_url, and paired_server_url were persisted natively (0600 on Unix).
+        let persisted = settings::load_persisted_config_from(&cfg_path).unwrap();
+        let expected_url = format!("http://127.0.0.1:{port}");
+        assert_eq!(persisted.server_url, expected_url);
+        assert_eq!(
+            persisted.paired_server_url.as_deref(),
+            Some(expected_url.as_str())
+        );
         assert_eq!(
             persisted.auth_token.as_deref(),
             Some("secret-pair-token-77")
         );
-        assert!(persisted.has_auth_token);
         assert_eq!(persisted.mic_device.as_deref(), Some("Studio Mic"));
+
+        let webview_cfg = persisted.to_webview_config();
+        assert!(webview_cfg.has_auth_token);
+        assert_eq!(
+            webview_cfg.paired_server_url.as_deref(),
+            Some(expected_url.as_str())
+        );
+        assert!(serde_json::to_value(&webview_cfg)
+            .unwrap()
+            .get("auth_token")
+            .is_none());
 
         #[cfg(unix)]
         {
@@ -1159,12 +1250,14 @@ mod tests {
             err.contains("Invalid or expired pairing code"),
             "unexpected pair error: {err}"
         );
+        let after_err = settings::load_persisted_config_from(&cfg_path).unwrap();
         assert_eq!(
-            settings::load_config_from(&cfg_path)
-                .unwrap()
-                .auth_token
-                .as_deref(),
+            after_err.auth_token.as_deref(),
             Some("secret-pair-token-77")
+        );
+        assert_eq!(
+            after_err.paired_server_url.as_deref(),
+            Some(expected_url.as_str())
         );
 
         // Blank code fails before hitting network.
@@ -1194,7 +1287,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_request_forwards_resolved_bearer_token_and_returns_response() {
+    async fn server_request_sends_bearer_only_to_paired_origin() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1215,11 +1308,14 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}");
-        // Falls back to stored Bearer token when WebView omits auth_token.
-        let created = server_request_with_stored(
+        let matching_persisted = PersistedConfig {
+            auth_token: Some("stored-bearer-1".into()),
+            paired_server_url: Some(url.clone()),
+            ..PersistedConfig::default()
+        };
+        let created = server_request_with_persisted(
             url.clone(),
-            None,
-            Some("stored-bearer-1".into()),
+            &matching_persisted,
             "POST".into(),
             "/api/sessions".into(),
             Some(serde_json::json!({ "session_id": "call-abc", "diagnostics": false })),
@@ -1234,11 +1330,15 @@ mod tests {
         );
         assert_eq!(created.text, r#"{"session_id":"call-abc"}"#);
 
-        // Explicit token overrides stored token.
-        let quality = server_request_with_stored(
+        // Request to a different origin than paired_server_url must NOT send Authorization.
+        let mismatched_persisted = PersistedConfig {
+            auth_token: Some("secret-other-server".into()),
+            paired_server_url: Some(format!("http://127.0.0.1:{}", port.wrapping_add(1))),
+            ..PersistedConfig::default()
+        };
+        let quality = server_request_with_persisted(
             url,
-            Some("explicit-bearer-2".into()),
-            Some("stored-bearer-1".into()),
+            &mismatched_persisted,
             "GET".into(),
             "/api/sessions/call-abc/quality".into(),
             None,
@@ -1262,13 +1362,49 @@ mod tests {
             serde_json::json!({ "session_id": "call-abc", "diagnostics": false })
         );
         assert!(head2.starts_with("GET /api/sessions/call-abc/quality HTTP/"));
-        assert!(head2
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer explicit-bearer-2")));
+        assert!(
+            !head2.to_ascii_lowercase().contains("authorization:"),
+            "cross-origin server_request leaked Authorization header:\n{head2}"
+        );
+    }
+
+    #[test]
+    fn event_subscription_and_capture_options_bind_token_strictly_by_origin() {
+        let persisted = PersistedConfig {
+            auth_token: Some("tok-origin".into()),
+            paired_server_url: Some("http://127.0.0.1:80".into()),
+            ..PersistedConfig::default()
+        };
+
+        let matched_ep =
+            build_session_event_endpoint("http://127.0.0.1/sub", "call-1", &persisted).unwrap();
+        assert_eq!(matched_ep.auth_token(), Some("tok-origin"));
+
+        let mismatched_ep =
+            build_session_event_endpoint("http://127.0.0.1:8765", "call-1", &persisted).unwrap();
+        assert_eq!(mismatched_ep.auth_token(), None);
+
+        let matched_cfg = DesktopConfig {
+            server_url: "http://127.0.0.1".into(),
+            session_id: "call-1".into(),
+            ..DesktopConfig::default()
+        };
+        let (_, matched_opts) =
+            build_capture_options_with_persisted(&matched_cfg, &persisted).unwrap();
+        assert_eq!(matched_opts.auth_token.as_deref(), Some("tok-origin"));
+
+        let mismatched_cfg = DesktopConfig {
+            server_url: "https://127.0.0.1".into(),
+            session_id: "call-1".into(),
+            ..DesktopConfig::default()
+        };
+        let (_, mismatched_opts) =
+            build_capture_options_with_persisted(&mismatched_cfg, &persisted).unwrap();
+        assert_eq!(mismatched_opts.auth_token, None);
     }
 
     #[tokio::test]
-    async fn finish_session_helper_posts_finish_with_bearer_and_returns_snapshot_on_200() {
+    async fn finish_session_posts_bearer_only_for_matching_origin_and_returns_snapshot_on_200() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1289,15 +1425,24 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}");
-        let snap = finish_session_with_token(&url, "call-9", Some("tok-finish".into()))
+        let matching = PersistedConfig {
+            auth_token: Some("tok-finish".into()),
+            paired_server_url: Some(url.clone()),
+            ..PersistedConfig::default()
+        };
+        let snap = finish_session_with_persisted(&url, "call-9", &matching)
             .await
             .expect("200 OK finish should yield final snapshot");
         assert_eq!(snap["session_id"], "call-9");
         assert_eq!(snap["status"], "finished");
         assert_eq!(snap["last_seq"], 12);
 
-        let missing =
-            finish_session_with_token(&url, "call-missing", Some("tok-finish".into())).await;
+        let mismatched = PersistedConfig {
+            auth_token: Some("tok-other-host".into()),
+            paired_server_url: Some("https://other.example".into()),
+            ..PersistedConfig::default()
+        };
+        let missing = finish_session_with_persisted(&url, "call-missing", &mismatched).await;
         assert!(missing.is_none());
 
         let ((head1, _), (head2, _)) = server.await.unwrap();
@@ -1306,6 +1451,10 @@ mod tests {
             .lines()
             .any(|l| l.eq_ignore_ascii_case("authorization: Bearer tok-finish")));
         assert!(head2.starts_with("POST /api/sessions/call-missing/finish HTTP/"));
+        assert!(
+            !head2.to_ascii_lowercase().contains("authorization:"),
+            "cross-origin finish_session leaked Authorization header:\n{head2}"
+        );
     }
 
     #[test]
@@ -1368,6 +1517,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn atomic_event_sub_replace_and_generation_guard_block_stale_frames() {
+        let state = HostState::new(&DesktopConfig::default());
+        let emitted: Arc<StdMutex<Vec<(&'static str, serde_json::Value)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+
+        let (tx1_slot_tx, tx1_slot_rx) = tokio::sync::oneshot::channel();
+        let (cancel1_slot_tx, cancel1_slot_rx) = tokio::sync::oneshot::channel();
+        let emitted1 = Arc::clone(&emitted);
+        let gen1 = replace_event_sub_inner(
+            &state,
+            move |tx, cancel| {
+                let _ = tx1_slot_tx.send(tx);
+                let _ = cancel1_slot_tx.send(cancel.clone());
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                })
+            },
+            move |name, payload| {
+                emitted1.lock().unwrap().push((name, payload));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(gen1, 1);
+
+        let tx1 = tx1_slot_rx.await.unwrap();
+        let cancel1 = cancel1_slot_rx.await.unwrap();
+        tx1.send(RawEventMsg::Transport {
+            status: "ws".into(),
+            detail: "sub-1".into(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+
+        // Replace atomically with subscription #2; subscription #1 must be cancelled and joined.
+        let (tx2_slot_tx, tx2_slot_rx) = tokio::sync::oneshot::channel();
+        let emitted2 = Arc::clone(&emitted);
+        let gen2 = replace_event_sub_inner(
+            &state,
+            move |tx, cancel| {
+                let _ = tx2_slot_tx.send(tx);
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                })
+            },
+            move |name, payload| {
+                emitted2.lock().unwrap().push((name, payload));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(gen2, 2);
+        assert!(cancel1.is_cancelled());
+
+        // Even a stale forwarder holding an uncancelled token for gen 1 cannot emit after gen 2 starts.
+        let stale_emitted = Arc::clone(&emitted);
+        let (stale_tx, stale_rx) = mpsc::channel(4);
+        stale_tx
+            .send(RawEventMsg::Transport {
+                status: "error".into(),
+                detail: "stale-gen-1".into(),
+            })
+            .await
+            .unwrap();
+        drop(stale_tx);
+        run_event_forwarder(
+            stale_rx,
+            CancellationToken::new(),
+            Arc::clone(&state.event_gen),
+            gen1,
+            move |name, payload| {
+                stale_emitted.lock().unwrap().push((name, payload));
+                Ok(())
+            },
+        )
+        .await;
+
+        // Current gen 2 events emit normally.
+        let tx2 = tx2_slot_rx.await.unwrap();
+        tx2.send(RawEventMsg::Transport {
+            status: "ws".into(),
+            detail: "sub-2".into(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Unsubscribe bumps generation and tears down gen 2 cleanly.
+        unsubscribe_session_events_inner(&state).await;
+        assert_eq!(state.event_gen.load(Ordering::Acquire), 3);
+        assert!(state.events.lock().await.is_none());
+
+        let log = emitted.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].0, EVENT_SESSION_TRANSPORT);
+        assert_eq!(log[0].1["detail"], "sub-1");
+        assert_eq!(log[1].0, EVENT_SESSION_TRANSPORT);
+        assert_eq!(log[1].1["detail"], "sub-2");
+    }
+
+    #[tokio::test]
     async fn unsubscribe_session_events_cancels_and_joins_active_tasks() {
         let state = HostState::new(&DesktopConfig::default());
         let cancel = CancellationToken::new();
@@ -1388,8 +1640,10 @@ mod tests {
             });
         }
 
+        let gen_before = state.event_gen.load(Ordering::Acquire);
         unsubscribe_session_events_inner(&state).await;
         assert!(cancel.is_cancelled());
         assert!(state.events.lock().await.is_none());
+        assert!(state.event_gen.load(Ordering::Acquire) > gen_before);
     }
 }
