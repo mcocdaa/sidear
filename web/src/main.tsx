@@ -1,17 +1,22 @@
 import './styles.css';
 import { render } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { WebAudioPlayer } from './audioPlayer.ts';
-import { SidearClient, resolveSinkConfig } from './client.ts';
+import { SidearClient, extractHashPairCode, redeemBrowserPairCode, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
+import { DesktopControls } from './DesktopControls.tsx';
 import { HelpDialog } from './HelpDialog.tsx';
 import faviconUrl from './favicon.svg';
+import { createHostBridge, extractLocalCaptureAlerts, type TelemetrySnapshot } from './hostBridge.ts';
 import {
   IconAlert,
   IconArrowDown,
+  IconCheck,
   IconDownload,
+  IconFlag,
   IconFocus,
   IconHelp,
+  IconKey,
   IconMinus,
   IconMoon,
   IconPanelRight,
@@ -23,10 +28,17 @@ import {
   IconVolumeOn,
 } from './icons.tsx';
 import { SpeakerDialog } from './SpeakerDialog.tsx';
-import { SidearStore, isFaultAlertCard, isItemExpired } from './store.ts';
+import {
+  SidearStore,
+  extractQualityAlerts,
+  isFaultAlertCard,
+  isItemExpired,
+  type QualityMarker,
+} from './store.ts';
 
 const FONT_STEPS = [0.85, 1, 1.15, 1.35, 1.6, 1.9] as const;
 const AUDIO_STORAGE_KEY = 'sidear:web-audio';
+const QUALITY_POLL_MS = 2000;
 
 type AudioNotice = { kind: 'warn' | 'error'; text: string };
 type SpeakerEditTarget = {
@@ -59,11 +71,18 @@ const fmtTime = (sec: number): string => {
   return h > 0 ? `${String(h).padStart(2, '0')}:${m}:${s}` : `${m}:${s}`;
 };
 
+function formatMarkerLabel(marker: QualityMarker): string {
+  if (marker.status === 'saved') return 'Marker saved';
+  if (marker.status === 'failed') return 'Marker failed';
+  return 'Marker pending…';
+}
+
 export function App() {
-  const { store, client, player } = useMemo(() => {
+  const { store, client, player, bridge } = useMemo(() => {
+    const b = createHostBridge();
     const cfg = resolveSinkConfig();
     const s = new SidearStore(cfg.sessionId);
-    return { store: s, client: new SidearClient(cfg, s), player: new WebAudioPlayer() };
+    return { store: s, client: new SidearClient(cfg, s, b), player: new WebAudioPlayer(), bridge: b };
   }, []);
 
   const [, setTick] = useState(0);
@@ -73,23 +92,65 @@ export function App() {
   const [isDark, setIsDark] = useState(detectDarkTheme);
   const [editingSpeaker, setEditingSpeaker] = useState<SpeakerEditTarget | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [desktopDialogOpen, setDesktopDialogOpen] = useState(false);
+  const [desktopOpenTrigger, setDesktopOpenTrigger] = useState(0);
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [dismissedLocalAlerts, setDismissedLocalAlerts] = useState<Record<string, string>>({});
+  const [dismissedQualityAlerts, setDismissedQualityAlerts] = useState<Record<string, string>>({});
+  const [flaggingSegs, setFlaggingSegs] = useState<ReadonlySet<string>>(() => new Set());
+  const [flaggedSegs, setFlaggedSegs] = useState<ReadonlySet<string>>(() => new Set());
+  const [markingGeneral, setMarkingGeneral] = useState(false);
+  const [lastMarker, setLastMarker] = useState<QualityMarker | null>(null);
+  const [browserPairCode, setBrowserPairCode] = useState('');
+  const [browserPairing, setBrowserPairing] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [pausedScroll, setPausedScroll] = useState(false);
   const [webAudio, setWebAudio] = useState(readWebAudioPref);
   const [audioNotice, setAudioNotice] = useState<AudioNotice | null>(null);
   const [audioRetry, setAudioRetry] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const mutedSkipIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  const redeemBrowserPair = useCallback(
+    (code: string) => redeemBrowserPairCode(client, code, { isMounted: () => mountedRef.current }),
+    [client],
+  );
 
   useEffect(() => {
+    mountedRef.current = true;
     const unsub = store.subscribe(() => setTick(store.version));
-    client.start();
+    if (!bridge.isDesktopHost) {
+      const hashCode = extractHashPairCode();
+      if (hashCode) {
+        store.setTransport('connecting', 'Pairing…');
+        void redeemBrowserPair(hashCode).catch((err: unknown) => {
+          if (!mountedRef.current) return;
+          const detail = err instanceof Error && err.message
+            ? `Pairing required — ${err.message}`
+            : 'Pairing required — scan or enter a fresh invite link.';
+          store.setTransport('auth_required', detail);
+        });
+      } else {
+        client.start();
+      }
+    }
     return () => {
+      mountedRef.current = false;
       unsub();
       player.dispose();
       client.stop();
       store.dispose();
     };
-  }, [client, player, store]);
+  }, [bridge, client, player, redeemBrowserPair, store]);
+
+  useEffect(() => {
+    setFlaggedSegs(new Set());
+    setFlaggingSegs(new Set());
+    setLastMarker(null);
+    setDismissedQualityAlerts({});
+    setActionNotice(null);
+  }, [store.sessionId]);
 
   useEffect(() => {
     if (typeof matchMedia !== 'function') return;
@@ -98,6 +159,52 @@ export function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  const isViewer = store.isViewer;
+  const canEditSpeakers = store.capabilities.editSpeakers && !isViewer;
+  const canControlMedia = !store.capabilities.readOnly && !isViewer;
+  const canExport = store.canExport;
+  const canFlagAnomaly = store.capabilities.flagAnomaly && !isViewer;
+  const healthy = store.transport.kind === 'ws' || store.transport.kind === 'sse';
+
+  useEffect(() => {
+    if (!canEditSpeakers && editingSpeaker) setEditingSpeaker(null);
+  }, [canEditSpeakers, editingSpeaker]);
+
+  useEffect(() => {
+    if (!healthy || store.sessionStatus !== 'running' || isViewer) return;
+    let cancelled = false;
+    let inFlight = false;
+    const sessionIdAtStart = store.sessionId;
+    let ac: AbortController | null = null;
+
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      ac = new AbortController();
+      try {
+        const snap = await client.fetchQuality(ac.signal);
+        if (cancelled || !mountedRef.current || store.sessionId !== sessionIdAtStart) return;
+        store.setQuality(snap);
+      } catch {
+        /* Ignore transient quality poll failures */
+      } finally {
+        inFlight = false;
+        ac = null;
+      }
+    };
+
+    void poll();
+    const timer = setInterval(() => {
+      void poll();
+    }, QUALITY_POLL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      ac?.abort();
+    };
+  }, [client, store, store.sessionId, store.sessionStatus, healthy, isViewer]);
 
   const stepFont = (d: number) => setFontIdx((i) => Math.min(FONT_STEPS.length - 1, Math.max(0, i + d)));
   const toggleRail = () => {
@@ -135,11 +242,93 @@ export function App() {
     setAudioNotice(null);
     const opts = channel ? { channel } : undefined;
     store.stopMedia(opts);
-    void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
+    if (canControlMedia) {
+      void client.stopMedia(opts).catch(() => { /* local stop already applied */ });
+    }
   };
   const jumpLive = () => {
     setPausedScroll(false);
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  };
+
+  const refreshQualityNow = () => {
+    if (isViewer || store.sessionStatus !== 'running') return;
+    const sid = store.sessionId;
+    void client.fetchQuality().then(
+      (q) => {
+        if (mountedRef.current && store.sessionId === sid) {
+          store.setQuality(q);
+        }
+      },
+      () => { /* Non-fatal refresh */ },
+    );
+  };
+
+  const flagAnomaly = (segId?: string) => {
+    if (!canFlagAnomaly) return;
+    if (segId !== undefined) {
+      if (flaggingSegs.has(segId)) return;
+      setActionNotice(null);
+      setFlaggingSegs((prev) => new Set(prev).add(segId));
+      void client.flagSegmentAnomaly(segId).then(
+        (marker) => {
+          if (!mountedRef.current) return;
+          setFlaggedSegs((prev) => new Set(prev).add(segId));
+          setLastMarker(marker);
+          refreshQualityNow();
+        },
+        (err: unknown) => {
+          if (!mountedRef.current) return;
+          setActionNotice(err instanceof Error ? err.message : 'Could not mark segment anomaly.');
+        },
+      ).finally(() => {
+        if (!mountedRef.current) return;
+        setFlaggingSegs((prev) => {
+          const next = new Set(prev);
+          next.delete(segId);
+          return next;
+        });
+      });
+      return;
+    }
+
+    if (markingGeneral) return;
+    setActionNotice(null);
+    setMarkingGeneral(true);
+    void client.flagSegmentAnomaly().then(
+      (marker) => {
+        if (!mountedRef.current) return;
+        setLastMarker(marker);
+        refreshQualityNow();
+      },
+      (err: unknown) => {
+        if (!mountedRef.current) return;
+        setActionNotice(err instanceof Error ? err.message : 'Could not mark diagnostic issue.');
+      },
+    ).finally(() => {
+      if (mountedRef.current) setMarkingGeneral(false);
+    });
+  };
+
+  const submitBrowserPair = (e: Event) => {
+    e.preventDefault();
+    if (bridge.isDesktopHost) return;
+    const trimmed = browserPairCode.trim();
+    if (!trimmed || browserPairing) return;
+    setBrowserPairing(true);
+    setActionNotice(null);
+    void redeemBrowserPair(trimmed).then(
+      ({ applied }) => {
+        if (!applied || !mountedRef.current) return;
+        setBrowserPairCode('');
+      },
+      (err: unknown) => {
+        if (!mountedRef.current) return;
+        setActionNotice(err instanceof Error ? err.message : 'Invalid or expired pairing code.');
+      },
+    ).finally(() => {
+      if (mountedRef.current) setBrowserPairing(false);
+    });
   };
 
   const activeMedia = store.activeMedia;
@@ -150,7 +339,7 @@ export function App() {
     mutedSkipIdsRef.current.clear();
   }
   const skippedWhileMuted = Boolean(activeMediaId && mutedSkipIdsRef.current.has(activeMediaId));
-  const shouldPlayWebAudio = Boolean(activeMediaId && webAudio && activeMediaMime && !skippedWhileMuted);
+  const shouldPlayWebAudio = Boolean(!isViewer && activeMediaId && webAudio && activeMediaMime && !skippedWhileMuted);
 
   useEffect(() => {
     if (!shouldPlayWebAudio || !activeMediaId || !activeMediaMime) {
@@ -209,13 +398,31 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || editingSpeaker || helpOpen) return;
+      if (
+        e.isComposing
+        || e.keyCode === 229
+        || e.ctrlKey
+        || e.metaKey
+        || e.altKey
+        || editingSpeaker
+        || helpOpen
+        || desktopDialogOpen
+      ) {
+        return;
+      }
       const el = e.target as HTMLElement | null;
       if (el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? '')) return;
-      if (e.key === 'Escape' && focusMode) {
-        setFocusMode(false);
-        e.preventDefault();
-        return;
+      if (e.key === 'Escape') {
+        if (focusMode) {
+          setFocusMode(false);
+          e.preventDefault();
+          return;
+        }
+        if (railOpen && typeof matchMedia === 'function' && matchMedia('(max-width: 860px)').matches) {
+          setRailOpen(false);
+          e.preventDefault();
+          return;
+        }
       }
       const k = e.key.toLowerCase();
       if (k === 'f') setFocusMode((v) => !v);
@@ -228,22 +435,91 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingSpeaker, focusMode, helpOpen]);
+  }, [editingSpeaker, focusMode, helpOpen, desktopDialogOpen, railOpen]);
 
   const segments = store.segments;
   const faultAlerts = store.cards.filter(isFaultAlertCard);
+  const rawLocalAlerts = bridge.isDesktopHost ? extractLocalCaptureAlerts(telemetry) : [];
+  useEffect(() => {
+    const activeIds = new Set(rawLocalAlerts.map((a) => a.id));
+    setDismissedLocalAlerts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeIds.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        const val = prev[k];
+        if (activeIds.has(k) && val !== undefined) next[k] = val;
+      }
+      return next;
+    });
+  }, [telemetry]);
+  const localAlerts = rawLocalAlerts.filter((a) => dismissedLocalAlerts[a.id] !== `${a.kind}:${a.detail}`);
+
+  const rawQualityAlerts = !isViewer ? extractQualityAlerts(store.quality) : [];
+  useEffect(() => {
+    const activeIds = new Set(rawQualityAlerts.map((a) => a.id));
+    setDismissedQualityAlerts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeIds.has(k))) return prev;
+      const next: Record<string, string> = {};
+      for (const k of keys) {
+        const val = prev[k];
+        if (activeIds.has(k) && val !== undefined) next[k] = val;
+      }
+      return next;
+    });
+  }, [store.quality]);
+  const qualityAlerts = rawQualityAlerts.filter((a) => dismissedQualityAlerts[a.id] !== `${a.kind}:${a.detail}`);
+
+  const qualityMarkers = store.quality?.markers ?? [];
+  const latestMarker: QualityMarker | null = (() => {
+    if (lastMarker) {
+      const matched = qualityMarkers.find((m) => m.marker_id === lastMarker.marker_id);
+      return matched ?? lastMarker;
+    }
+    return qualityMarkers.length > 0 ? (qualityMarkers[qualityMarkers.length - 1] ?? null) : null;
+  })();
+
+  const markerBySegId = new Map<string, QualityMarker>();
+  for (const m of qualityMarkers) {
+    if (m.seg_id) markerBySegId.set(m.seg_id, m);
+  }
+
   const lastFinal = segments.findLast((s) => s.is_final && s.text.trim());
   const liveAnnouncement = lastFinal ? `${store.getResolvedSpeaker(lastFinal.speaker_id).name}: ${lastFinal.text}` : '';
   const showRail = railOpen && !focusMode;
   const scale = FONT_STEPS[fontIdx] ?? 1;
-  const healthy = store.transport.kind === 'ws' || store.transport.kind === 'sse';
-  const isError = store.transport.kind === 'not_found' || store.transport.kind === 'error';
+  const isAuthRequired = store.transport.kind === 'auth_required';
+  const isForbidden = store.transport.kind === 'forbidden';
+  const isError = store.transport.kind === 'not_found'
+    || store.transport.kind === 'error'
+    || isAuthRequired
+    || isForbidden;
+  const useAuthenticatedExport = bridge.isDesktopHost;
 
   let exportMdUrl: string | null = null;
-  if (store.transport.kind !== 'not_found') {
+  if (canExport && store.transport.kind !== 'not_found' && !isAuthRequired && !isForbidden) {
     try { exportMdUrl = client.exportUrl('md'); } catch { exportMdUrl = null; }
   }
   const exportFile = `${store.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'session'}.md`;
+
+  const downloadAuthenticatedExport = () => {
+    setActionNotice(null);
+    void client.fetchExportText('md').then(
+      (md) => {
+        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = href;
+        link.download = exportFile;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+      },
+      (err: unknown) => {
+        if (mountedRef.current) setActionNotice(err instanceof Error ? err.message : 'Export failed.');
+      },
+    );
+  };
 
   const retryPlayback = () => {
     player.unlock();
@@ -264,94 +540,225 @@ export function App() {
             <span class={`dot dot-${store.transport.kind}`} aria-hidden="true" />
             <span class="session-id">{store.sessionId}</span>
           </span>
+          {isViewer && <span class="status-badge status-readonly">Read-only</span>}
+          {store.sessionStatus === 'finishing' && <span class="status-badge status-finishing">Finishing…</span>}
+          {store.sessionStatus === 'finished' && <span class="status-badge status-finished">Finished</span>}
+          {latestMarker && !isViewer && (
+            <span
+              class={`status-badge status-marker-${latestMarker.status}`}
+              role="status"
+              title={latestMarker.error
+                ? `${latestMarker.reason}: ${latestMarker.error}`
+                : `${latestMarker.reason} (${latestMarker.status})`}
+            >
+              {formatMarkerLabel(latestMarker)}
+            </span>
+          )}
+          {bridge.isDesktopHost && (
+            <DesktopControls
+              bridge={bridge}
+              client={client}
+              store={store}
+              telemetry={telemetry}
+              openTrigger={desktopOpenTrigger}
+              onTelemetry={setTelemetry}
+              onDialogOpenChange={setDesktopDialogOpen}
+            />
+          )}
         </div>
-        <div class="topbar-group topbar-controls" role="toolbar" aria-label="Controls">
-          <div class="font-group">
-            <button type="button" class="icon-btn" aria-label="Smaller text" title="Smaller text (-)" disabled={fontIdx === 0} onClick={() => stepFont(-1)}>
-              <IconMinus />
-            </button>
-            <span class="tabular font-readout">{Math.round(scale * 100)}%</span>
-            <button type="button" class="icon-btn" aria-label="Larger text" title="Larger text (+)" disabled={fontIdx === FONT_STEPS.length - 1} onClick={() => stepFont(1)}>
-              <IconPlus />
-            </button>
-          </div>
-          <button
-            type="button"
-            class={`btn${webAudio ? ' btn-primary' : ''}`}
-            aria-pressed={webAudio}
-            aria-label={webAudio ? 'Mute Web Audio' : 'Enable Web Audio'}
-            title={webAudio
-              ? 'Web Audio ON — mute if a host loopback sidecar is active'
-              : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
-            onClick={toggleWebAudio}
-          >
-            {webAudio ? <IconVolumeOn /> : <IconVolumeOff />}
-            <span class="btn-label">Web Audio</span>
-          </button>
-          {activeMedia && (
+        <div class="topbar-controls" role="toolbar" aria-label="Controls">
+          <div class="topbar-controls-inner">
+            <div class="font-group">
+              <button type="button" class="icon-btn" aria-label="Smaller text" title="Smaller text (-)" disabled={fontIdx === 0} onClick={() => stepFont(-1)}>
+                <IconMinus />
+              </button>
+              <span class="tabular font-readout">{Math.round(scale * 100)}%</span>
+              <button type="button" class="icon-btn" aria-label="Larger text" title="Larger text (+)" disabled={fontIdx === FONT_STEPS.length - 1} onClick={() => stepFont(1)}>
+                <IconPlus />
+              </button>
+            </div>
+            {canFlagAnomaly && (
+              <button
+                type="button"
+                class="btn"
+                disabled={markingGeneral}
+                aria-label="Mark diagnostic issue"
+                title="Save a diagnostic audio clip for the current moment"
+                onClick={() => flagAnomaly()}
+              >
+                <IconFlag />
+                <span class="btn-label">{markingGeneral ? 'Marking…' : 'Mark issue'}</span>
+              </button>
+            )}
+            {!isViewer && (
+              <button
+                type="button"
+                class={`btn${webAudio ? ' btn-primary' : ''}`}
+                aria-pressed={webAudio}
+                aria-label={webAudio ? 'Mute Web Audio' : 'Enable Web Audio'}
+                title={webAudio
+                  ? 'Web Audio ON — mute if a host loopback sidecar is active'
+                  : 'Web Audio muted (safe default with host loopback sidecar) — click to enable'}
+                onClick={toggleWebAudio}
+              >
+                {webAudio ? <IconVolumeOn /> : <IconVolumeOff />}
+                <span class="btn-label">Web Audio</span>
+              </button>
+            )}
+            {activeMedia && !isViewer && (
+              <button
+                type="button"
+                class="btn btn-stop"
+                aria-label={`Stop ${activeMedia.channel} playback`}
+                title={`Stop ${activeMedia.channel} playback`}
+                onClick={() => stopPlayback(activeMedia.channel)}
+              >
+                <IconStop />
+                <span class="btn-label">Stop</span>
+              </button>
+            )}
             <button
               type="button"
-              class="btn btn-stop"
-              aria-label={`Stop ${activeMedia.channel} playback`}
-              title={`Stop ${activeMedia.channel} playback`}
-              onClick={() => stopPlayback(activeMedia.channel)}
+              class={`btn${focusMode ? ' btn-primary' : ''}`}
+              aria-pressed={focusMode}
+              aria-label="CC Focus Mode"
+              title="CC Focus Mode (F, Esc to exit)"
+              onClick={() => setFocusMode((v) => !v)}
             >
-              <IconStop />
-              <span class="btn-label">Stop</span>
+              <IconFocus />
+              <span class="btn-label">CC Focus</span>
             </button>
-          )}
-          <button
-            type="button"
-            class={`btn${focusMode ? ' btn-primary' : ''}`}
-            aria-pressed={focusMode}
-            aria-label="CC Focus Mode"
-            title="CC Focus Mode (F, Esc to exit)"
-            onClick={() => setFocusMode((v) => !v)}
-          >
-            <IconFocus />
-            <span class="btn-label">CC Focus</span>
-          </button>
-          {exportMdUrl ? (
-            <a
-              class="btn"
-              href={exportMdUrl}
-              download={exportFile}
-              aria-label="Export Markdown"
-              title="Export session as Markdown"
+            {canExport && (
+              exportMdUrl && !useAuthenticatedExport ? (
+                <a
+                  class="btn"
+                  href={exportMdUrl}
+                  download={exportFile}
+                  aria-label="Export Markdown"
+                  title="Export session as Markdown"
+                >
+                  <IconDownload />
+                  <span class="btn-label">Export</span>
+                </a>
+              ) : exportMdUrl ? (
+                <button
+                  type="button"
+                  class="btn"
+                  aria-label="Export Markdown"
+                  title="Export session as Markdown"
+                  onClick={downloadAuthenticatedExport}
+                >
+                  <IconDownload />
+                  <span class="btn-label">Export</span>
+                </button>
+              ) : (
+                <button type="button" class="btn" disabled aria-label="Export Markdown" title="Export unavailable">
+                  <IconDownload />
+                  <span class="btn-label">Export</span>
+                </button>
+              )
+            )}
+            <button type="button" class="icon-btn" aria-label="Toggle companion rail" aria-expanded={showRail} title="Companion Rail (R)" onClick={toggleRail}>
+              <IconPanelRight />
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+              onClick={toggleTheme}
             >
-              <IconDownload />
-              <span class="btn-label">Export</span>
-            </a>
-          ) : (
-            <button type="button" class="btn" disabled aria-label="Export Markdown" title="Export unavailable">
-              <IconDownload />
-              <span class="btn-label">Export</span>
+              {isDark ? <IconSun /> : <IconMoon />}
             </button>
-          )}
-          <button type="button" class="icon-btn" aria-label="Toggle companion rail" aria-expanded={showRail} title="Companion Rail (R)" onClick={toggleRail}>
-            <IconPanelRight />
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-            title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-            onClick={toggleTheme}
-          >
-            {isDark ? <IconSun /> : <IconMoon />}
-          </button>
-          <button type="button" class="btn" aria-label="Help" aria-haspopup="dialog" title="Session help" onClick={() => setHelpOpen(true)}>
-            <IconHelp /><span class="btn-label">Help</span>
-          </button>
+            <button type="button" class="btn" aria-label="Help" aria-haspopup="dialog" title="Session help" onClick={() => setHelpOpen(true)}>
+              <IconHelp /><span class="btn-label">Help</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {!healthy && (
         <div class={`banner${isError ? ' banner-error' : ''}`} role={isError ? 'alert' : 'status'}>
-          <span>{store.transport.detail}</span>
-          <button type="button" class="chip-btn" onClick={() => client.start()}>Reconnect</button>
+          <span class="banner-text">
+            {isAuthRequired && <IconKey class="inline-icon" />}
+            {isForbidden && <IconAlert class="inline-icon" />}
+            <span>{store.transport.detail}</span>
+          </span>
+          <span class="banner-actions">
+            {isAuthRequired && bridge.isDesktopHost ? (
+              <button type="button" class="chip-btn" onClick={() => setDesktopOpenTrigger((n) => n + 1)}>
+                Pair Desktop
+              </button>
+            ) : isAuthRequired ? (
+              <form class="pair-inline" onSubmit={submitBrowserPair}>
+                <input
+                  type="password"
+                  class="pair-inline-input"
+                  autocomplete="off"
+                  value={browserPairCode}
+                  placeholder="Invite code"
+                  aria-label="Invite pairing code"
+                  disabled={browserPairing}
+                  onInput={(e) => setBrowserPairCode(e.currentTarget.value)}
+                />
+                <button type="submit" class="chip-btn" disabled={browserPairing || !browserPairCode.trim()}>
+                  {browserPairing ? 'Pairing…' : 'Pair'}
+                </button>
+              </form>
+            ) : !isForbidden ? (
+              <button type="button" class="chip-btn" onClick={() => client.start()}>Reconnect</button>
+            ) : null}
+          </span>
         </div>
       )}
+      {localAlerts.map((alert) => (
+        <div
+          key={alert.id}
+          class={`banner ${alert.kind === 'error' ? 'banner-error' : 'banner-warn'} banner-fault`}
+          role={alert.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span class="banner-text">
+            <IconAlert class="inline-icon" />
+            <strong>{alert.title}</strong>
+            {alert.detail && <span class="banner-detail">{alert.detail}</span>}
+            <span class="banner-source">{alert.source}</span>
+          </span>
+          <span class="banner-actions">
+            <button
+              type="button"
+              class="chip-btn"
+              aria-label={`Dismiss ${alert.title}`}
+              onClick={() => setDismissedLocalAlerts((prev) => ({ ...prev, [alert.id]: `${alert.kind}:${alert.detail}` }))}
+            >
+              Dismiss
+            </button>
+          </span>
+        </div>
+      ))}
+      {qualityAlerts.map((alert) => (
+        <div
+          key={alert.id}
+          class={`banner ${alert.kind === 'error' ? 'banner-error' : 'banner-warn'} banner-fault`}
+          role={alert.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span class="banner-text">
+            <IconAlert class="inline-icon" />
+            <strong>{alert.title}</strong>
+            {alert.detail && <span class="banner-detail">{alert.detail}</span>}
+            <span class="banner-source">{alert.source}</span>
+          </span>
+          <span class="banner-actions">
+            <button
+              type="button"
+              class="chip-btn"
+              aria-label={`Dismiss ${alert.title}`}
+              onClick={() => setDismissedQualityAlerts((prev) => ({ ...prev, [alert.id]: `${alert.kind}:${alert.detail}` }))}
+            >
+              Dismiss
+            </button>
+          </span>
+        </div>
+      ))}
       {faultAlerts.map((card) => {
         const isFaultErr = card.kind === 'error';
         const summary = card.body.trim().replace(/\s+/g, ' ');
@@ -380,9 +787,17 @@ export function App() {
           </div>
         );
       })}
-      {audioNotice && webAudio && (
+      {actionNotice && (
+        <div class="banner banner-error" role="alert">
+          <span class="banner-text">{actionNotice}</span>
+          <span class="banner-actions">
+            <button type="button" class="chip-btn" onClick={() => setActionNotice(null)}>Dismiss</button>
+          </span>
+        </div>
+      )}
+      {audioNotice && webAudio && !isViewer && (
         <div class={`banner${audioNotice.kind === 'error' ? ' banner-error' : ''}`} role={audioNotice.kind === 'error' ? 'alert' : 'status'}>
-          <span>{audioNotice.text}</span>
+          <span class="banner-text">{audioNotice.text}</span>
           <span class="banner-actions">
             {activeMedia && (
               <button type="button" class="chip-btn" onClick={retryPlayback}>
@@ -403,7 +818,17 @@ export function App() {
           >
             {segments.length === 0 ? (
               <div class="empty-box">
-                <p class="empty-title">{store.transport.kind === 'not_found' ? 'Session unavailable' : 'Listening for captions'}</p>
+                <p class="empty-title">
+                  {isAuthRequired
+                    ? 'Pairing required'
+                    : isForbidden
+                      ? 'Access denied'
+                      : store.transport.kind === 'not_found'
+                        ? 'Session unavailable'
+                        : store.sessionStatus === 'finished'
+                          ? 'Session finished'
+                          : 'Listening for captions'}
+                </p>
                 <p class="muted">Session <code>{store.sessionId}</code> · {store.transport.detail}</p>
               </div>
             ) : (
@@ -412,19 +837,36 @@ export function App() {
                   const spk = store.getResolvedSpeaker(seg.speaker_id);
                   const prev = segments[i - 1];
                   const grouped = Boolean(prev && prev.track === seg.track && store.resolveSpeakerId(prev.speaker_id) === spk.speaker_id);
+                  const segMarker = markerBySegId.get(seg.seg_id);
+                  const isFlagged = flaggedSegs.has(seg.seg_id) || Boolean(segMarker);
+                  const isFlagging = flaggingSegs.has(seg.seg_id);
+                  const hasSegActions = canEditSpeakers || canFlagAnomaly;
+                  const flagTitle = segMarker
+                    ? `Diagnostic marker ${segMarker.status}${segMarker.error ? `: ${segMarker.error}` : ''}`
+                    : isFlagged
+                      ? 'Marked for diagnostics (pending)'
+                      : 'Flag audio or transcription anomaly';
                   return (
                     <article key={seg.seg_id} class={`turn${grouped ? ' turn-cont' : ''}`} style={{ '--spk': spk.color } as Record<string, string>}>
                       {!grouped && (
                         <header class="turn-head">
-                          <button
-                            type="button"
-                            class="speaker-pill"
-                            onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'speaker' })}
-                          >
-                            <span class="spk-dot" aria-hidden="true" />
-                            <span>{spk.name}</span>
-                            {spk.role && <span class="spk-role">{spk.role}</span>}
-                          </button>
+                          {!canEditSpeakers ? (
+                            <span class="speaker-pill speaker-pill-readonly">
+                              <span class="spk-dot" aria-hidden="true" />
+                              <span>{spk.name}</span>
+                              {spk.role && <span class="spk-role">{spk.role}</span>}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              class="speaker-pill"
+                              onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'speaker' })}
+                            >
+                              <span class="spk-dot" aria-hidden="true" />
+                              <span>{spk.name}</span>
+                              {spk.role && <span class="spk-role">{spk.role}</span>}
+                            </button>
+                          )}
                           {seg.track && <span class="track-badge">{seg.track}</span>}
                           <time class="turn-time tabular">{fmtTime(seg.t_session ?? seg.t_start)}</time>
                         </header>
@@ -434,15 +876,33 @@ export function App() {
                           {seg.text}
                           {!seg.is_final && <span class="live-caret" aria-hidden="true" />}
                         </p>
-                        <button
-                          type="button"
-                          class="seg-action"
-                          aria-label={`Reassign speaker for sentence by ${spk.name}`}
-                          title="Reassign speaker for this sentence"
-                          onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'segment' })}
-                        >
-                          <IconUserSwitch class="inline-icon" />
-                        </button>
+                        {hasSegActions && (
+                          <span class="seg-actions">
+                            {canEditSpeakers && (
+                              <button
+                                type="button"
+                                class="seg-action"
+                                aria-label={`Reassign speaker for sentence by ${spk.name}`}
+                                title="Reassign speaker for this sentence"
+                                onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'segment' })}
+                              >
+                                <IconUserSwitch class="inline-icon" />
+                              </button>
+                            )}
+                            {canFlagAnomaly && (
+                              <button
+                                type="button"
+                                class={`seg-action${isFlagged ? ' seg-action-flagged' : ''}`}
+                                disabled={isFlagging}
+                                aria-label={isFlagged ? `Segment by ${spk.name} flagged for diagnostics` : `Flag anomaly for sentence by ${spk.name}`}
+                                title={flagTitle}
+                                onClick={() => flagAnomaly(seg.seg_id)}
+                              >
+                                {isFlagged ? <IconCheck class="inline-icon" /> : <IconFlag class="inline-icon" />}
+                              </button>
+                            )}
+                          </span>
+                        )}
                       </div>
                     </article>
                   );
@@ -459,17 +919,21 @@ export function App() {
           <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
         </main>
         {showRail && (
-          <CompanionRail
-            store={store}
-            client={client}
-            webAudio={webAudio}
-            onStopMedia={stopPlayback}
-          />
+          <>
+            <div class="rail-backdrop" aria-hidden="true" onClick={() => setRailOpen(false)} />
+            <CompanionRail
+              store={store}
+              client={client}
+              webAudio={webAudio}
+              onStopMedia={stopPlayback}
+              onClose={() => setRailOpen(false)}
+            />
+          </>
         )}
       </div>
 
       {helpOpen && <HelpDialog client={client} connected={healthy} onClose={() => setHelpOpen(false)} />}
-      {editingSpeaker && (
+      {editingSpeaker && canEditSpeakers && (
         <SpeakerDialog
           key={`${editingSpeaker.speakerId}:${editingSpeaker.segId ?? ''}:${editingSpeaker.initialFocus ?? ''}`}
           speakerId={editingSpeaker.speakerId}

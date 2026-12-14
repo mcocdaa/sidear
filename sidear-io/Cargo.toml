@@ -5,6 +5,10 @@ edition = "2021"
 description = "Thin native Audio I/O sidecar for Sidear (self-excluded loopback capture, PTT query track, preemptible playback)"
 license = "MIT"
 
+[lib]
+name = "sidear_io"
+path = "src/lib.rs"
+
 [[bin]]
 name = "sidear-io"
 path = "src/main.rs"

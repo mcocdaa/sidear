@@ -124,9 +124,10 @@ interface CompanionRailProps {
   client: SidearClient;
   webAudio: boolean;
   onStopMedia: (channel?: string) => void;
+  onClose?: () => void;
 }
 
-export function CompanionRail({ store, client, webAudio, onStopMedia }: CompanionRailProps) {
+export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }: CompanionRailProps) {
   const [rawNamespaces, setRawNamespaces] = useState<ReadonlySet<string>>(() => new Set());
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -140,11 +141,15 @@ export function CompanionRail({ store, client, webAudio, onStopMedia }: Companio
     return () => { mountedRef.current = false; };
   }, []);
 
-  const unavailable = store.transport.kind === 'not_found';
+  const unavailable = store.transport.kind === 'not_found'
+    || store.transport.kind === 'auth_required'
+    || store.transport.kind === 'forbidden';
+  const canSendInput = store.capabilities.sendInput && !store.isViewer;
+  const canControlMedia = !store.capabilities.readOnly && !store.isViewer;
 
   async function submitQuestion() {
     const text = draft.trim();
-    if (!text || sendingRef.current || unavailable) return;
+    if (!text || sendingRef.current || unavailable || !canSendInput) return;
     sendingRef.current = true;
     setSending(true);
     setAskError(null);
@@ -194,40 +199,50 @@ export function CompanionRail({ store, client, webAudio, onStopMedia }: Companio
 
   return (
     <aside class="rail" aria-label="Companion rail">
-      <div class="rail-ask">
-        <div class="ask-bar">
-          <input
-            type="text"
-            class="ask-input"
-            value={draft}
-            placeholder={unavailable ? 'Session unavailable' : 'Ask AI…'}
-            aria-label="Ask AI"
-            disabled={sending || unavailable}
-            onInput={(e) => {
-              setDraft(e.currentTarget.value);
-              if (askError) setAskError(null);
-            }}
-            onCompositionStart={() => { composingRef.current = true; }}
-            onCompositionEnd={() => { composingRef.current = false; }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !composingRef.current && e.keyCode !== 229) {
-                e.preventDefault();
-                void submitQuestion();
-              }
-            }}
-          />
-          <button
-            type="button"
-            class="btn btn-primary ask-submit"
-            disabled={sending || unavailable || !draft.trim()}
-            title={unavailable ? 'Session not found' : undefined}
-            onClick={() => void submitQuestion()}
-          >
-            {sending ? '…' : 'Ask'}
+      {onClose && (
+        <div class="rail-sheet-head">
+          <h2>Companion</h2>
+          <button type="button" class="icon-btn" aria-label="Close companion rail" title="Close" onClick={onClose}>
+            <IconClose />
           </button>
         </div>
-        {askError && <p class="form-error" role="alert">{askError}</p>}
-      </div>
+      )}
+      {canSendInput && (
+        <div class="rail-ask">
+          <div class="ask-bar">
+            <input
+              type="text"
+              class="ask-input"
+              value={draft}
+              placeholder={unavailable ? 'Session unavailable' : 'Ask AI…'}
+              aria-label="Ask AI"
+              disabled={sending || unavailable}
+              onInput={(e) => {
+                setDraft(e.currentTarget.value);
+                if (askError) setAskError(null);
+              }}
+              onCompositionStart={() => { composingRef.current = true; }}
+              onCompositionEnd={() => { composingRef.current = false; }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !composingRef.current && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void submitQuestion();
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="btn btn-primary ask-submit"
+              disabled={sending || unavailable || !draft.trim()}
+              title={unavailable ? 'Session not found' : undefined}
+              onClick={() => void submitQuestion()}
+            >
+              {sending ? '…' : 'Ask'}
+            </button>
+          </div>
+          {askError && <p class="form-error" role="alert">{askError}</p>}
+        </div>
+      )}
 
       <div class="rail-content">
         {(activeMedia || priorMedia.length > 0) && (
@@ -245,7 +260,7 @@ export function CompanionRail({ store, client, webAudio, onStopMedia }: Companio
                   </span>
                   <span class="card-right">
                     <span class="muted tabular">{fmtClock(activeMedia.ts)}</span>
-                    <button type="button" class="chip-btn" onClick={() => onStopMedia(activeMedia.channel)}>Stop</button>
+                    {canControlMedia && <button type="button" class="chip-btn" onClick={() => onStopMedia(activeMedia.channel)}>Stop</button>}
                   </span>
                 </div>
                 {activeReply && (

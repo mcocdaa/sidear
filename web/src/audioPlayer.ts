@@ -116,7 +116,7 @@ export class WebAudioPlayer {
 
     const ac = new AbortController();
     this.abort = ac;
-    const res = await fetch(url, { signal: ac.signal });
+    const res = await fetch(url, { signal: ac.signal, credentials: 'same-origin' });
     if (gen !== this.gen) throw abortErr();
     if (!res.ok) throw new Error(`Audio stream HTTP ${res.status}`);
 

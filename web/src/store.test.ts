@@ -1,19 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
-import { SidearClient, resolveSinkConfig } from './client.ts';
+import {
+  SidearClient,
+  applyBrowserPairResult,
+  extractHashPairCode,
+  generateSessionId,
+  persistBrowserSessionInUrl,
+  prepareSessionForCapture,
+  redeemBrowserPairCode,
+  resolveSinkConfig,
+  type ClientRequestError,
+  type HistoryLike,
+  type LocationLike,
+  type PrepareSessionError,
+} from './client.ts';
+import {
+  DEFAULT_DESKTOP_CONFIG,
+  createHostBridge,
+  createIdleTelemetry,
+  describeDesktopPairingState,
+  extractLocalCaptureAlerts,
+  isTauriRuntime,
+  perceptualMeterLevel,
+  serverOriginKey,
+  type AudioDevice,
+  type DesktopConfig,
+  type DesktopPairResult,
+  type HostInfo,
+  type ServerCheckResult,
+  type ServerHttpResponse,
+  type TauriEvent,
+  type TauriGlobal,
+  type TelemetrySnapshot,
+} from './hostBridge.ts';
 import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
+  extractQualityAlerts,
   isFaultAlertCard,
+  parseServerCapabilities,
   sanitizeColor,
+  type QualitySnapshot,
   type SessionSnapshot,
   type SidearEvent,
 } from './store.ts';
 
 function ev(seq: number, type: string, payload: Record<string, unknown>, ts = Date.now() / 1000): SidearEvent {
   return { seq, ts, session_id: 'demo', type, source: 'test', payload };
+}
+
+function runningSnapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
+  return {
+    session_id: 'demo',
+    status: 'running',
+    asr_mode: 'deepseek-diarized',
+    last_seq: 0,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [],
+    permissions: { edit_speakers: true, send_input: true, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+    ...overrides,
+  };
 }
 
 function flushMicrotasks(): Promise<void> {
@@ -351,7 +402,7 @@ test('POST updateSpeaker does not advance store.lastSeq so ordered stream events
 
   const store = new SidearStore('demo');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
   t.after(() => client.stop());
@@ -558,6 +609,7 @@ test('updateSpeaker formats FastAPI 422 detail arrays and non-string errors clea
   t.after(() => { globalThis.fetch = origFetch; });
 
   const store = new SidearStore('demo');
+  store.applySnapshot(runningSnapshot({ session_id: 'demo' }));
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
   t.after(() => { client.stop(); store.dispose(); });
 
@@ -845,7 +897,7 @@ test('SidearClient sendUserInput, stopMedia, and mediaUrl hit L0 endpoints witho
 
   const store = new SidearStore('demo/1');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo/1', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
   t.after(() => client.stop());
@@ -1178,7 +1230,7 @@ test('SidearClient.reassignSegmentSpeaker posts speaker_id to /segments/{seg_id}
 
   const store = new SidearStore('demo/1');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo/1', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
   t.after(() => client.stop());
@@ -1230,4 +1282,1630 @@ test('audioPlayer PCM helpers detect MIME, parse sample rate, and decode odd-byt
   assert.equal(be.samples.length, 1);
   assert.equal(be.samples[0], 0.5);
   assert.equal(be.carry, null);
+});
+
+test('createHostBridge browser fallback sets isDesktopHost=false and stays safe without __TAURI__', async () => {
+  assert.equal(isTauriRuntime(null), false);
+  assert.equal(isTauriRuntime({}), false);
+  assert.equal(isTauriRuntime({ core: {} }), false);
+
+  const bridge = createHostBridge(null);
+  assert.equal(bridge.isDesktopHost, false);
+  assert.deepEqual(await bridge.getHostInfo(), { platform: 'web', version: '0.0.0', supports_capture: false });
+  assert.deepEqual(await bridge.listAudioDevices(), []);
+  assert.deepEqual(await bridge.loadConfig(), DEFAULT_DESKTOP_CONFIG);
+  assert.equal((await bridge.getCaptureStatus()).running, false);
+  assert.equal((await bridge.stopCapture()).running, false);
+
+  const check = await bridge.checkServer('http://127.0.0.1:8765');
+  assert.equal(check.ok, false);
+  assert.deepEqual(check.sessions, []);
+
+  await assert.rejects(() => bridge.saveConfig(DEFAULT_DESKTOP_CONFIG), /unavailable in browser mode/);
+  await assert.rejects(() => bridge.startCapture(DEFAULT_DESKTOP_CONFIG), /unavailable in browser mode/);
+
+  const unsub = bridge.subscribeTelemetry(() => {
+    throw new Error('should never fire in browser mode');
+  });
+  assert.doesNotThrow(() => unsub());
+});
+
+test('createHostBridge wires frozen Tauri IPC invoke commands and telemetry/status listeners', async (t) => {
+  const invoked: { cmd: string; args?: Record<string, unknown> }[] = [];
+  const handlers = new Map<string, (ev: TauriEvent<TelemetrySnapshot>) => void>();
+  const unlistened: string[] = [];
+
+  const mockDevices: AudioDevice[] = [
+    { id: 'loop-1', name: 'Speakers (Loopback)', kind: 'loopback', is_default: true },
+    { id: 'mic-1', name: 'USB Mic', kind: 'mic', is_default: true },
+  ];
+  const mockHost: HostInfo = { platform: 'windows', version: '0.3.1-rc.1', supports_capture: true };
+  const mockConfig: DesktopConfig = {
+    ...DEFAULT_DESKTOP_CONFIG,
+    server_url: 'http://192.168.1.20:8765',
+    session_id: 'interview-1',
+    has_auth_token: true,
+    paired_server_url: 'http://192.168.1.20:8765',
+  };
+  assert.equal('auth_token' in DEFAULT_DESKTOP_CONFIG, false);
+  assert.equal(DEFAULT_DESKTOP_CONFIG.has_auth_token, false);
+  assert.equal(DEFAULT_DESKTOP_CONFIG.paired_server_url, null);
+  assert.equal('auth_token' in mockConfig, false);
+  const mockCheck: ServerCheckResult = { ok: true, version: '0.3.1-rc.1', sessions: ['default', 'interview-1'], error: null };
+  const mockRunning: TelemetrySnapshot = {
+    running: true,
+    server_url: 'http://192.168.1.20:8765',
+    session_id: 'interview-1',
+    aec_active: true,
+    sys: { enabled: true, state: 'healthy', rms: 0.16, peak: 0.4, active: true, error: null },
+    mic: { enabled: true, state: 'healthy', rms: 0.04, peak: 0.1, active: true, error: null },
+    error: null,
+  };
+  const mockStopped = createIdleTelemetry('http://192.168.1.20:8765', 'interview-1');
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        invoked.push(args ? { cmd, args } : { cmd });
+        switch (cmd) {
+          case 'get_host_info': return mockHost as T;
+          case 'list_audio_devices': return mockDevices as T;
+          case 'load_client_config': return mockConfig as T;
+          case 'save_client_config': return (args?.['config'] ?? mockConfig) as T;
+          case 'check_server': return mockCheck as T;
+          case 'start_capture': return mockRunning as T;
+          case 'stop_capture': return mockStopped as T;
+          case 'get_capture_status': return mockRunning as T;
+          default: throw new Error(`Unexpected command: ${cmd}`);
+        }
+      },
+    },
+    event: {
+      listen: async <T = unknown>(eventName: string, cb: (ev: TauriEvent<T>) => void) => {
+        handlers.set(eventName, cb as (ev: TauriEvent<TelemetrySnapshot>) => void);
+        return () => {
+          unlistened.push(eventName);
+          handlers.delete(eventName);
+        };
+      },
+    },
+  };
+
+  assert.equal(isTauriRuntime(mockTauri), true);
+  const bridge = createHostBridge(mockTauri);
+  assert.equal(bridge.isDesktopHost, true);
+
+  assert.deepEqual(await bridge.getHostInfo(), mockHost);
+  assert.deepEqual(await bridge.listAudioDevices(), mockDevices);
+  assert.deepEqual(await bridge.loadConfig(), mockConfig);
+  assert.deepEqual(await bridge.saveConfig(mockConfig), mockConfig);
+  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765'), mockCheck);
+  assert.deepEqual(await bridge.startCapture(mockConfig), mockRunning);
+  assert.deepEqual(await bridge.getCaptureStatus(), mockRunning);
+  assert.deepEqual(await bridge.stopCapture(), mockStopped);
+
+  assert.deepEqual(invoked, [
+    { cmd: 'get_host_info' },
+    { cmd: 'list_audio_devices' },
+    { cmd: 'load_client_config' },
+    { cmd: 'save_client_config', args: { config: mockConfig } },
+    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765' } },
+    { cmd: 'start_capture', args: { config: mockConfig } },
+    { cmd: 'get_capture_status' },
+    { cmd: 'stop_capture' },
+  ]);
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
+
+  const received: TelemetrySnapshot[] = [];
+  const unsub = bridge.subscribeTelemetry((snap) => received.push(snap));
+  t.after(() => unsub());
+  await flushMicrotasks();
+
+  assert.deepEqual([...handlers.keys()].sort(), ['sidear://status', 'sidear://telemetry']);
+  handlers.get('sidear://telemetry')?.({ payload: mockRunning });
+  handlers.get('sidear://status')?.({ payload: mockStopped });
+  assert.equal(received.length, 2);
+  assert.equal(received[0]?.running, true);
+  assert.equal(received[1]?.running, false);
+
+  unsub();
+  assert.deepEqual([...unlistened].sort(), ['sidear://status', 'sidear://telemetry']);
+  assert.equal(handlers.size, 0);
+
+  // Calling cleanup before listen() resolves still runs unlisten when the promise resolves
+  let resolveDelayed!: (fn: () => void) => void;
+  let delayedCleaned = 0;
+  const raceBridge = createHostBridge({
+    core: { invoke: async () => undefined as never },
+    event: {
+      listen: () => new Promise((resolve) => {
+        resolveDelayed = resolve;
+      }),
+    },
+  });
+  const unsubEarly = raceBridge.subscribeTelemetry(() => undefined);
+  unsubEarly();
+  resolveDelayed(() => { delayedCleaned += 1; });
+  await flushMicrotasks();
+  assert.equal(delayedCleaned, 1);
+});
+
+test('extractLocalCaptureAlerts surfaces local capture faults and perceptualMeterLevel clamps safely', () => {
+  assert.deepEqual(extractLocalCaptureAlerts(null), []);
+  assert.deepEqual(extractLocalCaptureAlerts(createIdleTelemetry()), []);
+
+  const faultSnap: TelemetrySnapshot = {
+    running: true,
+    server_url: 'http://127.0.0.1:8765',
+    session_id: 'demo',
+    aec_active: false,
+    sys: { enabled: true, state: 'failed', rms: 0, peak: 0, active: false, error: 'WASAPI device invalidated' },
+    mic: { enabled: true, state: 'reopening', rms: 0, peak: 0, active: false, error: 'Reopening mic' },
+    error: 'Server WS upload timed out',
+  };
+  const alerts = extractLocalCaptureAlerts(faultSnap);
+  assert.deepEqual(
+    alerts.map((a) => [a.id, a.kind, a.detail, a.source]),
+    [
+      ['local-capture-error', 'error', 'Server WS upload timed out', 'desktop-host'],
+      ['local-capture-sys', 'error', 'WASAPI device invalidated', 'desktop-host'],
+      ['local-capture-mic-reopening', 'warning', 'Reopening mic', 'desktop-host'],
+    ],
+  );
+
+  assert.equal(perceptualMeterLevel(0), 0);
+  assert.equal(perceptualMeterLevel(-0.5), 0);
+  assert.equal(perceptualMeterLevel(Number.NaN), 0);
+  assert.equal(perceptualMeterLevel(0.25), 0.5);
+  assert.equal(perceptualMeterLevel(2.5), 1);
+
+  // Origin normalization and pairing status matching (default ports, case-insensitivity, mismatches)
+  assert.equal(serverOriginKey('HTTP://127.0.0.1:80/api'), 'http://127.0.0.1');
+  assert.equal(serverOriginKey('https://Sidear.Example:443/live'), 'https://sidear.example');
+  assert.equal(serverOriginKey('ws://127.0.0.1:8765'), null);
+  assert.equal(serverOriginKey(''), null);
+
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:8765', false, 'http://127.0.0.1:8765'),
+    { status: 'unpaired' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1/', true, 'http://127.0.0.1:80'),
+    { status: 'paired_match', pairedServerUrl: 'http://127.0.0.1:80' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('https://SIDEAR.EXAMPLE/sub', true, 'https://sidear.example:443'),
+    { status: 'paired_match', pairedServerUrl: 'https://sidear.example:443' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:9000', true, 'http://127.0.0.1:8765'),
+    { status: 'paired_mismatch', pairedServerUrl: 'http://127.0.0.1:8765', targetOrigin: 'http://127.0.0.1:9000' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:8765', true, null),
+    { status: 'paired_unbound', pairedServerUrl: null },
+  );
+});
+
+test('SidearClient.reconfigure switches server/session, resets store, and uses cookie credentials without raw auth tokens', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  const fetched: { url: string; method: string; auth: string | null; credentials?: RequestCredentials; body?: unknown }[] = [];
+  const wsLog: { url: string; closed: boolean }[] = [];
+
+  globalThis.WebSocket = class FakeWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    private entry: { url: string; closed: boolean };
+    constructor(url: string) {
+      this.entry = { url, closed: false };
+      wsLog.push(this.entry);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() {
+      this.entry.closed = true;
+    }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    fetched.push({
+      url,
+      method: init?.method ?? 'GET',
+      auth: headers.get('Authorization'),
+      credentials: init?.credentials,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    if (url.endsWith('/api/sessions/s1/snapshot')) {
+      const snap: SessionSnapshot = {
+        session_id: 's1',
+        last_seq: 7,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Alice', color: '#10b981' } },
+        segments: [{ seg_id: 'old_seg', track: 'mic', speaker_id: 'mic:spk_1', text: 'Old session text', t_start: 0, t_end: 1, is_final: true }],
+        states: { summary: { topic: 'Old' } },
+        cards: [{ card_id: 'c1', plugin: 'notes', kind: 'info', title: 'Old card', body: 'hi', ts: Date.now() / 1000 }],
+        capabilities: { diagnostics: true },
+        permissions: { edit_speakers: false, send_input: true, flag_anomaly: true },
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions/s2/snapshot')) {
+      const snap = runningSnapshot({
+        session_id: 's2',
+        last_seq: 2,
+        segments: [{ seg_id: 'new_seg', track: 'sys', speaker_id: 'sys:spk_1', text: 'New session text', t_start: 0, t_end: 1, is_final: true }],
+      });
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    if (url.endsWith('/api/health')) {
+      return new Response(JSON.stringify({ status: 'ok', version: '0.3.1-rc.1' }), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions') && (init?.method ?? 'GET') === 'GET') {
+      return new Response(JSON.stringify({ sessions: ['default', 's2'] }), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions') && init?.method === 'POST') {
+      const body = init.body ? (JSON.parse(String(init.body)) as { session_id?: string }) : {};
+      if (!body.session_id) {
+        return new Response(JSON.stringify({ detail: 'session_id is required' }), { status: 422 });
+      }
+      if (body.session_id === 'exists') {
+        return new Response(JSON.stringify({ detail: 'Session already exists: exists' }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ session_id: body.session_id }), { status: 201 });
+    }
+    if (url.endsWith('/api/sessions/s2') && init?.method === 'DELETE') {
+      return new Response(JSON.stringify({ ok: true, session_id: 's2' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('s1');
+  const client = new SidearClient({ apiBase: 'http://server-a:8765', sessionId: 's1' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.sessionId, 's1');
+  assert.equal(store.segments[0]?.seg_id, 'old_seg');
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: true, flagAnomaly: true, readOnly: false });
+  assert.equal(wsLog[0]?.url, 'ws://server-a:8765/ws/sessions/s1/events?since_seq=7');
+  assert.equal(fetched[0]?.auth, null);
+  assert.equal(fetched[0]?.credentials, 'same-origin');
+
+  // Switch server + session cleanly at runtime
+  client.reconfigure({ apiBase: 'http://server-b:8765/', sessionId: 's2' });
+  // Immediately after reconfigure (before fetch resolves), old WS is closed and old session state is cleared
+  assert.equal(wsLog[0]?.closed, true);
+  assert.equal(store.sessionId, 's2');
+  assert.equal(store.segments.length, 0);
+  assert.equal(store.cards.length, 0);
+  assert.equal(store.lastSeq, 0);
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
+
+  await flushMicrotasks();
+  assert.equal(store.segments[0]?.seg_id, 'new_seg');
+  assert.deepEqual(store.capabilities, { editSpeakers: true, sendInput: true, flagAnomaly: false, readOnly: false });
+  assert.equal(wsLog[1]?.url, 'ws://server-b:8765/ws/sessions/s2/events?since_seq=2');
+  assert.equal(fetched[1]?.url, 'http://server-b:8765/api/sessions/s2/snapshot');
+  assert.equal(fetched[1]?.auth, null);
+
+  // Session management helpers require explicit sessionId and propagate HTTP status without browser Bearer headers
+  assert.deepEqual(await client.checkHealth(), { status: 'ok', version: '0.3.1-rc.1' });
+  assert.deepEqual(await client.listSessions(), ['default', 's2']);
+  assert.deepEqual(await client.createSession('interview-9'), { session_id: 'interview-9' });
+  const fetchedBeforeBlank = fetched.length;
+  await assert.rejects(() => client.createSession('   '), /Session ID is required/);
+  assert.equal(fetched.length, fetchedBeforeBlank);
+  await assert.rejects(
+    () => client.createSession('exists'),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.equal((err as ClientRequestError).status, 409);
+      return true;
+    },
+  );
+  assert.deepEqual(await client.deleteSession('s2'), { ok: true, session_id: 's2' });
+
+  for (const call of fetched) {
+    assert.equal(call.auth, null);
+    assert.equal(call.credentials, 'same-origin');
+  }
+});
+
+test('ServerCapabilities requires explicit permissions (default-deny) and always posts to canonical /markers', async (t) => {
+  // Missing snapshot / missing permissions default-deny rather than optimistically assuming writable
+  assert.deepEqual(parseServerCapabilities(null), {
+    editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true,
+  });
+  assert.deepEqual(parseServerCapabilities({}), {
+    editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true,
+  });
+  assert.deepEqual(
+    parseServerCapabilities({ capabilities: { diagnostics: true } }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: true, send_input: false, flag_anomaly: false },
+    }),
+    { editSpeakers: true, sendInput: false, flagAnomaly: false, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: false, send_input: true, flag_anomaly: false },
+    }),
+    { editSpeakers: false, sendInput: true, flagAnomaly: false, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: false, send_input: false, flag_anomaly: true },
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: true, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: false },
+      permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
+  );
+  // viewer_role=viewer forces all three permissions false and readOnly true even if snapshot claims otherwise
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: true, send_input: true, flag_anomaly: true },
+      viewer_role: 'viewer',
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
+  );
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('demo');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // Default before snapshot arrives: all permissions denied -> rejects with ZERO fetch calls
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Early' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.sendUserInput('early ask'), /sending input is disabled/);
+  await assert.rejects(() => client.flagSegmentAnomaly('seg_1', 'overlap'), /not enabled/);
+  assert.equal(calls.length, 0);
+
+  // Independent gating #1: send_input: false blocks Ask AI while edit_speakers: true still works
+  store.applySnapshot(runningSnapshot({
+    session_id: 'demo',
+    last_seq: 1,
+    permissions: { edit_speakers: true, send_input: false, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+  }));
+  await assert.rejects(() => client.sendUserInput('blocked ask'), /sending input is disabled/);
+  await assert.rejects(() => client.flagSegmentAnomaly('seg_1'), /not enabled/);
+  assert.equal(calls.length, 0);
+  await client.updateSpeaker('mic:spk_1', { name: 'Alice' });
+  await client.reassignSegmentSpeaker('seg_1', 'mic:spk_1');
+  assert.deepEqual(calls.map((c) => c.url), [
+    'http://127.0.0.1:8765/api/sessions/demo/speakers/mic%3Aspk_1',
+    'http://127.0.0.1:8765/api/sessions/demo/segments/seg_1/speaker',
+  ]);
+
+  // Independent gating #2: edit_speakers: false blocks speaker edits while send_input: true still works
+  store.applySnapshot(runningSnapshot({
+    session_id: 'demo',
+    last_seq: 2,
+    permissions: { edit_speakers: false, send_input: true, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+  }));
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Bob' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.reassignSegmentSpeaker('seg_1', 'mic:spk_2'), /speaker editing is disabled/);
+  assert.equal(calls.length, 2);
+  await client.sendUserInput('allowed ask');
+  assert.equal(calls[2]?.url, 'http://127.0.0.1:8765/api/sessions/demo/inputs');
+
+  // Independent gating #3: flag_anomaly: true posts strictly to canonical /markers
+  store.applySnapshot(runningSnapshot({
+    session_id: 'demo',
+    last_seq: 3,
+    permissions: { edit_speakers: false, send_input: false, flag_anomaly: true },
+    capabilities: { diagnostics: true },
+  }));
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: true, readOnly: false });
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'No' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.sendUserInput('no ask'), /sending input is disabled/);
+  await client.flagSegmentAnomaly('  seg_1  ', '  speaker drift  ');
+  assert.deepEqual(calls[3], {
+    url: 'http://127.0.0.1:8765/api/sessions/demo/markers',
+    method: 'POST',
+    body: { seg_id: 'seg_1', note: 'speaker drift' },
+  });
+
+  await assert.rejects(() => client.flagSegmentAnomaly('   '), /Segment ID is required/);
+});
+
+test('extractHashPairCode parses #pair fragment, strips history immediately, and pairBrowser uses same-origin cookie', async (t) => {
+  const replaced: string[] = [];
+  const fakeHistory = {
+    replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+      replaced.push(String(url ?? ''));
+    },
+  };
+
+  assert.equal(
+    extractHashPairCode({ hash: '#pair=invite_code_123', pathname: '/live', search: '?v=1' }, fakeHistory),
+    'invite_code_123',
+  );
+  assert.deepEqual(replaced, ['/live?v=1']);
+
+  assert.equal(
+    extractHashPairCode({ hash: '#foo=bar&pair=second_code_456&baz=1', pathname: '/', search: '' }, fakeHistory),
+    'second_code_456',
+  );
+  assert.deepEqual(replaced, ['/live?v=1', '/']);
+
+  // Non-pair or blank fragments return null without touching history
+  assert.equal(extractHashPairCode({ hash: '#other=1', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(extractHashPairCode({ hash: '#pair=%20%20', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(extractHashPairCode({ hash: '', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(replaced.length, 2);
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; credentials?: RequestCredentials; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      credentials: init?.credentials,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(
+      JSON.stringify({ role: 'viewer', session_id: 'call-paired', device_id: 'dev_9', token: 'secret-never-exposed' }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const store = new SidearStore('default');
+  const client = new SidearClient({ apiBase: '', sessionId: 'default' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  const paired = await client.pairBrowser('  invite_code_123  ');
+  assert.deepEqual(paired, { role: 'viewer', session_id: 'call-paired', device_id: 'dev_9' });
+  assert.equal('token' in paired, false);
+  assert.deepEqual(calls, [
+    {
+      url: '/api/pair',
+      method: 'POST',
+      credentials: 'same-origin',
+      body: { code: 'invite_code_123' },
+    },
+  ]);
+});
+
+test('Desktop SidearClient routes HTTP via serverRequest and live stream via native events with zero browser sockets', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  });
+
+  // Traps: Desktop mode must NEVER touch browser fetch, WebSocket, or EventSource
+  globalThis.fetch = (() => { throw new Error('Browser fetch must not be called in desktop host mode'); }) as typeof fetch;
+  globalThis.WebSocket = class ForbiddenWs {
+    constructor() { throw new Error('Browser WebSocket must not be called in desktop host mode'); }
+  } as unknown as typeof WebSocket;
+  globalThis.EventSource = class ForbiddenEs {
+    constructor() { throw new Error('Browser EventSource must not be called in desktop host mode'); }
+  } as unknown as typeof EventSource;
+
+  const invoked: { cmd: string; args?: Record<string, unknown> }[] = [];
+  const listeners = new Map<string, (ev: TauriEvent<unknown>) => void>();
+  const unlistened: string[] = [];
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        invoked.push(args ? { cmd, args } : { cmd });
+        if (cmd === 'server_request') {
+          const path = String(args?.['path'] ?? '');
+          const method = String(args?.['method'] ?? 'GET');
+          if (path === '/api/capabilities') {
+            return { status: 200, ok: true, body: { pairing: true, diagnostics: true }, text: '{"pairing":true,"diagnostics":true}' } as ServerHttpResponse as T;
+          }
+          if (path === '/api/sessions/call-desk/invites' && method === 'POST') {
+            return { status: 200, ok: true, body: { code: 'mob_code_1', expires_in: 120 }, text: '{"code":"mob_code_1","expires_in":120}' } as ServerHttpResponse as T;
+          }
+          if (path === '/api/sessions/call-desk/export?format=md') {
+            return { status: 200, ok: true, body: undefined, text: '# Transcript\nHello' } as ServerHttpResponse as T;
+          }
+          return { status: 200, ok: true, body: { ok: true }, text: '{"ok":true}' } as ServerHttpResponse as T;
+        }
+        if (cmd === 'pair_desktop') {
+          return { role: 'desktop', session_id: null, device_id: 'desk-1', paired: true } as DesktopPairResult as T;
+        }
+        if (cmd === 'subscribe_session_events' || cmd === 'unsubscribe_session_events' || cmd === 'clear_desktop_auth') {
+          return undefined as T;
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    },
+    event: {
+      listen: async <T = unknown>(eventName: string, cb: (ev: TauriEvent<T>) => void) => {
+        listeners.set(eventName, cb as (ev: TauriEvent<unknown>) => void);
+        return () => {
+          unlistened.push(eventName);
+          listeners.delete(eventName);
+        };
+      },
+    },
+  };
+
+  const bridge = createHostBridge(mockTauri);
+  assert.equal(bridge.isDesktopHost, true);
+
+  const pairRes = await bridge.pairDesktop({ serverUrl: 'https://sidear.example', code: '  one-time-code  ' });
+  assert.deepEqual(pairRes, { role: 'desktop', session_id: null, device_id: 'desk-1', paired: true });
+  await bridge.clearDesktopAuth();
+
+  const store = new SidearStore('call-desk');
+  const client = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 'call-desk' }, store, bridge);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.deepEqual([...listeners.keys()].sort(), [
+    'sidear://session-event',
+    'sidear://session-snapshot',
+    'sidear://session-transport',
+  ]);
+
+  const subCall = invoked.find((c) => c.cmd === 'subscribe_session_events');
+  assert.deepEqual(subCall, {
+    cmd: 'subscribe_session_events',
+    args: { serverUrl: 'https://sidear.example', sessionId: 'call-desk' },
+  });
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
+
+  // Deliver native snapshot, live event, and Rust RawEventMsg transport status
+  listeners.get('sidear://session-snapshot')?.({
+    payload: {
+      session_id: 'call-desk',
+      status: 'running',
+      asr_mode: 'deepseek-diarized',
+      last_seq: 4,
+      speakers: {},
+      segments: [{ seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Native start', t_start: 0, t_end: 1, is_final: true }],
+      states: {},
+      cards: [],
+    },
+  });
+  listeners.get('sidear://session-transport')?.({
+    payload: { status: 'ws', detail: 'Live via native WebSocket' },
+  });
+  listeners.get('sidear://session-event')?.({
+    payload: ev(5, 'transcript.final', { seg_id: 's2', track: 'sys', speaker_id: 'sys:spk_1', text: 'Native event', t_start: 1, t_end: 2 }),
+  });
+
+  assert.equal(store.sessionStatus, 'running');
+  assert.equal(store.asrMode, 'deepseek-diarized');
+  assert.equal(store.transport.kind, 'ws');
+  assert.equal(store.segments.length, 2);
+  assert.equal(store.segments[1]?.text, 'Native event');
+
+  // HTTP helpers route exclusively through server_request
+  assert.deepEqual(await client.checkCapabilities(), { pairing: true, diagnostics: true });
+  assert.deepEqual(await client.createSessionInvite(), { code: 'mob_code_1', expires_in: 120 });
+  assert.equal(await client.fetchExportText('md'), '# Transcript\nHello');
+
+  // Auth transport states propagate cleanly from native host
+  listeners.get('sidear://session-transport')?.({ payload: { kind: 'auth_required', detail: 'HTTP 401' } });
+  assert.equal(store.transport.kind, 'auth_required');
+
+  client.stop();
+  assert.deepEqual([...unlistened].sort(), [
+    'sidear://session-event',
+    'sidear://session-snapshot',
+    'sidear://session-transport',
+  ]);
+  await flushMicrotasks();
+  assert.ok(invoked.some((c) => c.cmd === 'unsubscribe_session_events'));
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
+});
+
+test('Desktop SidearClient serializes native subscribe/unsubscribe queue and never races reconfigure or start/stop', async (t) => {
+  type Deferred = { cmd: string; sessionId?: string; resolve: () => void };
+  const log: string[] = [];
+  const pending: Deferred[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let unlistenCount = 0;
+  let holdListen: ((unlisten: () => void) => void) | null = null;
+  let delayNextListen = false;
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        const sid = typeof args?.['sessionId'] === 'string' ? args['sessionId'] : undefined;
+        inFlight += 1;
+        if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+        log.push(`start:${cmd}${sid ? `:${sid}` : ''}`);
+        return new Promise<T>((resolve) => {
+          pending.push({
+            cmd,
+            sessionId: sid,
+            resolve: () => {
+              inFlight -= 1;
+              log.push(`end:${cmd}${sid ? `:${sid}` : ''}`);
+              resolve(undefined as T);
+            },
+          });
+        });
+      },
+    },
+    event: {
+      listen: async () => {
+        if (delayNextListen) {
+          delayNextListen = false;
+          return new Promise<() => void>((resolve) => {
+            holdListen = resolve;
+          });
+        }
+        return () => { unlistenCount += 1; };
+      },
+    },
+  };
+
+  const bridge = createHostBridge(mockTauri);
+  const store = new SidearStore('s1');
+  const client = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 's1' }, store, bridge);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // 1. start(s1) in flight -> rapid reconfigure(s2) -> reconfigure(s3):
+  //    ZERO unsubscribe_session_events calls, strictly serialized, stale s2 skipped!
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+  assert.equal(pending[0]?.sessionId, 's1');
+
+  client.reconfigure({ sessionId: 's2' });
+  client.reconfigure({ sessionId: 's3' });
+  await flushMicrotasks();
+  // While s1 is still pending, neither s2 nor s3 nor any unsubscribe has started
+  assert.equal(pending.length, 1);
+  assert.equal(maxConcurrent, 1);
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+  assert.equal(pending[0]?.sessionId, 's3');
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.deepEqual(log, [
+    'start:subscribe_session_events:s1',
+    'end:subscribe_session_events:s1',
+    'start:subscribe_session_events:s3',
+    'end:subscribe_session_events:s3',
+  ]);
+  assert.equal(maxConcurrent, 1);
+
+  // 2. start(s3) in flight -> stop() -> start() immediately:
+  //    stale stop() unsubscribe is skipped so it NEVER kills the newer subscription!
+  log.length = 0;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+
+  client.stop();
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(log.some((e) => e.includes('unsubscribe_session_events')), false);
+  assert.equal(maxConcurrent, 1);
+
+  // 3. Actual teardown stop() while subscribe is in flight waits for subscribe to finish, then unsubscribes in order
+  log.length = 0;
+  client.reconfigure({ sessionId: 's4' });
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.sessionId, 's4');
+
+  client.stop();
+  await flushMicrotasks();
+  // Still serialized: unsubscribe has NOT overlapped with s4 subscribe
+  assert.equal(pending.length, 1);
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'unsubscribe_session_events');
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.deepEqual(log, [
+    'start:subscribe_session_events:s4',
+    'end:subscribe_session_events:s4',
+    'start:unsubscribe_session_events',
+    'end:unsubscribe_session_events',
+  ]);
+  assert.equal(maxConcurrent, 1);
+
+  // 4. stop() while subscribeNativeSession is still pending cleans up unlisten without calling subscribe_session_events
+  log.length = 0;
+  delayNextListen = true;
+  const unlistenBefore = unlistenCount;
+  client.start();
+  await flushMicrotasks();
+  assert.ok(holdListen);
+  client.stop();
+  let delayedCleaned = 0;
+  (holdListen as (fn: () => void) => void)(() => { delayedCleaned += 1; });
+  await flushMicrotasks();
+  assert.equal(delayedCleaned, 1);
+  assert.equal(log.length, 0);
+  assert.ok(unlistenCount >= unlistenBefore);
+});
+
+test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, never auto-adopt 409, and strict running snapshot checks', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  assert.match(generateSessionId(), /^call-[0-9a-f-]+$/i);
+
+  const requests: { method: string; url: string; body?: unknown }[] = [];
+  let transientFailuresLeft = 1;
+  const snapshots = new Map<string, SessionSnapshot>([
+    ['call-conflict', { session_id: 'call-conflict', status: 'finished', asr_mode: 'deepseek-diarized', last_seq: 9, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-dead-asr', { session_id: 'call-dead-asr', status: 'running', asr_mode: 'none', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-missing-asr', { session_id: 'call-missing-asr', status: 'running', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-finishing', { session_id: 'call-finishing', status: 'finishing', asr_mode: 'deepseek', last_seq: 3, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-no-status', { session_id: 'call-no-status', asr_mode: 'deepseek', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-ok-1', runningSnapshot({ session_id: 'call-ok-1' })],
+    ['call-ok-2', runningSnapshot({ session_id: 'call-ok-2' })],
+    ['call-diag-1', runningSnapshot({ session_id: 'call-diag-1', permissions: { edit_speakers: true, send_input: true, flag_anomaly: true }, capabilities: { diagnostics: true } })],
+  ]);
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ method, url, body });
+
+    if (url.endsWith('/api/sessions') && method === 'POST') {
+      const sid = String((body as { session_id?: string }).session_id ?? '');
+      if (sid === 'call-conflict') {
+        return new Response(JSON.stringify({ detail: 'Session already exists' }), { status: 409 });
+      }
+      if (sid === 'call-ok-1' && transientFailuresLeft > 0) {
+        transientFailuresLeft -= 1;
+        return new Response(JSON.stringify({ detail: 'Temporary init failure' }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ session_id: sid }), { status: 201 });
+    }
+    const snapMatch = /\/api\/sessions\/([^/]+)\/snapshot$/.exec(url);
+    if (snapMatch) {
+      const sid = decodeURIComponent(snapMatch[1] ?? '');
+      const snap = snapshots.get(sid);
+      if (snap) return new Response(JSON.stringify(snap), { status: 200 });
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ detail: 'Unhandled' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('default');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'default' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // 1. Transient 503 returns retrySessionId so retry reuses the exact same generated UUID with diagnostics: false default
+  let retryId: string | null | undefined;
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-ok-1' }),
+    (err: unknown) => {
+      retryId = (err as PrepareSessionError).retrySessionId;
+      return err instanceof Error && /Temporary init failure/.test(err.message);
+    },
+  );
+  assert.equal(retryId, 'call-ok-1');
+
+  const okRes = await prepareSessionForCapture(client, {
+    pendingSessionId: retryId,
+    generateId: () => 'call-should-not-be-used',
+  });
+  assert.equal(okRes.sessionId, 'call-ok-1');
+  assert.equal(okRes.created, true);
+  assert.deepEqual(requests[0]?.body, { session_id: 'call-ok-1', diagnostics: false });
+  assert.deepEqual(requests[1]?.body, { session_id: 'call-ok-1', diagnostics: false });
+
+  // Consecutive Start (e.g. after Tray Stop or UI Stop) always generates a fresh UUID with no stale session state
+  const secondRes = await prepareSessionForCapture(client, { generateId: () => 'call-ok-2' });
+  assert.equal(secondRes.sessionId, 'call-ok-2');
+  assert.equal(secondRes.created, true);
+
+  // 2. Explicit diagnostics: true opt-in sends diagnostics: true
+  const diagRes = await prepareSessionForCapture(client, {
+    diagnostics: true,
+    generateId: () => 'call-diag-1',
+  });
+  assert.equal(diagRes.sessionId, 'call-diag-1');
+  const diagPost = requests.find((r) => r.method === 'POST' && (r.body as { session_id?: string })?.session_id === 'call-diag-1');
+  assert.deepEqual(diagPost?.body, { session_id: 'call-diag-1', diagnostics: true });
+
+  // 3. HTTP 409 NEVER auto-adopts; fetches snapshot and reports status + asr_mode
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-conflict' }),
+    (err: unknown) => {
+      const prep = err as PrepareSessionError;
+      assert.equal(prep.status, 409);
+      assert.equal(prep.retrySessionId, null);
+      assert.equal(prep.conflictSnapshot?.status, 'finished');
+      assert.match(prep.message, /already exists.*status: finished.*ASR: deepseek-diarized/);
+      return true;
+    },
+  );
+
+  // 4. Aborts capture when snapshot status is not explicitly 'running' (including finishing or missing status)
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-finishing' }),
+    /is finishing \(must be running\)/,
+  );
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-no-status' }),
+    /is unknown \(must be running\)/,
+  );
+
+  // 5. Aborts capture when snapshot asr_mode is 'none' or missing
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-dead-asr' }),
+    /no ASR engine active \(asr_mode=none\)/,
+  );
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-missing-asr' }),
+    /no ASR engine active \(asr_mode=missing\)/,
+  );
+});
+
+test('Browser WS close (1000) and SSE EOF fetch /snapshot once and stop cleanly when status=finished without retry loops', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  });
+
+  // 1. WebSocket normal close (code 1000) after session finishes -> fetches /snapshot once, applies final state, stops reconnecting
+  let wsFetchCount = 0;
+  let wsStatus: 'running' | 'finished' = 'running';
+  const wsSockets: Array<{ onopen?: () => void; onclose?: (e: CloseEvent) => void; close(): void }> = [];
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      wsSockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async () => {
+    wsFetchCount += 1;
+    const snap: SessionSnapshot = wsStatus === 'finished'
+      ? {
+          session_id: 'call-fin-ws',
+          status: 'finished',
+          asr_mode: 'deepseek-diarized',
+          last_seq: 9,
+          speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Host', color: '#3b82f6' } },
+          segments: [{ seg_id: 's_end', track: 'mic', speaker_id: 'mic:spk_1', text: 'Goodbye', t_start: 5, t_end: 6, is_final: true }],
+          states: {},
+          cards: [],
+          permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+          capabilities: { diagnostics: false },
+        }
+      : runningSnapshot({ session_id: 'call-fin-ws', last_seq: 2 });
+    return new Response(JSON.stringify(snap), { status: 200 });
+  }) as typeof fetch;
+
+  const wsStore = new SidearStore('call-fin-ws');
+  const wsClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-fin-ws' }, wsStore);
+  t.after(() => { wsClient.stop(); wsStore.dispose(); });
+
+  wsClient.start();
+  await flushMicrotasks();
+  assert.equal(wsFetchCount, 1);
+  assert.equal(wsStore.transport.kind, 'ws');
+  assert.equal(wsStore.sessionStatus, 'running');
+
+  wsStatus = 'finished';
+  wsSockets[0]?.onclose?.({ code: 1000 } as CloseEvent);
+  await flushMicrotasks();
+  assert.equal(wsFetchCount, 2);
+  assert.equal(wsStore.sessionStatus, 'finished');
+  assert.equal(wsStore.segments[0]?.text, 'Goodbye');
+  assert.equal(wsStore.transport.kind, 'ws');
+  assert.equal(wsStore.transport.detail, 'Session finished');
+  assert.equal(wsStore.capabilities.readOnly, true);
+  assert.equal(wsSockets.length, 1);
+
+  // If WS closes while session is STILL running, it fetches /snapshot once then schedules normal reconnect backoff
+  const liveStore = new SidearStore('call-live-ws');
+  const liveClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-live-ws' }, liveStore);
+  t.after(() => { liveClient.stop(); liveStore.dispose(); });
+  wsStatus = 'running';
+  liveClient.start();
+  await flushMicrotasks();
+  const liveSock = wsSockets[wsSockets.length - 1];
+  liveSock?.onclose?.({ code: 1006 } as CloseEvent);
+  await flushMicrotasks();
+  assert.equal(liveStore.transport.kind, 'reconnecting');
+
+  // 2. SSE EOF (onerror) after session finishes -> closes EventSource, fetches /snapshot once, stops without retrying
+  let sseFetchCount = 0;
+  let sseStatus: 'running' | 'finished' = 'running';
+  let sseClosed = 0;
+  let lastEs: { onopen?: () => void; onerror?: () => void; close(): void } | undefined;
+
+  globalThis.WebSocket = class NoWs {
+    constructor() { throw new Error('force SSE'); }
+  } as unknown as typeof WebSocket;
+
+  globalThis.EventSource = class MockEs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onerror?: () => void;
+    constructor() {
+      lastEs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    addEventListener() { /* noop */ }
+    close() { sseClosed += 1; }
+  } as unknown as typeof EventSource;
+
+  globalThis.fetch = (async () => {
+    sseFetchCount += 1;
+    const snap: SessionSnapshot = sseStatus === 'finished'
+      ? {
+          session_id: 'call-fin-sse',
+          status: 'finished',
+          asr_mode: 'deepseek-diarized',
+          last_seq: 12,
+          speakers: {},
+          segments: [{ seg_id: 's_sse', track: 'sys', speaker_id: 'sys:spk_1', text: 'Final via SSE', t_start: 8, t_end: 9, is_final: true }],
+          states: {},
+          cards: [],
+          permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+          capabilities: { diagnostics: false },
+        }
+      : runningSnapshot({ session_id: 'call-fin-sse', last_seq: 4 });
+    return new Response(JSON.stringify(snap), { status: 200 });
+  }) as typeof fetch;
+
+  const sseStore = new SidearStore('call-fin-sse');
+  const sseClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-fin-sse' }, sseStore);
+  t.after(() => { sseClient.stop(); sseStore.dispose(); });
+
+  sseClient.start();
+  await flushMicrotasks();
+  assert.equal(sseFetchCount, 1);
+  assert.equal(sseStore.transport.kind, 'sse');
+
+  sseStatus = 'finished';
+  lastEs?.onerror?.();
+  await flushMicrotasks();
+  assert.equal(sseClosed, 1);
+  assert.equal(sseFetchCount, 2);
+  assert.equal(sseStore.sessionStatus, 'finished');
+  assert.equal(sseStore.segments[0]?.text, 'Final via SSE');
+  assert.equal(sseStore.transport.kind, 'sse');
+  assert.equal(sseStore.transport.detail, 'Session finished');
+  assert.equal(sseStore.capabilities.readOnly, true);
+});
+
+test('POST /api/sessions/{id}/finish applies final snapshot with status finished while keeping host exportable', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { method: string; url: string; credentials?: RequestCredentials }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    calls.push({ method, url, credentials: init?.credentials });
+    if (url.endsWith('/api/sessions/call-9/finish') && method === 'POST') {
+      const finalSnap: SessionSnapshot = {
+        session_id: 'call-9',
+        status: 'finished',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 18,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Host', color: '#3b82f6' } },
+        segments: [
+          { seg_id: 'seg_last', track: 'mic', speaker_id: 'mic:spk_1', text: 'Final flushed sentence', t_start: 10, t_end: 12, is_final: true },
+        ],
+        states: {},
+        cards: [],
+        permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+        capabilities: { diagnostics: false },
+      };
+      return new Response(JSON.stringify(finalSnap), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions/call-9/export?format=md')) {
+      return new Response('# call-9\nFinal flushed sentence', { status: 200 });
+    }
+    return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-9');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-9' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  const finalSnap = await client.finishSession();
+  assert.equal(finalSnap.status, 'finished');
+  assert.equal(store.sessionStatus, 'finished');
+  assert.equal(store.lastSeq, 18);
+  assert.equal(store.segments[0]?.text, 'Final flushed sentence');
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
+  assert.equal(store.isViewer, false);
+  // Host can still export a finished session, while live write mutations are blocked
+  assert.equal(store.canExport, true);
+  assert.equal(await client.fetchExportText('md'), '# call-9\nFinal flushed sentence');
+  await assert.rejects(() => client.sendUserInput('late question'), /sending input is disabled/);
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Late' }), /speaker editing is disabled/);
+  assert.equal(calls[0]?.method, 'POST');
+  assert.equal(calls[0]?.url, 'http://127.0.0.1:8765/api/sessions/call-9/finish');
+  assert.equal(calls[0]?.credentials, 'same-origin');
+});
+
+test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stalled/failure alert extraction', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const markerResponses: Array<{ status: number; body: unknown }> = [
+    { status: 202, body: { marker_id: 'm1', reason: 'manual', seg_id: null, status: 'pending' } },
+    { status: 202, body: { marker_id: 'm2', reason: 'manual', seg_id: 'sys_1', status: 'pending' } },
+    { status: 409, body: { detail: 'No recent audio available' } },
+    { status: 410, body: { detail: 'Requested window expired' } },
+    { status: 429, body: { detail: 'Maximum 20 clips reached' } },
+  ];
+  let qualityMode: 'ok' | '404' = 'ok';
+  const postedBodies: unknown[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/api/sessions/call-q/markers') && init?.method === 'POST') {
+      postedBodies.push(init.body ? JSON.parse(String(init.body)) : undefined);
+      const next = markerResponses.shift()!;
+      return new Response(JSON.stringify(next.body), { status: next.status });
+    }
+    if (url.endsWith('/api/sessions/call-q/quality')) {
+      if (qualityMode === '404') return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+      const snap: QualitySnapshot = {
+        diagnostics: true,
+        tracks: {
+          sys: { last_audio_age_sec: 0.2, last_final_age_sec: 34.5, finals: 10, speakers: 2, unresolved: 1, failures: 2, stalled: true },
+          mic: { last_audio_age_sec: 0.1, last_final_age_sec: 1.2, finals: 8, speakers: 1, unresolved: 0, failures: 0, stalled: false },
+        },
+        markers: [
+          { marker_id: 'm1', reason: 'manual', seg_id: null, status: 'saved' },
+          { marker_id: 'm2', reason: 'manual', seg_id: 'sys_1', status: 'failed', error: 'disk full' },
+        ],
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    return new Response(JSON.stringify({ detail: 'Unexpected' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-q');
+  store.applySnapshot(runningSnapshot({
+    session_id: 'call-q',
+    last_seq: 1,
+    permissions: { edit_speakers: true, send_input: true, flag_anomaly: true },
+    capabilities: { diagnostics: true },
+  }));
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-q' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // General marker ({}) and segment marker ({ seg_id }) handle 202 pending
+  const m1 = await client.flagSegmentAnomaly();
+  assert.equal(m1.marker_id, 'm1');
+  assert.equal(m1.status, 'pending');
+  assert.equal(m1.seg_id, null);
+
+  const m2 = await client.flagSegmentAnomaly('sys_1');
+  assert.equal(m2.marker_id, 'm2');
+  assert.equal(m2.seg_id, 'sys_1');
+  assert.deepEqual(postedBodies.slice(0, 2), [{}, { seg_id: 'sys_1' }]);
+
+  // 409 / 410 / 429 mapped to clear actionable errors preserving HTTP status
+  await assert.rejects(
+    () => client.flagSegmentAnomaly(),
+    (err: unknown) => (err as ClientRequestError).status === 409 && /No recent audio available/.test((err as Error).message),
+  );
+  await assert.rejects(
+    () => client.flagSegmentAnomaly('sys_1'),
+    (err: unknown) => (err as ClientRequestError).status === 410 && /Audio expired/.test((err as Error).message),
+  );
+  await assert.rejects(
+    () => client.flagSegmentAnomaly(),
+    (err: unknown) => (err as ClientRequestError).status === 429 && /limit reached/.test((err as Error).message),
+  );
+
+  // QualitySnapshot polling + stalled/failures alert extraction + 404 propagation
+  const quality = await client.fetchQuality();
+  assert.ok(quality);
+  store.setQuality(quality);
+  assert.equal(store.quality?.markers[0]?.status, 'saved');
+  assert.equal(store.quality?.markers[1]?.status, 'failed');
+
+  const alerts = extractQualityAlerts(store.quality);
+  assert.deepEqual(
+    alerts.map((a) => [a.id, a.kind, a.detail]),
+    [
+      ['quality-stalled-sys', 'error', 'Track sys stalled: speech detected >30s without captions'],
+      ['quality-failures-sys', 'warning', 'Track sys recorded 2 ASR failures.'],
+    ],
+  );
+
+  // Alert auto-clears once stalled recovers and failures reset
+  assert.deepEqual(
+    extractQualityAlerts({
+      diagnostics: true,
+      tracks: { sys: { last_audio_age_sec: 0.1, last_final_age_sec: 0.4, finals: 11, speakers: 2, unresolved: 1, failures: 0, stalled: false } },
+      markers: [],
+    }),
+    [],
+  );
+
+  qualityMode = '404';
+  await assert.rejects(
+    () => client.fetchQuality(),
+    (err: unknown) => (err as ClientRequestError).status === 404,
+  );
+});
+
+test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /quality, /markers, and handles 401/403', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  let fetchCalls = 0;
+  let snapshotStatus = 200;
+  const wsInstances: Array<{ onclose?: (e: CloseEvent) => void }> = [];
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      wsInstances.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls += 1;
+    assert.equal(init?.credentials, 'same-origin');
+    const url = String(input);
+    if (url.endsWith('/api/sessions/call-mob/snapshot')) {
+      if (snapshotStatus !== 200) {
+        return new Response(JSON.stringify({ detail: 'Access denied' }), { status: snapshotStatus });
+      }
+      const snap: SessionSnapshot = {
+        session_id: 'call-mob',
+        status: 'running',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 3,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Alice', color: '#3b82f6' } },
+        segments: [{ seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Read-only caption', t_start: 0, t_end: 1, is_final: true }],
+        states: {},
+        cards: [],
+        inputs: [],
+        permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+        capabilities: { diagnostics: true },
+        viewer_role: 'viewer',
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    throw new Error(`Viewer must never request ${url}`);
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-mob');
+  const client = new SidearClient({ apiBase: '', sessionId: 'call-mob' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.equal(fetchCalls, 1);
+  assert.equal(store.isViewer, true);
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
+  assert.equal(store.canExport, false);
+
+  // All blocked viewer endpoints must reject with ZERO network requests
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Bob' }), /Read-only viewer/);
+  await assert.rejects(() => client.reassignSegmentSpeaker('s1', 'mic:spk_2'), /Read-only viewer/);
+  await assert.rejects(() => client.sendUserInput('hello'), /Read-only viewer/);
+  await assert.rejects(() => client.stopMedia(), /Read-only viewer/);
+  await assert.rejects(() => client.flagSegmentAnomaly('s1'), /Read-only viewer/);
+  await assert.rejects(() => client.fetchExportText('md'), /Read-only viewer/);
+  await assert.rejects(() => client.fetchQuality(), /Read-only viewer/);
+  await assert.rejects(() => client.listSessions(), /Read-only viewer/);
+  await assert.rejects(() => client.createSession('x'), /Read-only viewer/);
+  await assert.rejects(() => client.finishSession(), /Read-only viewer/);
+  await assert.rejects(() => client.deleteSession(), /Read-only viewer/);
+  await assert.rejects(() => client.createSessionInvite(), /Read-only viewer/);
+  await assert.rejects(async () => client.exportUrl('md'), /Read-only viewer/);
+  await assert.rejects(async () => client.mediaUrl('m1'), /Read-only viewer/);
+  assert.equal(fetchCalls, 1);
+
+  // WS close 4403 -> forbidden without retrying
+  wsInstances[0]?.onclose?.({ code: 4403 } as CloseEvent);
+  assert.equal(store.transport.kind, 'forbidden');
+
+  // HTTP 401 -> auth_required without retrying
+  snapshotStatus = 401;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.transport.kind, 'auth_required');
+  assert.match(store.transport.detail, /Pairing required/);
+
+  // HTTP 403 -> forbidden without retrying
+  snapshotStatus = 403;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.transport.kind, 'forbidden');
+  assert.match(store.transport.detail, /Access denied/);
+});
+
+function createMockBrowserNav(initialUrl: string) {
+  const current = new URL(initialUrl, 'https://sidear.example');
+  const historyLog: string[] = [];
+  const loc: LocationLike = {
+    get pathname() { return current.pathname; },
+    get search() { return current.search; },
+    get hash() { return current.hash; },
+  };
+  const hist: HistoryLike = {
+    replaceState: (_data, _unused, url) => {
+      const next = String(url ?? '');
+      historyLog.push(next);
+      const parsed = new URL(next, current.origin);
+      current.pathname = parsed.pathname;
+      current.search = parsed.search;
+      current.hash = parsed.hash;
+    },
+  };
+  return { current, loc, hist, historyLog };
+}
+
+test('persistBrowserSessionInUrl preserves non-sensitive params, strips sensitive params and hash, and survives simulated reload', () => {
+  const nav = createMockBrowserNav(
+    'https://sidear.example/live?api=/sidear&lang=zh&theme=dark&session=default&pair=p1&PAIR=p2&code=c1&Code=c2&token=t1&TOKEN=t2&auth=a1&Auth=a2&access_token=at1&ACCESS_TOKEN=at2#pair=hash_secret',
+  );
+
+  const nextUrl = persistBrowserSessionInUrl('  call-paired-42  ', nav.loc, nav.hist);
+  assert.ok(nextUrl);
+  assert.deepEqual(nav.historyLog, [nextUrl]);
+  assert.equal(nextUrl.includes('#'), false);
+  assert.equal(nav.current.pathname, '/live');
+  assert.equal(nav.current.hash, '');
+
+  const persistedParams = nav.current.searchParams;
+  assert.equal(persistedParams.get('session'), 'call-paired-42');
+  assert.equal(persistedParams.get('api'), '/sidear');
+  assert.equal(persistedParams.get('lang'), 'zh');
+  assert.equal(persistedParams.get('theme'), 'dark');
+  for (const key of persistedParams.keys()) {
+    assert.equal(
+      ['pair', 'code', 'token', 'auth', 'access_token'].includes(key.toLowerCase()),
+      false,
+      `Unexpected sensitive param retained: ${key}`,
+    );
+  }
+  for (const secret of ['p1', 'p2', 'c1', 'c2', 't1', 't2', 'a1', 'a2', 'at1', 'at2', 'hash_secret']) {
+    assert.equal(nav.current.href.includes(secret), false, `Secret "${secret}" leaked into URL`);
+  }
+
+  // Simulated browser refresh reads location.search via resolveSinkConfig -> recovers exact session_id and apiBase
+  const reloadedCfg = resolveSinkConfig(nav.loc.search);
+  assert.deepEqual(reloadedCfg, { apiBase: '/sidear', sessionId: 'call-paired-42' });
+
+  // Empty/blank sessionId and null location are no-ops without mutating history
+  const prevLen = nav.historyLog.length;
+  assert.equal(persistBrowserSessionInUrl('   ', nav.loc, nav.hist), null);
+  assert.equal(persistBrowserSessionInUrl('call-1', null, nav.hist), null);
+  assert.equal(nav.historyLog.length, prevLen);
+
+  // Empty pathname defaults to '/', protocol-relative pathname is normalized
+  const rootNav = createMockBrowserNav('https://sidear.example/');
+  assert.equal(persistBrowserSessionInUrl('call-root', { pathname: '', search: '' }, rootNav.hist), '/?session=call-root');
+  assert.equal(persistBrowserSessionInUrl('call-safe', { pathname: '//evil.example/x', search: '' }, rootNav.hist), '/evil.example/x?session=call-safe');
+
+  // Opaque-origin SecurityError from replaceState returns null without throwing
+  const throwingHist: HistoryLike = {
+    replaceState: () => { throw new Error('SecurityError: opaque origin'); },
+  };
+  assert.equal(persistBrowserSessionInUrl('call-opaque', { pathname: '/', search: '' }, throwingHist), null);
+});
+
+test('Shared redeemBrowserPairCode persists ?session= for both #pair= link and manual pairing, avoids 403 on reload, and skips URL mutation on desktop', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  const timeline: string[] = [];
+  let authorizedSession: string | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    timeline.push(`${method} ${url}`);
+
+    if (url.endsWith('/api/pair') && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { code?: string };
+      if (body.code === 'link_invite_abc') {
+        authorizedSession = 'call-link-77';
+        return new Response(
+          JSON.stringify({ role: 'viewer', session_id: 'call-link-77', device_id: 'dev_link', token: 'secret_tok_link' }),
+          { status: 200 },
+        );
+      }
+      if (body.code === 'manual_invite_xyz') {
+        authorizedSession = 'call-manual-88';
+        return new Response(
+          JSON.stringify({ role: 'viewer', session_id: 'call-manual-88', device_id: 'dev_manual', token: 'secret_tok_manual' }),
+          { status: 200 },
+        );
+      }
+      if (body.code === 'host_wide_code') {
+        authorizedSession = 'call-existing';
+        return new Response(
+          JSON.stringify({ role: 'host', session_id: null, device_id: 'dev_host' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ detail: 'Expired pairing code' }), { status: 401 });
+    }
+
+    const snapMatch = /\/api\/sessions\/([^/]+)\/snapshot$/.exec(url);
+    if (snapMatch) {
+      const sid = decodeURIComponent(snapMatch[1] ?? '');
+      if (!authorizedSession) {
+        return new Response(JSON.stringify({ detail: 'Pairing required' }), { status: 401 });
+      }
+      if (sid !== authorizedSession) {
+        return new Response(JSON.stringify({ detail: 'Forbidden session' }), { status: 403 });
+      }
+      const snap: SessionSnapshot = {
+        session_id: sid,
+        status: 'running',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 1,
+        speakers: {},
+        segments: [],
+        states: {},
+        cards: [],
+        viewer_role: 'viewer',
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ detail: 'Unexpected endpoint' }), { status: 404 });
+  }) as typeof fetch;
+
+  // 1. Link-hash #pair= startup flow: strip #pair= before POST /api/pair, persist ?session= before snapshot fetch, reload stays 200
+  const linkNav = createMockBrowserNav('https://sidear.example/?api=/sidear&lang=zh&token=stale_tok#pair=link_invite_abc');
+  const wrappedLinkHist: HistoryLike = {
+    replaceState: (data, unused, url) => {
+      timeline.push(`replaceState ${String(url ?? '')}`);
+      linkNav.hist.replaceState?.(data, unused, url);
+    },
+  };
+  const linkCfg = resolveSinkConfig(linkNav.loc.search);
+  assert.deepEqual(linkCfg, { apiBase: '/sidear', sessionId: 'default' });
+  const linkStore = new SidearStore(linkCfg.sessionId);
+  const linkClient = new SidearClient(linkCfg, linkStore);
+  t.after(() => { linkClient.stop(); linkStore.dispose(); });
+
+  const hashCode = extractHashPairCode(linkNav.loc, wrappedLinkHist);
+  assert.equal(hashCode, 'link_invite_abc');
+  assert.equal(linkNav.loc.hash, '');
+
+  const linkRes = await redeemBrowserPairCode(linkClient, hashCode, { loc: linkNav.loc, hist: wrappedLinkHist });
+  await flushMicrotasks();
+
+  assert.equal(linkRes.applied, true);
+  assert.equal(linkRes.paired.session_id, 'call-link-77');
+  assert.ok(linkRes.persistedUrl);
+  assert.equal(linkStore.sessionId, 'call-link-77');
+  assert.equal(linkStore.transport.kind, 'ws');
+  assert.equal(linkNav.current.hash, '');
+  assert.equal(linkNav.current.searchParams.get('session'), 'call-link-77');
+  assert.equal(linkNav.current.searchParams.get('api'), '/sidear');
+  assert.equal(linkNav.current.searchParams.get('lang'), 'zh');
+  assert.equal(linkNav.current.searchParams.get('token'), null);
+  assert.equal(linkNav.current.href.includes('link_invite_abc'), false);
+  assert.equal(linkNav.current.href.includes('secret_tok_link'), false);
+
+  // Strict ordering: strip #pair= -> POST /api/pair -> replaceState(?session=call-link-77) -> GET /snapshot
+  const idxStrip = timeline.findIndex((entry) => entry.startsWith('replaceState /?api=/sidear'));
+  const idxPair = timeline.indexOf('POST /sidear/api/pair');
+  const idxPersist = timeline.findIndex((entry) => entry.startsWith('replaceState /?api=%2Fsidear') && entry.includes('session=call-link-77'));
+  const idxSnap = timeline.indexOf('GET /sidear/api/sessions/call-link-77/snapshot');
+  assert.ok(idxStrip >= 0 && idxPair > idxStrip && idxPersist > idxPair && idxSnap > idxPersist, `Unexpected order: ${JSON.stringify(timeline)}`);
+
+  // Simulate full browser reload after link pairing: recovers session=call-link-77 (NOT default -> 403)
+  const linkReloadCfg = resolveSinkConfig(linkNav.loc.search);
+  assert.deepEqual(linkReloadCfg, { apiBase: '/sidear', sessionId: 'call-link-77' });
+  const linkReloadStore = new SidearStore(linkReloadCfg.sessionId);
+  const linkReloadClient = new SidearClient(linkReloadCfg, linkReloadStore);
+  t.after(() => { linkReloadClient.stop(); linkReloadStore.dispose(); });
+  linkReloadClient.start();
+  await flushMicrotasks();
+  assert.equal(linkReloadStore.sessionId, 'call-link-77');
+  assert.equal(linkReloadStore.transport.kind, 'ws');
+
+  // 2. Manual pairing code submission uses the exact same shared helper & persists ?session= for reload
+  authorizedSession = null;
+  const manualNav = createMockBrowserNav('https://sidear.example/watch?theme=dark&CODE=old_code');
+  const manualCfg = resolveSinkConfig(manualNav.loc.search);
+  assert.deepEqual(manualCfg, { apiBase: '', sessionId: 'default' });
+  const manualStore = new SidearStore(manualCfg.sessionId);
+  const manualClient = new SidearClient(manualCfg, manualStore);
+  t.after(() => { manualClient.stop(); manualStore.dispose(); });
+
+  manualClient.start();
+  await flushMicrotasks();
+  assert.equal(manualStore.transport.kind, 'auth_required');
+
+  const manualRes = await redeemBrowserPairCode(manualClient, 'manual_invite_xyz', { loc: manualNav.loc, hist: manualNav.hist });
+  await flushMicrotasks();
+  assert.equal(manualRes.applied, true);
+  assert.equal(manualStore.sessionId, 'call-manual-88');
+  assert.equal(manualStore.transport.kind, 'ws');
+  assert.equal(manualNav.current.pathname, '/watch');
+  assert.equal(manualNav.current.hash, '');
+  assert.equal(manualNav.current.searchParams.get('session'), 'call-manual-88');
+  assert.equal(manualNav.current.searchParams.get('theme'), 'dark');
+  assert.equal(manualNav.current.searchParams.get('CODE'), null);
+  assert.equal(manualNav.current.href.includes('manual_invite_xyz'), false);
+  assert.equal(manualNav.current.href.includes('secret_tok_manual'), false);
+
+  // Simulate full browser reload after manual pairing -> HTTP 200 on call-manual-88, never 403 on default
+  const manualReloadCfg = resolveSinkConfig(manualNav.loc.search);
+  assert.deepEqual(manualReloadCfg, { apiBase: '', sessionId: 'call-manual-88' });
+  const manualReloadStore = new SidearStore(manualReloadCfg.sessionId);
+  const manualReloadClient = new SidearClient(manualReloadCfg, manualReloadStore);
+  t.after(() => { manualReloadClient.stop(); manualReloadStore.dispose(); });
+  manualReloadClient.start();
+  await flushMicrotasks();
+  assert.equal(manualReloadStore.sessionId, 'call-manual-88');
+  assert.equal(manualReloadStore.transport.kind, 'ws');
+
+  // 3. Failed #pair= redemption leaves #pair= stripped and does NOT write ?session=
+  const failNav = createMockBrowserNav('https://sidear.example/?api=/sidear#pair=expired_code_000');
+  const failStore = new SidearStore('default');
+  const failClient = new SidearClient(resolveSinkConfig(failNav.loc.search), failStore);
+  t.after(() => { failClient.stop(); failStore.dispose(); });
+
+  const failCode = extractHashPairCode(failNav.loc, failNav.hist);
+  assert.equal(failCode, 'expired_code_000');
+  assert.equal(failNav.loc.hash, '');
+  await assert.rejects(
+    () => redeemBrowserPairCode(failClient, failCode, { loc: failNav.loc, hist: failNav.hist }),
+    /Expired pairing code/,
+  );
+  assert.deepEqual(failNav.historyLog, ['/?api=/sidear']);
+  assert.equal(failNav.current.hash, '');
+  assert.equal(failNav.current.searchParams.get('session'), null);
+  assert.equal(failNav.current.href.includes('expired_code_000'), false);
+
+  // 4. Unmounted guard skips URL mutation and client reconfigure
+  const unmountedNav = createMockBrowserNav('https://sidear.example/');
+  const unmountedStore = new SidearStore('default');
+  const unmountedClient = new SidearClient({ apiBase: '', sessionId: 'default' }, unmountedStore);
+  t.after(() => { unmountedClient.stop(); unmountedStore.dispose(); });
+  const unmountedRes = await redeemBrowserPairCode(unmountedClient, 'manual_invite_xyz', {
+    loc: unmountedNav.loc,
+    hist: unmountedNav.hist,
+    isMounted: () => false,
+  });
+  assert.equal(unmountedRes.applied, false);
+  assert.equal(unmountedRes.persistedUrl, null);
+  assert.equal(unmountedNav.historyLog.length, 0);
+  assert.equal(unmountedClient.getConfig().sessionId, 'default');
+
+  // 5. Host-wide pairing without session_id reconnects current session without touching URL
+  const hostNav = createMockBrowserNav('https://sidear.example/?session=call-existing');
+  const hostStore = new SidearStore('call-existing');
+  const hostClient = new SidearClient({ apiBase: '', sessionId: 'call-existing' }, hostStore);
+  t.after(() => { hostClient.stop(); hostStore.dispose(); });
+  const hostRes = await redeemBrowserPairCode(hostClient, 'host_wide_code', { loc: hostNav.loc, hist: hostNav.hist });
+  await flushMicrotasks();
+  assert.equal(hostRes.applied, true);
+  assert.equal(hostRes.persistedUrl, null);
+  assert.equal(hostNav.historyLog.length, 0);
+  assert.equal(hostStore.transport.kind, 'ws');
+
+  // 6. Desktop host mode never mutates browser URL even if applyBrowserPairResult is invoked
+  const desktopNav = createMockBrowserNav('https://sidear.example/');
+  const desktopBridge = createHostBridge({
+    core: {
+      invoke: async <T = unknown>(cmd: string): Promise<T> => {
+        if (cmd === 'subscribe_session_events' || cmd === 'unsubscribe_session_events') return undefined as T;
+        throw new Error(`Unexpected desktop cmd: ${cmd}`);
+      },
+    },
+    event: {
+      listen: async () => () => undefined,
+    },
+  });
+  const desktopStore = new SidearStore('default');
+  const desktopClient = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 'default' }, desktopStore, desktopBridge);
+  t.after(() => { desktopClient.stop(); desktopStore.dispose(); });
+  assert.equal(desktopClient.isDesktopHost, true);
+  const desktopUrl = applyBrowserPairResult(
+    desktopClient,
+    { role: 'desktop', session_id: 'call-desk-1', device_id: 'desk-1' },
+    { loc: desktopNav.loc, hist: desktopNav.hist },
+  );
+  assert.equal(desktopUrl, null);
+  assert.equal(desktopNav.historyLog.length, 0);
 });
