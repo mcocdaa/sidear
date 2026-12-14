@@ -259,6 +259,12 @@ def create_app(
             raise HTTPException(409, "Session is ending or finished")
         return ctx
 
+    async def _wait_for_final_snapshot(ctx: SessionContext) -> None:
+        # The bus finishes before archives and incident files are closed. A client
+        # that fetches a snapshot on EOF should already see the terminal state.
+        if ctx.ending and not ctx.finished and manager.get(ctx.session_id) is ctx:
+            await manager.finish_session(ctx.session_id)
+
     def _monitor(session_id: str) -> SessionQuality | None:
         rt = manager.get_runtime(session_id)
         if rt is None:
@@ -490,6 +496,7 @@ def create_app(
                         except StopAsyncIteration:
                             next_task = None
                             exhausted = True
+                            await _wait_for_final_snapshot(ctx)
                             break
                         next_task = None
                         yield _format_sse(event)
@@ -560,6 +567,8 @@ def create_app(
                 ) as stream:
                     async for event in stream:
                         await websocket.send_text(event.model_dump_json())
+                await _wait_for_final_snapshot(ctx)
+                await websocket.close(code=1000, reason="Event stream complete")
 
         async def _reader() -> None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):
