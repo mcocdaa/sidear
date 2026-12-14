@@ -58,8 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    notify_capture_status, sleep_thread_cancellable, validate_pcm_format, CaptureConfig,
-    CaptureKind, CaptureStatus, PttEvent, CAPTURE_REOPEN_INITIAL, CAPTURE_REOPEN_MAX,
+    notify_capture_status, sleep_thread_cancellable, validate_pcm_format, AudioDevice,
+    AudioDeviceKind, CaptureConfig, CaptureKind, CaptureStatus, PttEvent, CAPTURE_REOPEN_INITIAL,
+    CAPTURE_REOPEN_MAX,
 };
 
 const HNS_PER_MS: i64 = 10_000;
@@ -226,6 +227,91 @@ fn should_log_discontinuity(last_warn: &mut Option<Instant>, now: Instant) -> bo
     } else {
         false
     }
+}
+
+fn enumerate_wasapi_devices() -> Result<Vec<AudioDevice>, String> {
+    let enumerator = DeviceEnumerator::new()
+        .map_err(|err| format!("failed to create WASAPI DeviceEnumerator: {err}"))?;
+    let mut devices = Vec::new();
+    let mut ok_dirs = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for (dir, kind) in [
+        (Direction::Render, AudioDeviceKind::Loopback),
+        (Direction::Capture, AudioDeviceKind::Mic),
+    ] {
+        let default_id = enumerator
+            .get_default_device(dir)
+            .ok()
+            .and_then(|d| d.get_id().ok());
+        match enumerator.get_device_collection(dir) {
+            Ok(collection) => {
+                ok_dirs += 1;
+                for dev in (&collection).into_iter().flatten() {
+                    let Ok(id) = dev.get_id() else {
+                        continue;
+                    };
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = dev
+                        .get_friendlyname()
+                        .ok()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    let is_default = default_id.as_deref() == Some(id.as_str());
+                    devices.push(AudioDevice {
+                        id,
+                        name,
+                        kind,
+                        is_default,
+                    });
+                }
+            }
+            Err(err) => {
+                debug!(direction = %dir, error = %err, "failed to enumerate Windows audio devices");
+                last_err = Some(format!("failed to enumerate Windows {dir} devices: {err}"));
+            }
+        }
+    }
+
+    if ok_dirs == 0 {
+        return Err(
+            last_err.unwrap_or_else(|| "failed to enumerate Windows audio devices".to_string())
+        );
+    }
+
+    devices.sort_by(|a, b| {
+        let rank = |k: AudioDeviceKind| match k {
+            AudioDeviceKind::Loopback => 0u8,
+            AudioDeviceKind::Mic => 1u8,
+        };
+        (rank(a.kind), !a.is_default, a.name.to_ascii_lowercase()).cmp(&(
+            rank(b.kind),
+            !b.is_default,
+            b.name.to_ascii_lowercase(),
+        ))
+    });
+    Ok(devices)
+}
+
+/// Enumerate active Windows WASAPI render (loopback) and capture (mic) endpoints
+/// on a dedicated COM MTA OS thread so it never collides with a Tauri STA UI thread.
+pub async fn list_devices() -> Result<Vec<AudioDevice>, String> {
+    let (tx, rx) = oneshot::channel::<Result<Vec<AudioDevice>, String>>();
+    std::thread::Builder::new()
+        .name("sidear-wasapi-enum".to_string())
+        .spawn(move || {
+            let res = ComGuard::init_mta().and_then(|com| {
+                let out = enumerate_wasapi_devices();
+                drop(com);
+                out
+            });
+            let _ = tx.send(res);
+        })
+        .map_err(|err| format!("failed to spawn WASAPI device enumeration thread: {err}"))?;
+    rx.await
+        .map_err(|_| "WASAPI device enumeration thread exited unexpectedly".to_string())?
 }
 
 // ---------------------------------------------------------------------------

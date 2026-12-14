@@ -1,15 +1,34 @@
 //! OS-agnostic platform audio & PTT backend boundary.
 //!
-//! Platform implementations (`linux.rs`, `windows.rs`) expose the same primitives:
-//! `spawn_capture`, `play_pcm_stream`, `spawn_ptt`, `start_duck`, `recover_stale_duck`,
-//! and RAII `DuckGuard`.
+//! Platform implementations (`linux.rs`, `windows.rs`, `macos.rs`) expose the same primitives:
+//! `list_devices`, `spawn_capture`, `play_pcm_stream`, `spawn_ptt`, `start_duck`,
+//! `recover_stale_duck`, and RAII `DuckGuard`.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Cross-platform audio endpoint kind matching the desktop IPC schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioDeviceKind {
+    #[serde(rename = "loopback")]
+    Loopback,
+    #[serde(rename = "mic")]
+    Mic,
+}
+
+/// Cross-platform enumerated audio endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub is_default: bool,
+}
 
 /// Default capture sample rate (16 kHz mono PCM16LE, matching Sidear Core `AudioRingBuffer`).
 pub const CAPTURE_SAMPLE_RATE: u32 = 16_000;
@@ -159,13 +178,20 @@ pub enum PttEvent {
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
+#[cfg(target_os = "linux")]
+pub use linux::parse_pactl_sources;
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
 use windows as imp;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as imp;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::*;
     use bytes::Bytes;
@@ -174,6 +200,9 @@ mod imp {
     use tokio_util::sync::CancellationToken;
 
     pub struct DuckGuard;
+    pub async fn list_devices() -> Result<Vec<AudioDevice>, String> {
+        Err("audio device enumeration is not implemented on this platform".into())
+    }
     pub async fn spawn_capture(
         _: CaptureConfig,
         _: mpsc::Sender<Bytes>,
@@ -203,7 +232,10 @@ mod imp {
     pub fn recover_stale_duck() {}
 }
 
-pub use imp::{play_pcm_stream, recover_stale_duck, spawn_capture, spawn_ptt, start_duck};
+pub use imp::{
+    list_devices, play_pcm_stream, recover_stale_duck, spawn_capture, spawn_ptt, start_duck,
+    DuckGuard,
+};
 
 #[cfg(test)]
 mod tests {
@@ -250,5 +282,25 @@ mod tests {
         ));
         assert!(!should_suppress_capture(false, &mut until, t0 + tail, tail));
         assert!(until.is_none());
+    }
+
+    #[test]
+    fn audio_device_serializes_with_desktop_ipc_schema() {
+        let dev = AudioDevice {
+            id: "dev-1".into(),
+            name: "USB Headset".into(),
+            kind: AudioDeviceKind::Loopback,
+            is_default: true,
+        };
+        let val = serde_json::to_value(&dev).unwrap();
+        assert_eq!(val["id"], "dev-1");
+        assert_eq!(val["name"], "USB Headset");
+        assert_eq!(val["kind"], "loopback");
+        assert_eq!(val["is_default"], true);
+        let decoded: AudioDevice = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded, dev);
+
+        let mic_json = serde_json::to_value(AudioDeviceKind::Mic).unwrap();
+        assert_eq!(mic_json, "mic");
     }
 }

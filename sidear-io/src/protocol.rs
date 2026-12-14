@@ -1,11 +1,13 @@
 //! Sidear L0 HTTP/WS wire protocol client over one unified WS reconnect/keepalive loop.
 
+use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{stream, Sink, SinkExt, Stream, StreamExt};
+use reqwest::header::{HeaderValue as ReqwestHeaderValue, AUTHORIZATION as REQWEST_AUTHORIZATION};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -13,6 +15,9 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{
+    HeaderValue as WsHeaderValue, AUTHORIZATION as WS_AUTHORIZATION,
+};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -59,10 +64,24 @@ pub fn eos_control_json() -> String {
 }
 
 /// Normalized Sidear server endpoint and target session backed by `reqwest::Url`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ServerEndpoint {
     base: Url,
     session: String,
+    auth_token: Option<String>,
+}
+
+impl fmt::Debug for ServerEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerEndpoint")
+            .field("base", &self.base.as_str())
+            .field("session", &self.session)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl ServerEndpoint {
@@ -92,7 +111,36 @@ impl ServerEndpoint {
         Ok(Self {
             base: url,
             session: sid.to_string(),
+            auth_token: None,
         })
+    }
+
+    /// Attach an optional Bearer auth token (trimmed; empty strings clear the token).
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = opt_trimmed(token);
+        self
+    }
+
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
+    pub fn server_url(&self) -> &str {
+        self.base.as_str().trim_end_matches('/')
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    fn api_url(&self, segments: &[&str]) -> String {
+        let mut url = self.base.clone();
+        if let Ok(mut p) = url.path_segments_mut() {
+            p.pop_if_empty();
+            p.push("api");
+            p.extend(segments);
+        }
+        url.into()
     }
 
     fn url_for(&self, ws: bool, tail: &[&str], query: Option<(&str, &str)>) -> String {
@@ -109,6 +157,18 @@ impl ServerEndpoint {
             url.query_pairs_mut().append_pair(k, v);
         }
         url.into()
+    }
+
+    pub fn health_url(&self) -> String {
+        self.api_url(&["health"])
+    }
+
+    pub fn sessions_url(&self) -> String {
+        self.api_url(&["sessions"])
+    }
+
+    pub fn session_url(&self) -> String {
+        self.url_for(false, &[], None)
     }
 
     pub fn audio_ws_url(&self, track: &str, role: TrackRole) -> String {
@@ -141,12 +201,22 @@ impl ServerEndpoint {
     }
 }
 
-/// Native CLI WS request (omits `Origin` so proxies do not trigger browser CSWSH `1008`).
+/// Native CLI/desktop WS request (omits `Origin` so proxies do not trigger browser CSWSH `1008`,
+/// and attaches `Authorization: Bearer <token>` when configured).
 fn build_ws_request(
+    endpoint: &ServerEndpoint,
     url: &str,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
-    url.into_client_request()
-        .map_err(|e| format!("invalid WS URL {url:?}: {e}"))
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| format!("invalid WS URL {url:?}: {e}"))?;
+    if let Some(token) = endpoint.auth_token() {
+        let mut val = WsHeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "invalid characters in auth token".to_string())?;
+        val.set_sensitive(true);
+        req.headers_mut().insert(WS_AUTHORIZATION, val);
+    }
+    Ok(req)
 }
 
 #[derive(Debug, Clone)]
@@ -546,6 +616,11 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
     let mut backoff = BackoffState::new();
 
     while !cancel.is_cancelled() {
+        if let WsMode::Audio { rx, .. } = &mode {
+            if rx.is_closed() && rx.is_empty() {
+                return;
+            }
+        }
         let (label, url) = match &mut mode {
             WsMode::Audio { track, role, .. } => {
                 (track.clone(), endpoint.audio_ws_url(track, *role))
@@ -577,8 +652,12 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
             }
         };
 
-        let Ok(req) = build_ws_request(&url) else {
-            return;
+        let req = match build_ws_request(&endpoint, &url) {
+            Ok(req) => req,
+            Err(err) => {
+                warn!(ws = %label, error = %err, "failed to construct WS request");
+                return;
+            }
         };
         let conn = tokio::select! {
             biased;
@@ -754,11 +833,34 @@ struct CardCreateBody<'a> {
     ttl_sec: Option<f64>,
 }
 
-/// HTTP client for progressive `MediaStore` streaming, server-side stop, and snapshot cursor.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HealthResponse {
+    status: Option<String>,
+    version: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SessionsResponse {
+    sessions: Vec<String>,
+}
+
+/// Result of probing a Sidear server (`GET /api/health` + `GET /api/sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCheckResult {
+    pub ok: bool,
+    pub version: Option<String>,
+    pub sessions: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// HTTP client for progressive `MediaStore` streaming, server-side stop, health probes, and snapshot cursor.
 #[derive(Clone)]
 pub struct MediaClient {
     http: reqwest::Client,
     endpoint: ServerEndpoint,
+    auth_header: Option<ReqwestHeaderValue>,
 }
 
 fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
@@ -770,17 +872,141 @@ fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
 
 impl MediaClient {
     pub fn new(endpoint: ServerEndpoint) -> Result<Self, String> {
+        let auth_header = match endpoint.auth_token() {
+            Some(token) => {
+                let mut val = ReqwestHeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| "invalid characters in auth token".to_string())?;
+                val.set_sensitive(true);
+                Some(val)
+            }
+            None => None,
+        };
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { http, endpoint })
+        Ok(Self {
+            http,
+            endpoint,
+            auth_header,
+        })
+    }
+
+    pub fn endpoint(&self) -> &ServerEndpoint {
+        &self.endpoint
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.auth_header {
+            Some(val) => req.header(REQWEST_AUTHORIZATION, val.clone()),
+            None => req,
+        }
+    }
+
+    /// Probe `GET /api/health` + `GET /api/sessions` (3s timeout each) for desktop connectivity checks.
+    pub async fn check_server(&self) -> ServerCheckResult {
+        let health_resp = match self
+            .apply_auth(self.http.get(self.endpoint.health_url()))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return ServerCheckResult {
+                    ok: false,
+                    version: None,
+                    sessions: Vec::new(),
+                    error: Some(format!("GET /api/health failed: {err}")),
+                };
+            }
+        };
+        if !health_resp.status().is_success() {
+            return ServerCheckResult {
+                ok: false,
+                version: None,
+                sessions: Vec::new(),
+                error: Some(format!(
+                    "GET /api/health returned HTTP {}",
+                    health_resp.status()
+                )),
+            };
+        }
+        let health = match health_resp.json::<HealthResponse>().await {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return ServerCheckResult {
+                    ok: false,
+                    version: None,
+                    sessions: Vec::new(),
+                    error: Some(format!("invalid /api/health JSON: {err}")),
+                };
+            }
+        };
+        if let Some(status) = health
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ok"))
+        {
+            return ServerCheckResult {
+                ok: false,
+                version: health.version,
+                sessions: Vec::new(),
+                error: Some(format!("server health status is {status:?}")),
+            };
+        }
+
+        let sessions_resp = match self
+            .apply_auth(self.http.get(self.endpoint.sessions_url()))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return ServerCheckResult {
+                    ok: false,
+                    version: health.version,
+                    sessions: Vec::new(),
+                    error: Some(format!("GET /api/sessions failed: {err}")),
+                };
+            }
+        };
+        if !sessions_resp.status().is_success() {
+            return ServerCheckResult {
+                ok: false,
+                version: health.version,
+                sessions: Vec::new(),
+                error: Some(format!(
+                    "GET /api/sessions returned HTTP {}",
+                    sessions_resp.status()
+                )),
+            };
+        }
+        let sessions = match sessions_resp.json::<SessionsResponse>().await {
+            Ok(parsed) => parsed.sessions,
+            Err(err) => {
+                return ServerCheckResult {
+                    ok: false,
+                    version: health.version,
+                    sessions: Vec::new(),
+                    error: Some(format!("invalid /api/sessions JSON: {err}")),
+                };
+            }
+        };
+
+        ServerCheckResult {
+            ok: true,
+            version: health.version,
+            sessions,
+            error: None,
+        }
     }
 
     pub async fn fetch_last_seq(&self) -> Option<u64> {
         let resp = self
-            .http
-            .get(self.endpoint.snapshot_url())
+            .apply_auth(self.http.get(self.endpoint.snapshot_url()))
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -799,7 +1025,8 @@ impl MediaClient {
     pub async fn fetch_stream(&self, media_id: &str) -> Result<Option<MediaStream>, String> {
         let resp = tokio::time::timeout(
             MEDIA_CHUNK_TIMEOUT,
-            self.http.get(self.endpoint.media_url(media_id)).send(),
+            self.apply_auth(self.http.get(self.endpoint.media_url(media_id)))
+                .send(),
         )
         .await
         .map_err(|_| format!("GET media/{media_id} timed out"))?
@@ -839,8 +1066,7 @@ impl MediaClient {
         media_id: Option<&str>,
     ) -> Result<(), String> {
         let resp = self
-            .http
-            .post(self.endpoint.media_stop_url())
+            .apply_auth(self.http.post(self.endpoint.media_stop_url()))
             .timeout(Duration::from_secs(3))
             .json(&MediaStopBody { channel, media_id })
             .send()
@@ -865,8 +1091,7 @@ impl MediaClient {
     ) -> Result<(), String> {
         let ttl_sec = ttl_sec.filter(|t| t.is_finite());
         let resp = self
-            .http
-            .post(self.endpoint.cards_url())
+            .apply_auth(self.http.post(self.endpoint.cards_url()))
             .timeout(Duration::from_secs(3))
             .json(&CardCreateBody {
                 card_id,
@@ -917,16 +1142,33 @@ mod tests {
             ep.cards_url(),
             "http://127.0.0.1:8765/api/sessions/default/cards"
         );
+        assert_eq!(ep.health_url(), "http://127.0.0.1:8765/api/health");
+        assert_eq!(ep.sessions_url(), "http://127.0.0.1:8765/api/sessions");
+        assert_eq!(
+            ep.session_url(),
+            "http://127.0.0.1:8765/api/sessions/default"
+        );
+        assert_eq!(ep.server_url(), "http://127.0.0.1:8765");
+        assert_eq!(ep.session_id(), "default");
+        assert_eq!(ep.auth_token(), None);
         assert_eq!(eos_control_json(), r#"{"type":"eos"}"#);
-        assert!(build_ws_request(&ep.events_ws_url(None))
-            .unwrap()
-            .headers()
-            .get("Origin")
-            .is_none());
+        let ws_req = build_ws_request(&ep, &ep.events_ws_url(None)).unwrap();
+        assert!(ws_req.headers().get("Origin").is_none());
+        assert!(ws_req.headers().get(WS_AUTHORIZATION).is_none());
 
         let ep2 = ServerEndpoint::new("https://a.example:8443/pfx/", "team 1").unwrap();
         let expected_pfx = "wss://a.example:8443/pfx/ws/sessions/team%201/audio/ptt?role=query";
         assert_eq!(ep2.audio_ws_url("ptt", TrackRole::Query), expected_pfx);
+        assert_eq!(ep2.health_url(), "https://a.example:8443/pfx/api/health");
+        assert_eq!(
+            ep2.sessions_url(),
+            "https://a.example:8443/pfx/api/sessions"
+        );
+        assert_eq!(
+            ep2.session_url(),
+            "https://a.example:8443/pfx/api/sessions/team%201"
+        );
+        assert_eq!(ep2.server_url(), "https://a.example:8443/pfx");
         let ipv6 = ServerEndpoint::new("ws://[::1]:8765", "s1").unwrap();
         assert_eq!(
             ipv6.media_stop_url(),
@@ -1015,7 +1257,7 @@ mod tests {
             let _ = listener.accept().await;
         });
         let ep = ServerEndpoint::new(&format!("https://127.0.0.1:{port}"), "default").unwrap();
-        let err = connect_async(build_ws_request(&ep.events_ws_url(None)).unwrap())
+        let err = connect_async(build_ws_request(&ep, &ep.events_ws_url(None)).unwrap())
             .await
             .expect_err("raw TCP EOF must fail TLS handshake");
         let _ = accept.await;
@@ -1068,7 +1310,7 @@ mod tests {
         });
 
         let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
-        let req = build_ws_request(&ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
+        let req = build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
         let t0 = Instant::now();
         let err = connect_ws_with_timeout(req, Duration::from_millis(50))
             .await
@@ -1222,5 +1464,155 @@ mod tests {
 
         assert_eq!(captured[1].1["card_id"], "alert-io-sys");
         assert_eq!(captured[1].1["ttl_sec"], 0.0);
+    }
+
+    async fn read_http_head(sock: &tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                return std::str::from_utf8(&raw[..hdr_end]).unwrap().to_string();
+            }
+            sock.readable().await.unwrap();
+            match sock.try_read(&mut tmp) {
+                Ok(0) => panic!("unexpected EOF reading HTTP request"),
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+    }
+
+    async fn write_http_json(sock: &tokio::net::TcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let bytes = resp.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            sock.writable().await.unwrap();
+            match sock.try_write(&bytes[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("write error: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_token_injects_bearer_header_on_ws_and_http_and_redacts_debug() {
+        let ep = ServerEndpoint::new("http://127.0.0.1:8765", "default")
+            .unwrap()
+            .with_auth_token(Some("  secret-token-42  ".into()));
+        assert_eq!(ep.auth_token(), Some("secret-token-42"));
+        let dbg = format!("{ep:?}");
+        assert!(
+            !dbg.contains("secret-token-42"),
+            "Debug output must redact auth token: {dbg}"
+        );
+        assert!(dbg.contains("<redacted>"));
+
+        let ws_req = build_ws_request(&ep, &ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
+        assert_eq!(
+            ws_req
+                .headers()
+                .get(WS_AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret-token-42")
+        );
+        assert!(ws_req.headers().get("Origin").is_none());
+
+        // Blank token clears auth header cleanly.
+        let blank_ep = ep.clone().with_auth_token(Some("   ".into()));
+        assert_eq!(blank_ep.auth_token(), None);
+        assert!(build_ws_request(&blank_ep, &blank_ep.events_ws_url(None))
+            .unwrap()
+            .headers()
+            .get(WS_AUTHORIZATION)
+            .is_none());
+
+        // Invalid token characters fail without echoing the secret.
+        let bad_ep = ep.clone().with_auth_token(Some("bad\r\nsecret".into()));
+        let ws_err = build_ws_request(&bad_ep, &bad_ep.events_ws_url(None)).unwrap_err();
+        assert!(!ws_err.contains("secret"));
+        let http_err = MediaClient::new(bad_ep).err().unwrap();
+        assert!(!http_err.contains("secret"));
+
+        // Verify check_server sends Bearer auth to both /api/health and /api/sessions.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for (path_expect, body) in [
+                (
+                    "GET /api/health HTTP/",
+                    r#"{"status":"ok","version":"0.3.1rc1"}"#,
+                ),
+                (
+                    "GET /api/sessions HTTP/",
+                    r#"{"sessions":["default","interview-1"]}"#,
+                ),
+            ] {
+                let (sock, _) = listener.accept().await.unwrap();
+                let head = read_http_head(&sock).await;
+                assert!(
+                    head.starts_with(path_expect),
+                    "expected {path_expect}, got {head}"
+                );
+                write_http_json(&sock, "200 OK", body).await;
+                heads.push(head);
+            }
+            heads
+        });
+
+        let live_ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default")
+            .unwrap()
+            .with_auth_token(Some("secret-token-42".into()));
+        let client = MediaClient::new(live_ep).unwrap();
+        let res = client.check_server().await;
+        assert_eq!(
+            res,
+            ServerCheckResult {
+                ok: true,
+                version: Some("0.3.1rc1".into()),
+                sessions: vec!["default".into(), "interview-1".into()],
+                error: None,
+            }
+        );
+
+        let heads = server.await.unwrap();
+        for head in heads {
+            assert!(
+                head.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer secret-token-42")),
+                "missing Bearer header in HTTP request:\n{head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_server_reports_http_errors_cleanly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (sock1, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&sock1).await;
+            write_http_json(&sock1, "200 OK", r#"{"status":"ok","version":"0.3.1rc1"}"#).await;
+
+            let (sock2, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&sock2).await;
+            write_http_json(&sock2, "401 Unauthorized", r#"{"detail":"missing token"}"#).await;
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
+        let client = MediaClient::new(ep).unwrap();
+        let res = client.check_server().await;
+        server.await.unwrap();
+
+        assert!(!res.ok);
+        assert_eq!(res.version.as_deref(), Some("0.3.1rc1"));
+        assert!(res.sessions.is_empty());
+        assert!(res.error.as_deref().unwrap_or("").contains("401"));
     }
 }
