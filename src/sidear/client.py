@@ -440,7 +440,9 @@ def format_transcript(data: dict[str, Any]) -> str:
             label = f"{label} [{role}]"
         delta = " [delta]" if not seg.get("is_final", True) else ""
         text = " ".join(str(seg.get("text", "")).split())
-        lines.append(f"[{ts}] (seq={seg.get('seq', 0)}) {label}: {text}{delta}")
+        seg_id = str(seg.get("seg_id") or "").strip()
+        meta = f"seq={seg.get('seq', 0)}, seg={seg_id}" if seg_id else f"seq={seg.get('seq', 0)}"
+        lines.append(f"[{ts}] ({meta}) {label}: {text}{delta}")
     return "\n".join(lines)
 
 

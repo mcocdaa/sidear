@@ -131,6 +131,8 @@ class GateRunner:
         finally:
             self._pending = None
             self._idle_event.set()
+            if self._task is asyncio.current_task():
+                self._task = None
 
     async def _run_fifo(self) -> None:
         try:
@@ -149,6 +151,8 @@ class GateRunner:
             pass
         finally:
             self._idle_event.set()
+            if self._task is asyncio.current_task():
+                self._task = None
 
     async def wait_idle(self) -> None:
         if not self.is_idle():
