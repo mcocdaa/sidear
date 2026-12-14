@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 from sidear.cli import build_serve_app
 from sidear.core import SessionContext, SidearRuntime
 from sidear.diagnostics import IncidentRecorder, expire_clips
+from sidear.processors.deepseek_asr import DeepSeekASRProcessor
 from sidear.quality import SessionQuality
 from sidear.server import create_app
 
@@ -192,17 +193,108 @@ async def test_fallback_onsets_survive_clock_correction_but_explicit_onsets_win(
     await ctx.close()
 
 
-@pytest.mark.parametrize("kind", ["speaker_burst", "possible_echo", "no_final", "asr_failure"])
+@pytest.mark.parametrize("diarize", [False, True])
+async def test_delayed_asr_failure_keeps_the_failed_audio_not_later_speech(tmp_path, diarize):
+    failed_audio = b"\x00\x12" * 8000
+    other_audio = b"\x00\x09" * 8000
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(request):
+        if failed_audio in request.content:
+            started.set()
+            await release.wait()
+            return httpx.Response(400)
+        return httpx.Response(200, json={"text": "ok"})
+
+    def split(pcm, track, rate):
+        if track == "mic":
+            return [(0, 8000, "spk_1"), (8000, 16000, "spk_2")]
+        return [(0, len(pcm) // 2, "spk_1")]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        asr = DeepSeekASRProcessor(
+            api_key="offline",
+            http_client=client,
+            emit_deltas=False,
+            turn_splitter=split if diarize else None,
+        )
+        rt = SidearRuntime().add_processor(asr)
+        ctx = rt.ctx
+        monitor = SessionQuality(rt, tmp_path)
+        rt.add_sink(monitor)
+        await rt.start()
+        try:
+            await ctx.push_audio("mic", other_audio + failed_audio)
+            await ctx.end_track("mic")
+            await asyncio.wait_for(started.wait(), 2)
+            # Advance the sample clock well beyond the recording window before HTTP fails.
+            await ctx.push_audio("mic", bytes(32_000 * 32))
+            await ctx.push_audio("sys", other_audio)
+            await ctx.end_track("sys")
+            await ctx.bus.drain()
+        finally:
+            release.set()
+            await rt.stop()
+    state = monitor.snapshot()
+    assert state["tracks"]["mic"]["failures"] == 1
+    assert state["tracks"]["sys"]["failures"] == 0
+    assert state["tracks"]["sys"]["finals"] == 1
+    assert state["tracks"]["mic"]["finals"] == int(diarize)
+    assert state["markers"][0]["reason"] == "asr_failure"
+    assert state["markers"][0]["trigger_track"] == "mic"
+    (folder,) = tmp_path.iterdir()
+    with wave.open(str(folder / "mic.wav")) as f:
+        assert failed_audio in f.readframes(f.getnframes())
+    meta = json.loads((folder / "incident.json").read_text())
+    assert meta["tracks"]["mic"]["center"] == (0.75 if diarize else 0.5)
+    assert ctx.get_card("alert-asr-gap-mic") is not None
+
+
+async def test_preview_and_private_request_failures_are_not_missing_captions(tmp_path):
+    replies = iter(
+        [
+            httpx.Response(400),
+            httpx.Response(200, json={"text": "ok"}),
+            httpx.Response(400),
+            httpx.Response(200, json={"text": ""}),
+        ]
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(replies))) as client:
+        asr = DeepSeekASRProcessor(api_key="offline", http_client=client, emit_deltas=True)
+        rt = SidearRuntime().add_processor(asr)
+        monitor = SessionQuality(rt, tmp_path)
+        rt.add_sink(monitor)
+        ctx = rt.ctx
+        await rt.start()
+        try:
+            await ctx.push_audio("mic", b"\x00\x12" * 32_000)
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            await ctx.end_track("mic")
+            await ctx.bus.drain()
+            await asr.wait_idle()
+            for track, role in (("ptt", "query"), ("sys", "ambient")):
+                await ctx.push_audio(track, b"\x00\x10" * 8000, role=role)
+                await ctx.end_track(track)
+                await ctx.bus.drain()
+                await asr.wait_idle()
+        finally:
+            await rt.stop()
+    state = monitor.snapshot()
+    assert asr.request_count == 4 and asr.error_count == 2
+    assert state["tracks"]["mic"]["finals"] == 1
+    assert state["tracks"]["sys"]["finals"] == 0
+    assert set(state["tracks"]) == {"sys", "mic"}
+    assert all(t["failures"] == 0 for t in state["tracks"].values())
+    assert not state["markers"] and not list(tmp_path.iterdir())
+    assert not any("asr_gap" in event.payload for event in ctx.bus.history())
+
+
+@pytest.mark.parametrize("kind", ["speaker_burst", "possible_echo", "no_final"])
 async def test_automatic_diagnostics_are_bounded(tmp_path, kind):
     rt = SidearRuntime()
     ctx = rt.ctx
     monitor = SessionQuality(rt, tmp_path)
-    if kind == "asr_failure":
-        from sidear.processors.deepseek_asr import DeepSeekASRProcessor
-
-        ds = DeepSeekASRProcessor(api_key="offline")
-        rt.add_processor(ds)
-        ds._failed_request("sys")
     await monitor.start(ctx)
     try:
         for track in ("mic", "sys"):

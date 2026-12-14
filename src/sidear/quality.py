@@ -13,7 +13,7 @@ from typing import Any
 from sidear.core.base import SidearRuntime, Sink
 from sidear.core.models import Event, EventType, TrackRole
 from sidear.core.session import SessionContext
-from sidear.diagnostics import TRACKS, IncidentRecorder
+from sidear.diagnostics import TRACKS, AudioPosition, IncidentRecorder
 from sidear.health import watch_asr_health
 from sidear.processors.deepseek_asr import pcm16_rms
 
@@ -34,7 +34,7 @@ class TrackStats:
 
 class SessionQuality(Sink):
     id = "quality"
-    subscribes = (EventType.AUDIO_CHUNK, EventType.TRANSCRIPT_FINAL)
+    subscribes = (EventType.AUDIO_CHUNK, EventType.TRANSCRIPT_FINAL, EventType.CARD_EMIT)
 
     def __init__(self, runtime: SidearRuntime, directory: Path | None = None):
         self.runtime: SidearRuntime | None = runtime
@@ -75,30 +75,28 @@ class SessionQuality(Sink):
             "markers": [m.public() for m in self.recorder.markers] if self.recorder else [],
         }
 
-    def _check_failures(self, ctx: SessionContext) -> None:
-        if self.runtime is None:
-            return
-        for track, stats in self.tracks.items():
-            count = sum(
-                getattr(p, "track_failures", {}).get(track, 0) for p in self.runtime.processors
-            )
-            if count > stats.failures:
-                stats.failures = count
-                if self.recorder:
-                    self.recorder.automatic(ctx, self.last_audio, "asr_failure")
-
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         payload = event.payload
-        track = payload["track"]
+        track = payload.get("track")
         if track not in TRACKS or ctx.audio.track_role(track) != TrackRole.AMBIENT:
             return
         stats = self.tracks.setdefault(track, TrackStats())
         rec = self.recorder
+        if event.type == EventType.CARD_EMIT:
+            gap = payload.get("asr_gap")
+            if not gap:
+                return
+            stats.failures += 1
+            if rec:
+                half = (gap["t_end"] - gap["t_start"]) / 2
+                onset = gap["t_session"]
+                position = AudioPosition(
+                    track, gap["t_start"] + half, None if onset is None else onset + half
+                )
+                rec.automatic(ctx, self.last_audio, "asr_failure", position=position)
+            return
         if event.type == EventType.AUDIO_CHUNK:
-            previous = self.last_audio.get(track)
             self.last_audio[track] = event.ts
-            if previous is None or int(previous) != int(event.ts):
-                self._check_failures(ctx)
             try:
                 pcm = ctx.audio.read_pcm(payload["audio_ref"])
             except (IndexError, KeyError):
@@ -109,7 +107,8 @@ class SessionQuality(Sink):
                 stats.last_voice = event.ts
                 if stats.voice_since is not None and event.ts - stats.voice_since >= 30:
                     if rec and not stats.stalled:
-                        rec.automatic(ctx, self.last_audio, "no_final")
+                        position = AudioPosition(track, payload["t_end"], payload.get("t_session"))
+                        rec.automatic(ctx, self.last_audio, "no_final", position=position)
                     stats.stalled = True
             return
 
@@ -139,7 +138,6 @@ class SessionQuality(Sink):
             self.watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.watcher
-        self._check_failures(ctx)
         self.runtime = None
         if self.recorder:
             await self.recorder.close()

@@ -45,12 +45,22 @@ async def cleanup_loop(directory: Path) -> None:
         await asyncio.sleep(3600)
 
 
+@dataclass(frozen=True)
+class AudioPosition:
+    """One instant on the source track and on the shared session clock."""
+
+    track: str
+    t_track: float
+    t_session: float | None
+
+
 @dataclass
 class Marker:
     marker_id: str
     reason: str
     seg_id: str | None
     centers: dict[str, float]
+    trigger_track: str | None = None
     status: str = "pending"
 
     def public(self) -> dict[str, Any]:
@@ -58,6 +68,7 @@ class Marker:
             "marker_id": self.marker_id,
             "reason": self.reason,
             "seg_id": self.seg_id,
+            "trigger_track": self.trigger_track,
             "status": self.status,
         }
 
@@ -93,9 +104,10 @@ class IncidentRecorder:
         last_audio: dict[str, float],
         reason: str = "manual",
         seg_id: str | None = None,
+        *,
+        position: AudioPosition | None = None,
     ) -> Marker:
-        """Anchor a selected final to its track clock, not the delayed ASR response time."""
-        seg = None
+        """Use the original speech clock for both selected and missing captions."""
         if seg_id is not None:
             seg = next((s for s in ctx.segments if s.seg_id == seg_id and s.is_final), None)
             if (
@@ -104,14 +116,15 @@ class IncidentRecorder:
                 or ctx.audio.track_role(seg.track) != TrackRole.AMBIENT
             ):
                 raise KeyError(seg_id)
+            position = AudioPosition(seg.track, seg.t_start, seg.t_session)
         if len(self.markers) >= MAX_CLIPS:
             raise OverflowError("Session incident limit reached")
         centers = {}
         # Track clocks can start at different times. Align the other track by
         # its last received frame, never by copying a byte offset between tracks.
-        target = (
-            ctx.created_at + seg.t_session if seg and seg.t_session is not None else time.time()
-        )
+        target = time.time()
+        if position and position.t_session is not None:
+            target = ctx.created_at + position.t_session
         for track in TRACKS:
             if track not in last_audio or ctx.audio.track_role(track) != TrackRole.AMBIENT:
                 continue
@@ -120,9 +133,11 @@ class IncidentRecorder:
             offset = target - last_audio[track]
             # "Now" refers to the latest received sample. Do not count the HTTP
             # request transit time as speech between this sample and the next.
-            center = ref.end_byte / bps + (0.0 if seg is None and abs(offset) < 0.5 else offset)
-            if seg and track == seg.track:
-                center = seg.t_start
+            center = ref.end_byte / bps + (
+                0.0 if position is None and abs(offset) < 0.5 else offset
+            )
+            if position and track == position.track:
+                center = position.t_track
                 if center < ref.start_byte / bps:
                     raise IndexError("Audio has expired")
             if (
@@ -130,9 +145,9 @@ class IncidentRecorder:
                 and center - PRE_SECONDS < ref.end_byte / bps
             ):
                 centers[track] = max(0.0, center)
-        if not centers or (seg and seg.track not in centers):
+        if not centers or (position and position.track not in centers):
             raise ValueError("No ambient audio available")
-        marker = Marker(uuid4().hex, reason, seg_id, centers)
+        marker = Marker(uuid4().hex, reason, seg_id, centers, position.track if position else None)
         self.markers.append(marker)
         task = asyncio.create_task(
             self._save(ctx, marker, max(0, target + POST_SECONDS + 0.3 - time.time()))
@@ -147,12 +162,14 @@ class IncidentRecorder:
         last_audio: dict[str, float],
         reason: str,
         seg_id: str | None = None,
+        *,
+        position: AudioPosition | None = None,
     ) -> None:
         now = time.monotonic()
         if now - self._last_auto < 60 or len(self.markers) >= MAX_CLIPS - 5:
             return
         try:
-            self.mark(ctx, last_audio, reason, seg_id)
+            self.mark(ctx, last_audio, reason, seg_id, position=position)
         except (ValueError, KeyError, IndexError):
             return
         self._last_auto = now

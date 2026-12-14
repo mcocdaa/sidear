@@ -13,10 +13,12 @@
 | 上传两轨 | `WS /ws/sessions/{id}/audio/{track}?sample_rate=48000` | `mic`、`sys` 各一个连接，二进制单声道 PCM16LE，采样率必须与实际上传一致。私有提问用另一轨并传 `role=query`。 |
 | 质量状态 | `GET /api/sessions/{id}/quality` | `{"diagnostics":false,"tracks":{},"markers":[]}`。可每 2 秒读取。各轨含 `last_audio_age_sec`、`last_final_age_sec`、`finals`、`speakers`、`unresolved`、`failures`（DeepSeek 最终失败次数）和 `stalled`（连续有声音但 30 秒无定稿，同轨恢复定稿后清除）。无数据的时间为 null。 |
 | 标记异常 | `POST /api/sessions/{id}/markers`，传 `{}` 或 `{"seg_id":"sys_1"}` | 202 返回 `marker_id`、`reason`、`status`。轮询 quality 观察 pending → saved / failed。409 表示未开启、会话已结束或无可用音频，410 表示音频过期，429 表示超限。 |
-| 结束 | 两轨各发送文本 `{"type":"eos"}`，客户端主动关闭两条音频连接并等待关闭完成，再 `POST /api/sessions/{id}/finish` | EOS 本身不会关闭长连接。结束请求可重试。等服务器处理最后一句，返回最终快照。事件流断开后读取一次快照确认结束。 |
+| 结束 | 两轨各发送文本 `{"type":"eos"}`，客户端主动关闭两条音频连接并等待关闭完成，再 `POST /api/sessions/{id}/finish` | EOS 本身不会关闭长连接。结束请求可重试。等服务器处理最后一句，返回最终快照。正常结束时，字幕 WS 以 1000 关闭，SSE 到达 EOF。取一次快照，确认 `status=finished` 后停止重连。 |
 | 释放 | `DELETE /api/sessions/{id}` | 确认无需再看或导出后释放内存，已落盘的归档保留。 |
 
 快照中的 `permissions` 分别用 `edit_speakers`、`send_input` 和 `flag_anomaly` 控制可用操作。只读手机的 `viewer_role` 为 `viewer`。只有本场开启诊断且调用者可以标记时，快照才返回 `capabilities.diagnostics=true` 和 `capabilities.diagnostics_path="/markers"`。该路径相对于 `/api/sessions/{id}`。服务支持诊断不代表本场已开启。
+
+DeepSeek 定稿请求最终失败时，桌面会收到 `alert-asr-gap-{track}` 提示卡。事件的 `asr_gap` 含轨内起止秒数 `t_start`、`t_end` 及会话内起点 `t_session`。质量统计的 `failures` 按丢失的定稿段计数。临时预览、按键提问和成功重试不计入。标记中的 `trigger_track` 指触发标记的音轨，手动标记当前时刻时为空。
 
 ## 配对
 

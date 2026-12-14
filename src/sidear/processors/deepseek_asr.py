@@ -133,11 +133,6 @@ class DeepSeekASRProcessor(Processor):
         self._seg_counter = 0
         self.request_count = 0
         self.error_count = 0
-        self.track_failures: dict[str, int] = {}
-
-    def _failed_request(self, track: str) -> str:
-        self.track_failures[track] = self.track_failures.get(track, 0) + 1
-        return ""
 
     def __repr__(self) -> str:
         return (
@@ -401,6 +396,8 @@ class DeepSeekASRProcessor(Processor):
                 text = await self._transcribe_pcm(pcm, track, sample_rate=sample_rate)
                 if wait_for is not None and not wait_for.done():
                     await asyncio.wait({wait_for})
+                if text is None and event_type == EventType.TRANSCRIPT_FINAL:
+                    await self._report_gap(ctx, track, t_start, t_end, t_session)
                 if not text or (stale_check is not None and stale_check()):
                     return
                 if role == TrackRole.QUERY:
@@ -477,6 +474,15 @@ class DeepSeekASRProcessor(Processor):
             emitted = 0
             for (start, end, speaker), request in zip(turns, requests, strict=True):
                 text = await request
+                onset = None if t_session is None else t_session + start / sample_rate
+                if text is None:
+                    await self._report_gap(
+                        ctx,
+                        track,
+                        t_start + start / sample_rate,
+                        t_start + end / sample_rate,
+                        onset,
+                    )
                 if not text:
                     continue
                 await ctx.emit_transcript(
@@ -486,10 +492,29 @@ class DeepSeekASRProcessor(Processor):
                     text=text,
                     t_start=t_start + start / sample_rate,
                     t_end=t_start + end / sample_rate,
-                    t_session=None if t_session is None else t_session + start / sample_rate,
+                    t_session=onset,
                     source=self.id,
                 )
                 emitted += 1
+
+    async def _report_gap(
+        self, ctx: SessionContext, track: str, start: float, end: float, onset: float | None
+    ) -> None:
+        """Report only lost ambient finals, with the audio interval before any HTTP delay."""
+        await ctx.emit(
+            EventType.CARD_EMIT,
+            source=self.id,
+            payload={
+                "card_id": f"alert-asr-gap-{track}",
+                "plugin": "health",
+                "kind": "warning",
+                "title": f"Missing caption ({track})",
+                "body": f"Transcription failed for {end - start:.1f}s of audio on {track}.",
+                "ttl_sec": 30,
+                "track": track,
+                "asr_gap": {"t_start": start, "t_end": end, "t_session": onset},
+            },
+        )
 
     def _split_done(self, job: asyncio.Task[list[tuple[int, int, str]]]) -> None:
         self._split_lock.release()
@@ -498,7 +523,8 @@ class DeepSeekASRProcessor(Processor):
 
     async def _transcribe_pcm(
         self, pcm: bytes, track: str, *, sample_rate: int = SAMPLE_RATE
-    ) -> str:
+    ) -> str | None:
+        """Return None for a failed request and an empty string for recognized silence."""
         # Bound queueing, all HTTP phases and backoff together. Subsequent finals
         # are published in order, so a single stuck request would stall the track.
         try:
@@ -509,9 +535,9 @@ class DeepSeekASRProcessor(Processor):
             logger.warning(
                 "DeepSeek ASR deadline exceeded on %s (%gs)", track, self.request_budget_sec
             )
-            return self._failed_request(track)
+            return None
 
-    async def _request_transcript(self, pcm: bytes, track: str, sample_rate: int) -> str:
+    async def _request_transcript(self, pcm: bytes, track: str, sample_rate: int) -> str | None:
         raw_key = self._api_key if self._api_key is not None else os.environ.get("DEEPSEEK_API_KEY")
         api_key = (raw_key or "").strip()
         if not api_key:
@@ -539,7 +565,7 @@ class DeepSeekASRProcessor(Processor):
                 self.error_count += 1
                 if attempt + 1 >= attempts:
                     logger.warning("DeepSeek ASR transport error (%s): %s", type(exc).__name__, exc)
-                    return self._failed_request(track)
+                    return None
                 await self._backoff_sleep(attempt)
                 continue
 
@@ -552,7 +578,7 @@ class DeepSeekASRProcessor(Processor):
                     return payload["text"].strip()
                 self.error_count += 1
                 logger.warning("DeepSeek ASR returned invalid transcript data on %s", track)
-                return self._failed_request(track)
+                return None
 
             self.error_count += 1
             trace_id = resp.headers.get("x-ds-trace-id", "-")
@@ -572,8 +598,8 @@ class DeepSeekASRProcessor(Processor):
                 continue
 
             logger.error("DeepSeek ASR HTTP %d (trace=%s): %s", resp.status_code, trace_id, err_msg)
-            return self._failed_request(track)
-        return ""
+            return None
+        return None
 
     async def _backoff_sleep(self, attempt: int, retry_after_header: str | None = None) -> None:
         delay: float | None = None
