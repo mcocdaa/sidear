@@ -103,7 +103,7 @@ class AccessMiddleware:
     def _allowed(device: Device, method: str, path: str) -> bool:
         sid = device.session_id
         if sid is None:
-            return path != "/api/invites"
+            return path not in {"/api/invites", "/api/devices"}
         return (method, path) in {
             ("GET", f"/api/sessions/{sid}/snapshot"),
             ("GET", f"/api/sessions/{sid}/transcript"),
@@ -167,6 +167,20 @@ def install_pairing(app: FastAPI, sessions: SessionManager, token_file: Path) ->
             "session_id": sid,
             "token": token,
             "device_id": device.device_id,
+        }
+
+    @app.get("/api/devices")
+    async def devices(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "devices": [
+                {
+                    "device_id": device.device_id,
+                    "role": "viewer" if device.session_id is not None else "desktop",
+                    "session_id": device.session_id,
+                }
+                for device in pairing.devices.values()
+            ]
         }
 
     @app.delete("/api/devices/{device_id}")

@@ -147,9 +147,12 @@ sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (b
 | `sidear wait` | Block on live SSE until new finalized segments arrive & pause (or timeout), returning incremental transcript with `seg=<seg_id>` | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | Rename, set role/color, merge/unmerge a speaker, or reassign individual segment(s) | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
-| `sidear help [COMMAND]` | Print command overview or detailed subcommand help & startup examples | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|help]` |
+| `sidear pair ACTION [ID]` | Invite a desktop or viewer, list devices or revoke access | `desktop\|viewer SESSION_ID\|list\|revoke DEVICE_ID` with `--token-file FILE [--server URL] [--json]` |
+| `sidear help [COMMAND]` | Print command overview or detailed subcommand help & startup examples | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|pair\|help]` |
 
 **App server**
+
+Use `sidear help pair` to issue one-use desktop and viewer codes, list paired devices or revoke access.
 
 Desktop and mobile clients share the [session API](design/app-api.md). The server supports `--access-token-file FILE` for pairing and `--diagnostics-dir DIR` to permit per-session incident recording. Both are off by default. See [Docker setup and privacy settings](deploy/README.md).
 

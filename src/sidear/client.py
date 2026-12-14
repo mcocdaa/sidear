@@ -146,6 +146,18 @@ class SidearClient:
         data = resp.json()
         return [str(item) for item in data.get("sessions", [])]
 
+    async def create_invite(self, session_id: str | None = None) -> dict[str, Any]:
+        path = "/api/invites"
+        if session_id is not None:
+            path = f"/api/sessions/{quote(session_id, safe='')}/invites"
+        return (await self._request("POST", path, session_id=session_id)).json()
+
+    async def list_devices(self) -> list[dict[str, Any]]:
+        return (await self._request("GET", "/api/devices")).json()["devices"]
+
+    async def revoke_device(self, device_id: str) -> None:
+        await self._request("DELETE", f"/api/devices/{quote(device_id, safe='')}")
+
     async def get_transcript(
         self,
         session_id: str,

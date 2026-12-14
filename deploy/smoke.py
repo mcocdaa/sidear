@@ -11,24 +11,27 @@ import httpx
 import websockets
 
 
-async def pair(c: httpx.AsyncClient, path: str, auth: dict[str, str]) -> dict:
-    invitation = (await c.post(path, headers=auth)).raise_for_status().json()
-    body = {"code": invitation["code"]}
+async def pair(c: httpx.AsyncClient, code: str) -> dict:
+    body = {"code": code}
     result = (await c.post("/api/pair", json=body)).raise_for_status().json()
     assert (await c.post("/api/pair", json=body)).status_code == 401
     return result
 
 
-async def stream_checks(c: httpx.AsyncClient, admin: dict[str, str]) -> None:
+async def stream_checks(c: httpx.AsyncClient, owner_file: Path) -> None:
     """Exercise phone catch-up, capture handover and the last caption over real sockets."""
-    desktop = await pair(c, "/api/invites", admin)
+    code = subprocess.check_output(
+        ["sidear", "pair", "desktop", "--token-file", str(owner_file)], text=True, timeout=8
+    )
+    desktop = await pair(c, code.strip())
     assert desktop["role"] == "desktop"
     auth = {"Authorization": f"Bearer {desktop['token']}"}
     sid = (await c.post("/api/sessions", headers=auth)).raise_for_status().json()["session_id"]
     base = f"/api/sessions/{sid}"
     ws = f"ws://127.0.0.1:8765/ws/sessions/{sid}"
     audio = ws + "/audio/sys?sample_rate=16000"
-    viewer = await pair(c, base + "/invites", auth)
+    invitation = (await c.post(base + "/invites", headers=auth)).raise_for_status().json()
+    viewer = await pair(c, invitation["code"])
     assert viewer["role"] == "viewer" and viewer["session_id"] == sid
     cookie = {"Cookie": f"sidear_view={c.cookies['sidear_view']}"}
     assert (await c.post(base + "/finish")).status_code == 403
@@ -93,8 +96,8 @@ async def check(root: Path, token: str) -> None:
             await asyncio.sleep(0.1)
         assert "text/html" in (await c.get("/")).headers["content-type"]
         assert (await c.get("/api/sessions")).status_code == 401
-        async with asyncio.timeout(12):
-            await stream_checks(c, auth)
+        async with asyncio.timeout(20):
+            await stream_checks(c, root / "token")
         c.headers.update(auth)
         for capture in (True, False):
             resp = await c.post("/api/sessions", json={"diagnostics": capture})

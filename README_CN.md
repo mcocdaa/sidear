@@ -147,9 +147,12 @@ sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（b
 | `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回（每行含 `seg=<seg_id>`，替代轮询） | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | 重命名、设置角色/颜色、合并/解并说话人，或单段改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
-| `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|help]` |
+| `sidear pair ACTION [ID]` | 生成桌面或只读手机配对码、列出设备、撤销授权 | `desktop\|viewer SESSION_ID\|list\|revoke DEVICE_ID`，附加 `--token-file FILE [--server URL] [--json]` |
+| `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|pair\|help]` |
 
 **App 服务端**
+
+用 `sidear help pair` 查看如何生成桌面或手机一次性配对码、列出已配对设备和撤销授权。
 
 桌面端和手机端共用[会话接口](design/app-api.md)。服务端可使用 `--access-token-file FILE` 开启配对，用 `--diagnostics-dir DIR` 允许新建会话逐场开启异常片段保存。两项默认关闭。参见 [Docker 部署与隐私设置](deploy/README.md)。
 

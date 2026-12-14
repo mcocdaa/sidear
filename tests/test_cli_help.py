@@ -6,7 +6,7 @@ from sidear import cli
 
 
 @pytest.mark.parametrize(
-    "topic", [None, "serve", "replay", "mcp", "read", "wait", "card", "speaker"]
+    "topic", [None, "serve", "replay", "mcp", "read", "wait", "card", "speaker", "pair"]
 )
 def test_help_alias_uses_native_help_without_dotenv(topic, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_dotenv", lambda: pytest.fail("help read local configuration"))

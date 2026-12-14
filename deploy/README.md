@@ -26,19 +26,19 @@ uv run --frozen sidear read --what sessions --token-file "$SIDEAR_HOME/owner.tok
 
 ## 接入与退出
 
-管理凭据保留在服务主机。以下命令输出一个有效期两分钟的桌面配对码。只交给要授权的设备。
+管理凭据保留在服务主机。以下命令在容器里生成一个两分钟内有效的桌面配对码，只交给要授权的设备。
 
 ```bash
-python3 - <<'PY'
-import json, os, urllib.request
-from pathlib import Path
-token = (Path(os.environ['SIDEAR_HOME']) / 'owner.token').read_text().strip()
-port = os.getenv('SIDEAR_PORT', '8765')
-request = urllib.request.Request(f'http://127.0.0.1:{port}/api/invites', method='POST',
-                                 headers={'Authorization': 'Bearer ' + token})
-with urllib.request.urlopen(request, timeout=5) as reply:
-    print(json.load(reply)['code'])
-PY
+docker compose --env-file /dev/null -f deploy/compose.yaml exec sidear sidear pair desktop --token-file /run/secrets/owner
+```
+
+也可以使用服务主机上的 CLI。将 `SESSION_ID` 和 `DEVICE_ID` 替换为本场会话和要撤销的设备编号。列表只显示设备编号、角色和会话范围，包含当前未连接但仍获授权的设备。
+
+```bash
+uv run --frozen sidear help pair
+uv run --frozen sidear pair viewer SESSION_ID --token-file "$SIDEAR_HOME/owner.token"
+uv run --frozen sidear pair list --token-file "$SIDEAR_HOME/owner.token"
+uv run --frozen sidear pair revoke DEVICE_ID --token-file "$SIDEAR_HOME/owner.token"
 ```
 
 桌面与手机客户端按[接口说明](../design/app-api.md)兑换配对码。桌面凭据有主机操作权限，手机只读本场字幕。现有旧版网页和采音 CLI 尚未接入配对界面。远程使用须在同源 HTTPS / WSS 代理后部署，配置代理转发 WebSocket、信任的代理地址与协议头。不要把未启用访问控制的实例开放到公网。

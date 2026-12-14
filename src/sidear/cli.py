@@ -857,8 +857,38 @@ def _make_client(args: argparse.Namespace) -> tuple[SidearClient, str]:
     token_file = getattr(args, "token_file", None)
     if token_file:
         token = token_file.expanduser().read_text(encoding="utf-8").strip()
+        if not token or not token.isascii() or any(c.isspace() for c in token):
+            raise ValueError("Expected one nonempty ASCII token in --token-file.")
         return SidearClient(server_url, token=token), session_id
     return SidearClient(server_url), session_id
+
+
+async def _run_pair(args: argparse.Namespace) -> int:
+    action = args.action
+    target = args.target.strip() if args.target is not None else None
+    if action in ("viewer", "revoke"):
+        if not target or target in (".", "..") or "/" in target:
+            raise ValueError(f"sidear pair {action} requires a valid ID.")
+    elif target is not None:
+        raise ValueError(f"sidear pair {action} takes no ID.")
+    client, _ = _make_client(args)
+    if action == "list":
+        devices = await client.list_devices()
+        if args.as_json:
+            print(json.dumps({"devices": devices}, ensure_ascii=False))
+        elif not devices:
+            print("No paired devices.")
+        else:
+            for d in devices:
+                print(d["device_id"], d["role"], d["session_id"] or "-", sep="\t")
+    elif action == "revoke":
+        assert target is not None
+        await client.revoke_device(target)
+        print('{"ok":true}' if args.as_json else f"Revoked {target}")
+    else:
+        result = await client.create_invite(target)
+        print(json.dumps(result) if args.as_json else result["code"])
+    return 0
 
 
 async def _run_read(args: argparse.Namespace) -> int:
@@ -1326,18 +1356,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reassign specific segment ID(s) to speaker_id (repeatable).",
     )
 
-    for p in (p_read, p_wait, p_card, p_speaker):
-        p.add_argument("--token-file", type=Path, help="Read the server bearer token from FILE.")
+    p_pair = sub.add_parser(
+        "pair",
+        help="Create one-use pairing codes or manage paired devices.",
+        description="Keep pairing codes private. Each code expires after two minutes.",
+        epilog=(
+            "  sidear pair desktop --token-file owner.token\n"
+            "  sidear pair viewer SESSION_ID --token-file owner.token\n"
+            "  sidear pair list --token-file owner.token\n"
+            "  sidear pair revoke DEVICE_ID --token-file owner.token"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_pair.set_defaults(session=None)
+    p_pair.add_argument("action", choices=("desktop", "viewer", "list", "revoke"))
+    p_pair.add_argument("target", nargs="?", metavar="ID", help="Viewer session or revoked device.")
+
+    for p in (p_read, p_wait, p_card, p_speaker, p_pair):
+        p.add_argument(
+            "--token-file", type=Path, required=p is p_pair, help="Read the bearer token from FILE."
+        )
         p.add_argument(
             "--server",
             default=None,
             help="Sidear server URL (default: $SIDEAR_SERVER or http://127.0.0.1:8765).",
         )
-        p.add_argument(
-            "--session",
-            default=None,
-            help="Session ID (default: $SIDEAR_SESSION or default).",
-        )
+        if p is not p_pair:
+            p.add_argument(
+                "--session",
+                default=None,
+                help="Session ID (default: $SIDEAR_SESSION or default).",
+            )
         p.add_argument(
             "--json",
             dest="as_json",
@@ -1389,6 +1438,7 @@ def main(argv: Sequence[str] | None = None, *, load_env: bool = True) -> int:
         "wait": _run_wait,
         "card": _run_card,
         "speaker": _run_speaker,
+        "pair": _run_pair,
     }
     try:
         return asyncio.run(handlers[args.command](args))

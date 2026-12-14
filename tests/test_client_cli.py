@@ -160,6 +160,51 @@ async def test_client_unreachable_and_url_helpers(monkeypatch: pytest.MonkeyPatc
     assert default_server_url() == "http://127.0.0.1:9123"
 
 
+def test_cli_pair_codes_and_device_revocation(tmp_path, monkeypatch, capsys):
+    token = "a" * 40
+    path = tmp_path / "owner.token"
+    path.write_text(token + "\n")
+    sessions = SessionManager()
+    sessions.create("interview")
+    app = create_app(sessions, access_token_file=path)
+    transport = httpx.ASGITransport(app=app)
+    monkeypatch.setattr(
+        "sidear.cli.SidearClient",
+        lambda server, *, token: SidearClient(server, transport=transport, token=token),
+    )
+    monkeypatch.setenv("SIDEAR_SESSION", "unrelated")
+    args = ["--server", "http://test", "--token-file", str(path)]
+
+    def pair(*command):
+        assert cli_main(["pair", *command, *args], load_env=False) == 0
+        output = capsys.readouterr().out.strip()
+        assert token not in output
+        return output
+
+    with TestClient(app) as c:
+        desktop = c.post("/api/pair", json={"code": pair("desktop")}).json()
+        assert desktop["role"] == "desktop"
+        header = {"Authorization": "Bearer " + desktop["token"]}
+        assert c.get("/api/devices", headers=header).status_code == 403
+        invite = json.loads(pair("viewer", "interview", "--json"))
+        assert invite["expires_in"] == 120
+        viewer = c.post("/api/pair", json={"code": invite["code"]}).json()
+        assert viewer["role"] == "viewer" and viewer["session_id"] == "interview"
+        assert c.get("/api/devices").status_code == 403
+        listing = pair("list", "--json")
+        assert desktop["token"] not in listing and viewer["token"] not in listing
+        assert {item["device_id"] for item in json.loads(listing)["devices"]} == {
+            viewer["device_id"],
+            desktop["device_id"],
+        }
+        assert json.loads(pair("revoke", viewer["device_id"], "--json"))["ok"]
+        assert c.get("/api/sessions/interview/snapshot").status_code == 401
+        assert viewer["device_id"] not in pair("list")
+        assert cli_main(["pair", "viewer", *args], load_env=False) == 1
+        assert cli_main(["pair", "desktop", "interview", *args], load_env=False) == 1
+        assert not capsys.readouterr().out
+
+
 def test_cli_read_card_speaker_end_to_end(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
