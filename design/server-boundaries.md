@@ -6,7 +6,7 @@
 
 1. **饮水机原则。** 调用者依赖能力契约。服务启动时选定实现。约束写在接口、文档和可复用的契约测试中。
 2. **保护稳定部分。** 内核只管理音频、事件和运行时生命周期。会话装配、权限、诊断和供应商选择各有一个归属。引入第二种实现时，在已有边界扩展，避免在路由、命令行或内核追加具体实现的条件分支。
-3. **区分测试与交付。** 替身留在测试中。离线演示保留显式的 `--asr mock`。部署镜像默认走真实分人转写，缺少配置时启动失败。旧版 CLI 的 `auto` 选择顺序继续兼容，客户端在采音前核对实际模式。
+3. **区分测试与交付。** 替身留在测试中。离线演示保留显式的 `--asr mock`。所有音频入口默认使用 `deepseek-diarized`。缺少配置时启动失败，客户端在采音前核对实际模式。
 4. **先设计，再交付。** 有结构或契约变化时先更新设计，用同一提交交付代码、说明和契约测试。评审时验证替换实现、错误恢复和私有信息隔离。
 
 ## 依赖关系
@@ -23,13 +23,33 @@ HTTP 层只解析请求、调用会话服务并映射状态码。客户端依赖
 
 鉴权、字幕订阅和采音共用 `streams.wait_for_stream` 管理连接。断线、撤销或正常结束时，先取消剩余任务，再逐个等待退出。直接等待各任务可以保留 ASGI 框架的取消上下文，避免已断开的旧连接影响下一次接入。
 
-## 如何接入实现
+## 单一装配路径
 
-嵌入 Python 服务时，用 `build_serve_app(ServeConfig(...))` 一次完成装配。CLI 使用相同入口。构造函数和存储契约的替换示例见[服务端契约测试](../tests/test_server_boundaries.py)。
+用户选择 → `ServeConfig` → 为每场调用同一转写工厂 → 通过同一个 `SessionManager` 读写状态。启动时的输入源、私有资料和插件只属于初始会话。后续会话使用独立的处理器，诊断仍需逐场同意。HTTP、WebSocket、SSE 和 MCP 共享同一个管理器。
 
-- `asr_factory` 是同步的无参工厂，每次返回独立的 `Processor`。模型加载可在线程中执行，异步资源在 `start` 中打开。内置的命令行选项从 `providers.py` 的工厂表生成。
-- `pairing_store` 与 `access_token_file` 配合使用。未配置凭据却传入配对存储时拒绝启动。每个授权的本地撤销信号只服务于活动连接。
-- `incident_store` 与 `diagnostics_dir` 二选一。仅在开启单场诊断后，录制器才向存储写入完整样本。清理时按 Unix 时间戳传入保留期限。写入异常会把该标记设为 `failed`。
+- `serve`、`replay`、带回放的 `mcp` 和容器使用同一个默认模式。供应商仅由用户选择，环境中的密钥只用于验证所选模式。缺少必要密钥、依赖或模型时报告错误，不切换供应商、不生成演示字幕。无回放的 stdio MCP 不处理音频。
+- `sidear.providers.select_asr` 从目录选择工厂。内置与外部工厂都接收 `emit_deltas` 布尔值，每次返回新的 `Processor`。工厂为 `None` 表示关闭转写。子会话启动失败返回 503，保留已运行的会话。
+- TTS 与 Agent 也只通过选定的工厂创建。关闭 TTS 时，即使设置了密钥或服务地址，也不会启用语音合成。`secretary` 依赖语音合成，需显式选择 `--tts openai` 或离线演示的 `--tts mock`。提示词仅用 `@路径` 读取文件，普通字符串一律视为正文。验收要覆盖显式关闭、缺少可执行文件、同名文件与正文歧义。
+- 终端回放、服务和 stdio MCP 由装配层注册一次运行时，统一启动、清理和回收。回放完成的等待方式由调用方决定。通用 PCM 重采样和能量计算只放在 `core.audio_buffer`，分人无需依赖任何转写供应商。
+- 配对只接收包含管理凭据和存储的 `Pairing`，缺少有效凭据不能启用。诊断只接收 `IncidentStore`。命令行在装配前将文件与目录转换为相应对象，路由无需决定存储方式。存储清理按 Unix 时间戳传入保留期限，样本写入异常会把该标记设为 `failed`。
+
+### 迁移与验收
+
+移除 `--asr auto`。原来依赖自动选择讯飞的启动脚本需指定 `--asr xfyun`。仅转文字用 `--asr deepseek`，离线演示显式用 `--asr mock`。使用默认模式前先按 [README](../README_CN.md) 设置 DeepSeek 密钥、安装 speakers 依赖并放好两个分人模型。
+
+Python 调用者从 `sidear.composition` 导入服务入口。删除直接传关键字参数和从 `sidear.cli` 导入装配函数的用法。无需同时维护旧签名。将 `asr_mode`、`tts_mode` 与 `agent_backend` 分别改成 `asr_factory`、`tts_factory` 与 `agent_factory`。自定义驱动通过相同的工厂创建。原先使用裸路径的提示词需加上 `@` 前缀。以下示例显式关闭转写。
+
+```python
+from sidear.composition import ServeConfig, build_serve_app
+
+app, runtime = build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False))
+```
+
+独立嵌入 HTTP 或 MCP 时，向 `create_app`、`McpBridge` 传入已创建的 `SessionManager`。单场用 `manager.create(id)` 或 `manager.register(ctx)`。传输层不创建隐式会话。正式服务仍由装配层按 `--session` 创建初始会话。
+
+应用新建会话时，统一由客户端生成并提交 `session_id`，保证重试可核对同一场。缺失 ID 时返回 422，重复时返回 409。嵌入和正式服务使用[同一份快照协议](app-api.md)，没有转写器的会话也要声明 `asr_mode=none`，权限由同一策略计算。
+
+验收覆盖旧参数拒绝、不同密钥组合下模式不漂移、显式关闭、每场独立装配、空管理器无隐式会话、权限与诊断替换及失败语义。见[服务端契约测试](../tests/test_server_boundaries.py)。
 
 ## 当前实现的限制
 

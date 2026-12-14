@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import secrets
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -16,7 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sidear.core.models import EventType
 from sidear.core.session import SessionManager
-from sidear.pairing import Device, PairingStore
+from sidear.pairing import Device, Pairing, PairingStore
 from sidear.streams import wait_for_stream
 
 PAIR_TTL = 120
@@ -52,8 +51,6 @@ class SessionAccess:
 
     def project(self, snapshot: dict[str, Any], *, diagnostics: bool) -> dict[str, Any]:
         viewer = self.viewer_session is not None
-        if not viewer and "status" not in snapshot:
-            return snapshot  # Unmanaged SessionContext keeps its original schema.
         if viewer:
             visible = ("session_id", "last_seq", "speakers", "segments", "status", "asr_mode")
             snapshot = {k: snapshot[k] for k in visible if k in snapshot}
@@ -132,13 +129,9 @@ class AccessMiddleware:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
-def install_pairing(
-    app: FastAPI, sessions: SessionManager, token_file: Path, store: PairingStore
-) -> None:
-    owner = token_file.expanduser().read_text(encoding="utf-8").strip()
-    if len(owner) < 32 or not owner.isascii() or any(c.isspace() for c in owner):
-        raise ValueError("Use a random ASCII token of at least 32 characters without spaces")
-    app.add_middleware(AccessMiddleware, owner=owner, store=store)
+def install_pairing(app: FastAPI, sessions: SessionManager, pairing: Pairing) -> None:
+    store = pairing.store
+    app.add_middleware(AccessMiddleware, owner=pairing.owner, store=store)
 
     async def invite(response: Response, sid: str | None) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"

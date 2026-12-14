@@ -42,7 +42,6 @@ from sidear.core import (
     Source,
     TrackRole,
     UserInput,
-    coerce_session_manager,
     pcm16_to_wav_bytes,
 )
 from sidear.server import _normalize_origin, create_app, signal_shutdown
@@ -65,7 +64,10 @@ async def test_snapshot_reports_attached_asr_for_this_session() -> None:
         transport=httpx.ASGITransport(app=create_app(manager)), base_url="http://test"
     ) as client:
         assert (await client.get(path)).json()["asr_mode"] == "deepseek-diarized"
-        assert "asr_mode" not in (await client.get("/api/sessions/external/snapshot")).json()
+        external = (await client.get("/api/sessions/external/snapshot")).json()
+        assert external["asr_mode"] == "none" and external["status"] == "running"
+        assert external["permissions"] == (await client.get(path)).json()["permissions"]
+        assert external["capabilities"] == {"diagnostics": False}
         await rt.attach_processor(MockASRProcessor())
         assert (await client.get(path)).json()["asr_mode"] == "deepseek-diarized + mock"
         await rt.detach_processor(ds)
@@ -957,6 +959,10 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
             "states",
             "cards",
             "inputs",
+            "status",
+            "asr_mode",
+            "permissions",
+            "capabilities",
         }
         assert snap["session_id"] == "s1"
         assert snap["last_seq"] == 0
@@ -1078,13 +1084,8 @@ def test_server_rest_ws_events_and_audio_ingest(tmp_path: Path) -> None:
 
 
 def test_server_strict_404_and_ws_4404_for_unknown_sessions(tmp_path: Path) -> None:
-    # create_app(None) registers "default"; explicit SessionManager serves only its own sessions
-    default_app = create_app(None, web_dist_dir=tmp_path / "no_dist")
-    assert default_app.state.sessions.list_ids() == ["default"]
-
     manager = SessionManager()
     manager.create("only-one")
-    assert coerce_session_manager(manager) is manager
     app = create_app(manager, web_dist_dir=tmp_path / "no_dist")
     assert app.state.sessions.list_ids() == ["only-one"]
 
@@ -1130,9 +1131,10 @@ async def test_server_sse_stream_and_static_serving(tmp_path: Path) -> None:
     (dist_dir / "index.html").write_text("<html><body>Sidear UI</body></html>", encoding="utf-8")
     (dist_dir / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
-    ctx = SessionContext("sse-demo")
+    manager = SessionManager()
+    ctx = manager.create("sse-demo")
     await ctx.emit_card(plugin="p", kind="k", title="Hello SSE", body="Body")
-    app = create_app(ctx, web_dist_dir=dist_dir, sse_heartbeat_sec=0.05)
+    app = create_app(manager, web_dist_dir=dist_dir, sse_heartbeat_sec=0.05)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1484,7 +1486,7 @@ async def test_server_serve_asset_blocks_path_traversal(tmp_path: Path) -> None:
     (dist_dir / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
     (tmp_path / "outside.txt").write_text("OUTSIDE SECRET", encoding="utf-8")
 
-    app = create_app(SessionContext("assets"), web_dist_dir=dist_dir)
+    app = create_app(SessionManager(), web_dist_dir=dist_dir)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         ok = await client.get("/assets/ok.js")
@@ -1508,9 +1510,10 @@ async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_excepti
     loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
 
     try:
-        ctx = SessionContext("sse-shutdown")
+        manager = SessionManager()
+        ctx = manager.create("sse-shutdown")
         await ctx.emit_card(plugin="p", kind="k", title="Before Shutdown", body="Body")
-        app = create_app(ctx, sse_heartbeat_sec=0.05)
+        app = create_app(manager, sse_heartbeat_sec=0.05)
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1532,8 +1535,9 @@ async def test_server_sse_signal_shutdown_exits_without_unretrieved_task_excepti
         assert ": keepalive" in resp.text
 
         # Also test bus stop completing next_task with StopAsyncIteration during shutdown
-        ctx2 = SessionContext("sse-stop-race")
-        app2 = create_app(ctx2, sse_heartbeat_sec=0.03)
+        manager2 = SessionManager()
+        ctx2 = manager2.create("sse-stop-race")
+        app2 = create_app(manager2, sse_heartbeat_sec=0.03)
         transport2 = httpx.ASGITransport(app=app2)
         async with httpx.AsyncClient(transport=transport2, base_url="http://test") as client2:
 

@@ -12,16 +12,8 @@ import httpx
 import pytest
 
 import sidear.processors as processors_pkg
-from sidear.cli import (
-    ServeConfig,
-    _mcp_connect_host,
-    _parse_llm_presets,
-    _SidearUvicornServer,
-    build_parser,
-    build_serve_app,
-    load_dotenv,
-    main,
-)
+from sidear.cli import build_parser, load_dotenv, main
+from sidear.composition import ServeConfig, _mcp_connect_host, build_serve_app
 from sidear.processors import (
     DEFAULT_AGENT_SYSTEM_PROMPT,
     AgentDriver,
@@ -40,6 +32,8 @@ from sidear.processors import (
     make_secretary_processor,
     speak_stream,
 )
+from sidear.providers import AGENT_FACTORIES, TTS_FACTORIES, parse_llm_presets
+from sidear.server import SidearUvicornServer
 from sidear.sinks import JsonlArchiveSink
 
 _API_ENV_VARS = (
@@ -99,7 +93,7 @@ def test_cli_parser_l2_defaults_flags_and_validation(
 
     # Repeatable --llm flags
     rep_args = parser.parse_args(["serve", "--llm", "notes", "--llm", "qa"])
-    assert _parse_llm_presets(rep_args.llm) == ("notes", "qa")
+    assert parse_llm_presets(rep_args.llm) == ("notes", "qa")
 
     # Comma-separated + deduplicated preserving order + repeatable --plugin
     combo_args = parser.parse_args(
@@ -124,7 +118,7 @@ def test_cli_parser_l2_defaults_flags_and_validation(
         ]
     )
     assert combo_args.archive == tmp_path / "arch"
-    assert _parse_llm_presets(combo_args.llm) == ("notes", "secretary", "qa")
+    assert parse_llm_presets(combo_args.llm) == ("notes", "secretary", "qa")
     assert combo_args.tts == "mock"
     assert combo_args.agent == "codex"
     assert combo_args.agent_prompt == "Be concise."
@@ -139,11 +133,13 @@ def test_cli_parser_l2_defaults_flags_and_validation(
         assert "notes, qa, secretary" in err
 
         with pytest.raises(ValueError, match="notes, qa, secretary"):
-            build_serve_app(asr_mode="none", enable_mcp=False, llm_presets=[bad])
+            build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False, llm_presets=[bad]))
 
 
 def test_build_serve_app_default_is_memory_only_and_zero_l2() -> None:
-    _app, runtime = build_serve_app(asr_mode="none", enable_mcp=False, enable_cli_sink=False)
+    _app, runtime = build_serve_app(
+        ServeConfig(asr_factory=None, enable_mcp=False, enable_cli_sink=False)
+    )
     assert runtime.list_plugins() == {"sources": [], "processors": [], "sinks": []}
 
 
@@ -153,42 +149,44 @@ def test_llm_and_tts_credential_fail_fast_and_keyless_local_urls(
 ) -> None:
     _clear_api_env(monkeypatch)
 
-    # --llm secretary without TTS key or custom SIDEAR_TTS_BASE_URL fails fast
-    with pytest.raises(ValueError) as exc_info:
-        build_serve_app(asr_mode="none", enable_mcp=False, llm_presets=["secretary"])
-    msg = str(exc_info.value)
-    assert "SIDEAR_TTS_API_KEY" in msg
-    assert "OPENAI_API_KEY" in msg
-    assert "SIDEAR_TTS_BASE_URL" in msg
-    assert "--tts mock" in msg
+    # The secretary requires an explicit TTS selection, regardless of credentials.
+    with pytest.raises(ValueError, match="--tts openai or --tts mock"):
+        build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False, llm_presets=["secretary"]))
 
     rc = main(["serve", "--asr", "none", "--llm", "secretary"], load_env=False)
     assert rc == 1
-    stderr = capsys.readouterr().err
-    assert "SIDEAR_TTS_API_KEY" in stderr
-    assert "--tts mock" in stderr
+    assert "--tts openai or --tts mock" in capsys.readouterr().err
 
     # --llm notes / qa / secretary --tts mock fail fast against default hosted DeepSeek URL
     for preset in ("notes", "qa"):
         with pytest.raises(ValueError, match="SIDEAR_LLM_API_KEY"):
-            build_serve_app(asr_mode="none", enable_mcp=False, llm_presets=[preset])
+            build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False, llm_presets=[preset]))
     with pytest.raises(ValueError, match="SIDEAR_LLM_API_KEY"):
         build_serve_app(
-            asr_mode="none", enable_mcp=False, llm_presets=["secretary"], tts_mode="mock"
+            ServeConfig(
+                asr_factory=None,
+                enable_mcp=False,
+                llm_presets=["secretary"],
+                tts_factory=TTS_FACTORIES["mock"],
+            )
         )
 
     # --tts openai fails fast against default api.openai.com without key
     with pytest.raises(ValueError, match="SIDEAR_TTS_API_KEY"):
-        build_serve_app(asr_mode="none", enable_mcp=False, tts_mode="openai")
+        build_serve_app(
+            ServeConfig(asr_factory=None, enable_mcp=False, tts_factory=TTS_FACTORIES["openai"])
+        )
 
     # Keyless custom local SIDEAR_LLM_BASE_URL & SIDEAR_TTS_BASE_URL work without API keys
     monkeypatch.setenv("SIDEAR_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
     monkeypatch.setenv("SIDEAR_TTS_BASE_URL", "http://127.0.0.1:8880/v1")
     _app_local, rt_local = build_serve_app(
-        asr_mode="none",
-        enable_mcp=False,
-        llm_presets=["notes", "qa", "secretary"],
-        tts_mode="none",
+        ServeConfig(
+            asr_factory=None,
+            enable_mcp=False,
+            llm_presets=["notes", "qa", "secretary"],
+            tts_factory=TTS_FACTORIES["openai"],
+        )
     )
     assert rt_local.list_plugins()["processors"] == ["tts", "notes", "qa", "secretary"]
     local_tts = rt_local._processors[0]
@@ -199,18 +197,29 @@ def test_llm_and_tts_credential_fail_fast_and_keyless_local_urls(
     # Explicit hosted SIDEAR_TTS_BASE_URL=https://api.openai.com/v1 still requires a key
     monkeypatch.setenv("SIDEAR_TTS_BASE_URL", "https://api.openai.com/v1")
     with pytest.raises(ValueError, match="SIDEAR_TTS_API_KEY"):
-        build_serve_app(asr_mode="none", enable_mcp=False, llm_presets=["secretary"])
+        build_serve_app(
+            ServeConfig(
+                asr_factory=None,
+                enable_mcp=False,
+                llm_presets=["secretary"],
+                tts_factory=TTS_FACTORIES["openai"],
+            )
+        )
     with pytest.raises(ValueError, match="SIDEAR_TTS_API_KEY"):
-        build_serve_app(asr_mode="none", enable_mcp=False, tts_mode="openai")
+        build_serve_app(
+            ServeConfig(asr_factory=None, enable_mcp=False, tts_factory=TTS_FACTORIES["openai"])
+        )
 
     # Explicit --tts mock works with LLM key (no TTS key needed)
     _clear_api_env(monkeypatch)
     monkeypatch.setenv("SIDEAR_LLM_API_KEY", "sk-llm-dummy")
     _app_mock, rt_mock = build_serve_app(
-        asr_mode="none",
-        enable_mcp=False,
-        llm_presets=["notes,secretary"],
-        tts_mode="mock",
+        ServeConfig(
+            asr_factory=None,
+            enable_mcp=False,
+            llm_presets=["notes,secretary"],
+            tts_factory=TTS_FACTORIES["mock"],
+        )
     )
     assert rt_mock.list_plugins()["processors"] == ["tts", "notes", "secretary"]
     tts_proc, notes_proc, sec_proc = rt_mock._processors
@@ -222,44 +231,51 @@ def test_llm_and_tts_credential_fail_fast_and_keyless_local_urls(
     assert sec_proc.output_mode == "speech_stream"
     assert sec_proc.tts_backend is tts_proc.backend
 
-    # Auto OpenAI TTS fallback when OPENAI_API_KEY or SIDEAR_TTS_API_KEY is present
     for env_var in ("OPENAI_API_KEY", "SIDEAR_TTS_API_KEY"):
         _clear_api_env(monkeypatch)
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-dummy")
         monkeypatch.setenv(env_var, "sk-test-dummy")
-        _app_auto, rt_auto = build_serve_app(
-            asr_mode="none",
-            enable_mcp=False,
-            llm_presets=["secretary"],
-            tts_mode="none",
+        with pytest.raises(ValueError, match="--tts openai or --tts mock"):
+            build_serve_app(ServeConfig(asr_factory=None, llm_presets=["secretary"]))
+        _, rt = build_serve_app(
+            ServeConfig(
+                asr_factory=None,
+                enable_mcp=False,
+                llm_presets=["secretary"],
+                tts_factory=TTS_FACTORIES["openai"],
+            )
         )
-        assert rt_auto.list_plugins()["processors"] == ["tts", "secretary"]
-        auto_tts, auto_sec = rt_auto._processors
-        assert isinstance(auto_tts, TTSProcessor)
-        assert isinstance(auto_tts.backend, OpenAICompatTTSBackend)
-        assert isinstance(auto_sec, LLMProcessor)
-        assert auto_sec.tts_backend is auto_tts.backend
+        assert rt.list_plugins()["processors"] == ["tts", "secretary"]
+        tts, secretary = rt.processors
+        assert isinstance(tts.backend, OpenAICompatTTSBackend)
+        assert secretary.tts_backend is tts.backend
 
 
 def test_tts_wiring_for_standalone_and_qa(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_api_env(monkeypatch)
 
     # Standalone --tts mock attaches TTSProcessor only (zero keys)
-    _app1, rt1 = build_serve_app(asr_mode="none", enable_mcp=False, tts_mode="mock")
+    _app1, rt1 = build_serve_app(
+        ServeConfig(asr_factory=None, enable_mcp=False, tts_factory=TTS_FACTORIES["mock"])
+    )
     assert rt1.list_plugins()["processors"] == ["tts"]
     assert isinstance(rt1._processors[0], TTSProcessor)
     assert isinstance(rt1._processors[0].backend, MockTTSBackend)
 
     # Standalone --tts openai with keyless local SIDEAR_TTS_BASE_URL
     monkeypatch.setenv("SIDEAR_TTS_BASE_URL", "http://localhost:8880/v1")
-    _app2, rt2 = build_serve_app(asr_mode="none", enable_mcp=False, tts_mode="openai")
+    _app2, rt2 = build_serve_app(
+        ServeConfig(asr_factory=None, enable_mcp=False, tts_factory=TTS_FACTORIES["openai"])
+    )
     assert rt2.list_plugins()["processors"] == ["tts"]
     assert isinstance(rt2._processors[0], TTSProcessor)
     assert isinstance(rt2._processors[0].backend, OpenAICompatTTSBackend)
 
     # --llm qa without --tts leaves tts_backend=None
     monkeypatch.setenv("SIDEAR_LLM_API_KEY", "sk-llm-dummy")
-    _app3, rt3 = build_serve_app(asr_mode="none", enable_mcp=False, llm_presets=["qa"])
+    _app3, rt3 = build_serve_app(
+        ServeConfig(asr_factory=None, enable_mcp=False, llm_presets=["qa"])
+    )
     assert rt3.list_plugins()["processors"] == ["qa"]
     qa_no_tts = rt3._processors[0]
     assert isinstance(qa_no_tts, LLMProcessor)
@@ -267,7 +283,12 @@ def test_tts_wiring_for_standalone_and_qa(monkeypatch: pytest.MonkeyPatch) -> No
 
     # --llm qa with --tts mock shares MockTTSBackend with TTSProcessor
     _app4, rt4 = build_serve_app(
-        asr_mode="none", enable_mcp=False, llm_presets=["qa"], tts_mode="mock"
+        ServeConfig(
+            asr_factory=None,
+            enable_mcp=False,
+            llm_presets=["qa"],
+            tts_factory=TTS_FACTORIES["mock"],
+        )
     )
     assert rt4.list_plugins()["processors"] == ["tts", "qa"]
     tts_p, qa_p = rt4._processors
@@ -291,24 +312,30 @@ def test_agent_cli_wiring_prompts_and_fail_fast(
 
     # --agent-prompt without --agent fails fast
     with pytest.raises(ValueError, match="--agent-prompt requires --agent"):
-        build_serve_app(asr_mode="none", enable_mcp=False, agent_prompt="Be concise.")
+        build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False, agent_prompt="Be concise."))
 
     # --agent with --port 0 fails fast
     with pytest.raises(ValueError, match="non-zero --port"):
-        build_serve_app(asr_mode="none", port=0, agent_backend="codex")
+        build_serve_app(
+            ServeConfig(asr_factory=None, port=0, agent_factory=AGENT_FACTORIES["codex"])
+        )
 
     # --agent with --no-mcp fails fast
     with pytest.raises(ValueError, match="/mcp"):
-        build_serve_app(asr_mode="none", enable_mcp=False, agent_backend="codex")
+        build_serve_app(
+            ServeConfig(asr_factory=None, enable_mcp=False, agent_factory=AGENT_FACTORIES["codex"])
+        )
 
-    # Missing codex binary on PATH fails fast (unless explicit agent_driver is injected)
+    # Selecting the Codex factory always checks for its binary.
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(FileNotFoundError, match="codex"):
-        build_serve_app(asr_mode="none", port=9001, agent_backend="codex")
+        build_serve_app(
+            ServeConfig(asr_factory=None, port=9001, agent_factory=AGENT_FACTORIES["codex"])
+        )
 
     injected_driver = CodexAppServerDriver()
     _app_inj, rt_inj = build_serve_app(
-        asr_mode="none", port=9001, agent_backend="codex", agent_driver=injected_driver
+        ServeConfig(asr_factory=None, port=9001, agent_factory=lambda: injected_driver)
     )
     assert isinstance(rt_inj._processors[0], AgentProcessor)
     assert rt_inj._processors[0].driver is injected_driver
@@ -318,10 +345,12 @@ def test_agent_cli_wiring_prompts_and_fail_fast(
 
     # Codex default prompt + wildcard 0.0.0.0 -> 127.0.0.1
     _app_codex, rt_codex = build_serve_app(
-        asr_mode="none",
-        host="0.0.0.0",
-        port=9001,
-        agent_backend="codex",
+        ServeConfig(
+            asr_factory=None,
+            host="0.0.0.0",
+            port=9001,
+            agent_factory=AGENT_FACTORIES["codex"],
+        )
     )
     assert rt_codex.list_plugins()["processors"] == ["agent"]
     codex_proc = rt_codex._processors[0]
@@ -334,50 +363,50 @@ def test_agent_cli_wiring_prompts_and_fail_fast(
     # Literal prompt >300 chars AND prose containing slashes still work as literal prompts
     long_prompt = "Watch HTTP/2 and Go/K8s architecture tradeoffs. " * 10
     _app_long, rt_long = build_serve_app(
-        asr_mode="none",
-        host="::",
-        port=9002,
-        agent_backend="codex",
-        agent_prompt=long_prompt,
+        ServeConfig(
+            asr_factory=None,
+            host="::",
+            port=9002,
+            agent_factory=AGENT_FACTORIES["codex"],
+            agent_prompt=long_prompt,
+        )
     )
     long_proc = rt_long._processors[0]
     assert isinstance(long_proc, AgentProcessor)
     assert long_proc.mcp_url == "http://127.0.0.1:9002/mcp"
     assert long_proc.system_prompt == long_prompt
 
-    # Bare existing file path AND @path/to/file both read UTF-8 file contents
+    # Only an explicit @ prompt may open a file.
     prompt_file = tmp_path / "interviewer.txt"
     expected_prompt = "你是只读面试副驾驶。\nFocus on distributed consensus."
     prompt_file.write_text(expected_prompt, encoding="utf-8")
-    for spec in (str(prompt_file), f"@{prompt_file}"):
+    for spec, expected in (
+        (str(prompt_file), str(prompt_file)),
+        (f"@{prompt_file}", expected_prompt),
+    ):
         _app_file, rt_file = build_serve_app(
-            asr_mode="none",
-            host="localhost",
-            port=8888,
-            agent_backend="codex",
-            agent_prompt=spec,
+            ServeConfig(
+                asr_factory=None,
+                host="localhost",
+                port=8888,
+                agent_factory=AGENT_FACTORIES["codex"],
+                agent_prompt=spec,
+            )
         )
         file_proc = rt_file._processors[0]
         assert isinstance(file_proc, AgentProcessor)
         assert file_proc.mcp_url == "http://localhost:8888/mcp"
-        assert file_proc.system_prompt == expected_prompt
+        assert file_proc.system_prompt == expected
 
-    # Missing @path or path-like bare value raises FileNotFoundError instead of silent literal
-    for missing in (
-        f"@{tmp_path / 'absent.txt'}",
-        "./prompt.txt",
-        "../prompt.md",
-        "~/nonexistent_sidear_prompt.prompt",
-        "prompts/missing",
-        "missing.md",
-    ):
-        with pytest.raises(FileNotFoundError, match="Agent prompt file not found"):
-            build_serve_app(
-                asr_mode="none",
+    with pytest.raises(FileNotFoundError, match="Agent prompt file not found"):
+        build_serve_app(
+            ServeConfig(
+                asr_factory=None,
                 port=8888,
-                agent_backend="codex",
-                agent_prompt=missing,
+                agent_factory=AGENT_FACTORIES["codex"],
+                agent_prompt=f"@{tmp_path / 'absent.txt'}",
             )
+        )
 
 
 def test_serve_config_and_plugin_hooks(
@@ -422,7 +451,7 @@ def test_serve_config_and_plugin_hooks(
 
     cfg = ServeConfig(
         session_id="plug-sess",
-        asr_mode="none",
+        asr_factory=None,
         enable_mcp=False,
         plugins=(f"{file_plugin}:setup", "my_sidear_plugins.translator:setup"),
     )
@@ -432,26 +461,38 @@ def test_serve_config_and_plugin_hooks(
 
     # Fail-fast validation on bad plugin specs
     with pytest.raises(ValueError, match="Invalid --plugin spec"):
-        build_serve_app(asr_mode="none", enable_mcp=False, plugins=["missing_colon"])
+        build_serve_app(ServeConfig(asr_factory=None, enable_mcp=False, plugins=["missing_colon"]))
     with pytest.raises(FileNotFoundError, match="Plugin file not found"):
-        build_serve_app(asr_mode="none", enable_mcp=False, plugins=[f"{tmp_path / 'nope.py'}:fn"])
+        build_serve_app(
+            ServeConfig(asr_factory=None, enable_mcp=False, plugins=[f"{tmp_path / 'nope.py'}:fn"])
+        )
     with pytest.raises(ValueError, match="Failed to import plugin module"):
-        build_serve_app(asr_mode="none", enable_mcp=False, plugins=["no_such_sidear_mod_xyz:setup"])
+        build_serve_app(
+            ServeConfig(
+                asr_factory=None, enable_mcp=False, plugins=["no_such_sidear_mod_xyz:setup"]
+            )
+        )
     with pytest.raises(ValueError, match="not found"):
         build_serve_app(
-            asr_mode="none", enable_mcp=False, plugins=["my_sidear_plugins.translator:missing"]
+            ServeConfig(
+                asr_factory=None, enable_mcp=False, plugins=["my_sidear_plugins.translator:missing"]
+            )
         )
     with pytest.raises(ValueError, match="not callable"):
         build_serve_app(
-            asr_mode="none",
-            enable_mcp=False,
-            plugins=["my_sidear_plugins.translator:NOT_CALLABLE"],
+            ServeConfig(
+                asr_factory=None,
+                enable_mcp=False,
+                plugins=["my_sidear_plugins.translator:NOT_CALLABLE"],
+            )
         )
     with pytest.raises(ValueError, match="must be synchronous"):
         build_serve_app(
-            asr_mode="none",
-            enable_mcp=False,
-            plugins=["my_sidear_plugins.translator:bad_async"],
+            ServeConfig(
+                asr_factory=None,
+                enable_mcp=False,
+                plugins=["my_sidear_plugins.translator:bad_async"],
+            )
         )
 
 
@@ -495,11 +536,13 @@ async def test_serve_app_agent_lazy_start_and_mcp_lifespan_order(
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     app, runtime = build_serve_app(
-        session_id="agent-life",
-        asr_mode="none",
-        agent_backend="codex",
-        enable_mcp=True,
-        enable_cli_sink=False,
+        ServeConfig(
+            session_id="agent-life",
+            asr_factory=None,
+            agent_factory=AGENT_FACTORIES["codex"],
+            enable_mcp=True,
+            enable_cli_sink=False,
+        )
     )
     agent_proc = runtime._processors[0]
     assert isinstance(agent_proc, AgentProcessor)
@@ -556,13 +599,15 @@ async def test_e2e_l2_serve_archive_tts_and_export(
     monkeypatch.setenv("SIDEAR_LLM_API_KEY", "sk-llm-dummy")
     archive_dir = tmp_path / "archive"
     app, runtime = build_serve_app(
-        session_id="l2-demo",
-        asr_mode="none",
-        archive_dir=archive_dir,
-        llm_presets=["notes", "qa"],
-        tts_mode="mock",
-        enable_mcp=False,
-        enable_cli_sink=False,
+        ServeConfig(
+            session_id="l2-demo",
+            asr_factory=None,
+            archive_dir=archive_dir,
+            llm_presets=["notes", "qa"],
+            tts_factory=TTS_FACTORIES["mock"],
+            enable_mcp=False,
+            enable_cli_sink=False,
+        )
     )
     assert runtime.list_plugins() == {
         "sources": [],
@@ -637,12 +682,12 @@ def test_cli_main_serve_wires_all_l2_flags_end_to_end(
 
     captured: dict[str, Any] = {}
 
-    async def _fake_serve(self: _SidearUvicornServer, sockets: Any = None) -> None:
+    async def _fake_serve(self: SidearUvicornServer, sockets: Any = None) -> None:
         captured["app"] = self._sidear_app
         captured["host"] = self.config.host
         captured["port"] = self.config.port
 
-    monkeypatch.setattr(_SidearUvicornServer, "serve", _fake_serve)
+    monkeypatch.setattr(SidearUvicornServer, "serve", _fake_serve)
     archive_dir = tmp_path / "cli-archive"
 
     rc = main(

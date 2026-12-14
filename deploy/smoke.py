@@ -6,6 +6,7 @@ import secrets
 import subprocess
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import websockets
@@ -26,7 +27,9 @@ async def stream_checks(c: httpx.AsyncClient, owner_file: Path) -> None:
     desktop = await pair(c, code.strip())
     assert desktop["role"] == "desktop"
     auth = {"Authorization": f"Bearer {desktop['token']}"}
-    sid = (await c.post("/api/sessions", headers=auth)).raise_for_status().json()["session_id"]
+    sid = str(uuid4())
+    created = await c.post("/api/sessions", headers=auth, json={"session_id": sid})
+    assert created.raise_for_status().json() == {"session_id": sid}
     base = f"/api/sessions/{sid}"
     ws = f"ws://127.0.0.1:8765/ws/sessions/{sid}"
     audio = ws + "/audio/sys?sample_rate=16000"
@@ -100,8 +103,9 @@ async def check(root: Path, token: str) -> None:
             await stream_checks(c, root / "token")
         c.headers.update(auth)
         for capture in (True, False):
-            resp = await c.post("/api/sessions", json={"diagnostics": capture})
-            sid = resp.raise_for_status().json()["session_id"]
+            sid = str(uuid4())
+            resp = await c.post("/api/sessions", json={"session_id": sid, "diagnostics": capture})
+            assert resp.raise_for_status().json() == {"session_id": sid}
             base = f"/api/sessions/{sid}"
             assert (await c.get(base + "/snapshot")).json()["asr_mode"] == "mock"
             for track in ("mic", "sys"):

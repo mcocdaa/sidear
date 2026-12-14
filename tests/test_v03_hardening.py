@@ -14,8 +14,8 @@ from typing import Any
 
 import pytest
 
-from sidear.cli import _managed_runtime
 from sidear.client import format_transcript
+from sidear.composition import managed_runtime
 from sidear.core import (
     SAMPLE_RATE,
     Event,
@@ -1237,7 +1237,7 @@ async def test_gate_runner_recovers_after_external_task_cancel(single_flight: bo
 
 
 # ---------------------------------------------------------------------------
-# 4. Universal ASR health monitor (watch_asr_health + _managed_runtime)
+# 4. Universal ASR health monitor (watch_asr_health + managed_runtime)
 # ---------------------------------------------------------------------------
 
 
@@ -1295,12 +1295,12 @@ async def test_watch_asr_health_alert_and_autoclear_and_managed_runtime() -> Non
             await watcher
         await rt.stop()
 
-    # Verify _managed_runtime starts & cancels health watcher without injecting fake processors.
+    # Verify managed_runtime starts & cancels health watcher without injecting fake processors.
     sessions = SessionManager()
     ctx2 = sessions.create("managed-health")
     rt2 = SidearRuntime(ctx2).add_processor(DeepSeekASRProcessor(api_key="dummy-key"))
     sessions.attach_runtime(ctx2.session_id, rt2)
-    async with _managed_runtime(sessions, rt2):
+    async with managed_runtime(sessions, rt2):
         assert rt2.list_plugins()["processors"] == ["deepseek-asr"]
         health_tasks = [t for t in asyncio.all_tasks() if t.get_name() == "sidear-asr-health"]
         assert len(health_tasks) == 1 and not health_tasks[0].done()

@@ -18,6 +18,7 @@ from sidear.client import (
     normalize_server_url,
 )
 from sidear.core import SessionManager
+from sidear.pairing import Pairing
 from sidear.server import create_app
 
 
@@ -166,7 +167,7 @@ def test_cli_pair_codes_and_device_revocation(tmp_path, monkeypatch, capsys):
     path.write_text(token + "\n")
     sessions = SessionManager()
     sessions.create("interview")
-    app = create_app(sessions, access_token_file=path)
+    app = create_app(sessions, pairing=Pairing.from_file(path))
     transport = httpx.ASGITransport(app=app)
     monkeypatch.setattr(
         "sidear.cli.SidearClient",

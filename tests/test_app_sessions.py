@@ -12,11 +12,13 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from sidear.cli import build_serve_app
-from sidear.core import SessionContext, SidearRuntime
+from sidear.composition import ServeConfig, build_serve_app
+from sidear.core import SessionContext, SessionManager, SidearRuntime
 from sidear.diagnostics import RETENTION_SECONDS, IncidentRecorder
 from sidear.incident_store import LocalIncidentStore
+from sidear.pairing import Pairing
 from sidear.processors.deepseek_asr import DeepSeekASRProcessor
+from sidear.providers import select_asr
 from sidear.quality import SessionQuality
 from sidear.server import create_app
 
@@ -27,7 +29,12 @@ def http(app):
 
 async def test_two_calls_drain_last_caption_and_do_not_reuse_runtime(tmp_path):
     app, primary = build_serve_app(
-        asr_mode="mock", archive_dir=tmp_path, enable_mcp=False, emit_deltas=False
+        ServeConfig(
+            asr_factory=select_asr("mock"),
+            archive_dir=tmp_path,
+            enable_mcp=False,
+            emit_deltas=False,
+        )
     )
     sessions = app.state.sessions
     async with app.router.lifespan_context(app), http(app) as client:
@@ -69,7 +76,9 @@ async def test_two_calls_drain_last_caption_and_do_not_reuse_runtime(tmp_path):
 
 
 async def test_finish_survives_http_cancellation_and_keeps_final_quality(monkeypatch):
-    app, _ = build_serve_app(asr_mode="mock", enable_mcp=False, emit_deltas=False)
+    app, _ = build_serve_app(
+        ServeConfig(asr_factory=select_asr("mock"), enable_mcp=False, emit_deltas=False)
+    )
     async with app.router.lifespan_context(app), http(app) as client:
         base = "/api/sessions/retry"
         await client.post("/api/sessions", json={"session_id": "retry"})
@@ -101,19 +110,21 @@ async def test_failed_start_is_never_published():
     def fail(_rt):
         raise RuntimeError("internal config")
 
-    app = create_app(configure_session=fail)
+    app = create_app(SessionManager(), configure_session=fail)
     async with http(app) as client:
         body = {"session_id": "interview"}
         r = await client.post("/api/sessions", json=body)
         assert r.status_code == 503 and "internal config" not in r.text
-        assert app.state.sessions.list_ids() == ["default"]
+        assert app.state.sessions.list_ids() == []
         assert (
             await client.post("/api/sessions", json={**body, "diagnostics": True})
         ).status_code == 409
 
 
 async def test_diagnostic_opt_in_dual_pcm_silence_tail_and_private_boundary(tmp_path):
-    app, primary = build_serve_app(asr_mode="none", diagnostics_dir=tmp_path, enable_mcp=False)
+    app, primary = build_serve_app(
+        ServeConfig(asr_factory=None, incident_store=LocalIncidentStore(tmp_path), enable_mcp=False)
+    )
     async with app.router.lifespan_context(app), http(app) as client:
         assert (await client.get("/api/sessions/default/quality")).json()["diagnostics"] is False
         await primary.ctx.push_audio("mic", bytes(8000))
@@ -324,7 +335,11 @@ async def test_automatic_diagnostics_are_bounded(tmp_path, kind):
 def test_pairing_is_one_use_viewer_is_session_scoped_and_revocable(tmp_path: Path):
     path = tmp_path / "owner"
     path.write_text("a" * 48)
-    app, _ = build_serve_app(asr_mode="mock", access_token_file=path, enable_mcp=False)
+    app, _ = build_serve_app(
+        ServeConfig(
+            asr_factory=select_asr("mock"), pairing=Pairing.from_file(path), enable_mcp=False
+        )
+    )
     admin = {"Authorization": "Bearer " + "a" * 48}
     base = "/api/sessions/default"
     with TestClient(app) as c:

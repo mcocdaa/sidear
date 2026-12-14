@@ -7,7 +7,7 @@
 | 操作 | 请求 | 返回与客户端行为 |
 | --- | --- | --- |
 | 检查服务 | `GET /api/health` | `status` 和 `version`。使用 `GET /api/capabilities` 读取布尔值 `pairing` 和 `diagnostics`。 |
-| 新建一场 | `POST /api/sessions`，示例 `{"session_id":"call-7ce4852d","diagnostics":false}` | 201 返回 `{"session_id":"call-7ce4852d"}`。每次开始生成一个新 UUID，重试复用同一 ID。409 时核对快照，禁止自动接管其他会话。 |
+| 新建一场 | `POST /api/sessions`，示例 `{"session_id":"call-7ce4852d","diagnostics":false}` | 201 返回 `{"session_id":"call-7ce4852d"}`。客户端每次开始生成一个新 UUID，重试复用同一 ID。请求体或 `session_id` 缺失、为空或格式不合法时返回 422，不创建会话。409 时核对快照，禁止自动接管其他会话。 |
 | 读快照 | `GET /api/sessions/{id}/snapshot` | 现有字段加 `asr_mode` 和 `status`（`running`、`finishing`、`finished`）。只在 running 且转写模式符合预期时采音。 |
 | 接收字幕 | `WS /ws/sessions/{id}/events?since_seq={last_seq}` | 保留原事件。重连先重新取快照，按 `seg_id` 更新，按 `(t_session, seq)` 排序。 |
 | 上传两轨 | `WS /ws/sessions/{id}/audio/{track}?sample_rate=48000` | `mic`、`sys` 各一个连接，二进制单声道 PCM16LE，采样率必须与实际上传一致。私有提问用另一轨并传 `role=query`。 |
@@ -15,6 +15,8 @@
 | 标记异常 | `POST /api/sessions/{id}/markers`，传 `{}` 或 `{"seg_id":"sys_1"}` | 202 返回 `marker_id`、`reason`、`status`。轮询 quality 观察 pending → saved / failed。409 表示未开启、会话已结束或无可用音频，410 表示音频过期，429 表示超限。 |
 | 结束 | 两轨各发送文本 `{"type":"eos"}`，客户端主动关闭两条音频连接并等待关闭完成，再 `POST /api/sessions/{id}/finish` | EOS 本身不会关闭长连接。结束请求可重试。等服务器处理最后一句，返回最终快照。正常结束时，字幕 WS 以 1000 关闭，SSE 到达 EOF。取一次快照，确认 `status=finished` 后停止重连。 |
 | 释放 | `DELETE /api/sessions/{id}` | 确认无需再看或导出后释放内存，已落盘的归档保留。 |
+
+所有 HTTP 会话快照都包含 `status`、`asr_mode`、`permissions` 与 `capabilities`，包括由嵌入方注册的会话。已注册并开放写入的会话为 `running`，没有转写器时模式为 `none`，只在客户端核对模式后启动采集。
 
 快照中的 `permissions` 分别用 `edit_speakers`、`send_input` 和 `flag_anomaly` 控制可用操作。只读手机的 `viewer_role` 为 `viewer`。只有本场开启诊断且调用者可以标记时，快照才返回 `capabilities.diagnostics=true` 和 `capabilities.diagnostics_path="/markers"`。该路径相对于 `/api/sessions/{id}`。服务支持诊断不代表本场已开启。
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
@@ -25,15 +25,7 @@ def _has_xfyun_credentials() -> bool:
     )
 
 
-def _resolve_asr_mode(mode: str | None) -> str:
-    if mode is None or mode == "auto":
-        if _has_xfyun_credentials():
-            return "xfyun"
-        return "deepseek" if os.environ.get("DEEPSEEK_API_KEY", "").strip() else "mock"
-    return mode
-
-
-def _parse_llm_presets(raw_values: Sequence[str] | None) -> tuple[str, ...]:
+def parse_llm_presets(raw_values: Sequence[str] | None) -> tuple[str, ...]:
     """Normalize repeatable and/or comma-separated `--llm` presets, preserving order."""
     if not raw_values:
         return ()
@@ -65,48 +57,39 @@ def _has_env(*names: str) -> bool:
     return any(bool(os.environ.get(name, "").strip()) for name in names)
 
 
-def _resolve_tts_backend(tts_mode: str, presets: Sequence[str]) -> TTSBackend | None:
-    from sidear.processors.tts import (
-        DEFAULT_TTS_BASE_URL,
-        MockTTSBackend,
-        OpenAICompatTTSBackend,
+def _mock_tts() -> TTSBackend:
+    from sidear.processors.tts import MockTTSBackend
+
+    return MockTTSBackend()
+
+
+def _openai_tts() -> TTSBackend:
+    from sidear.processors.tts import DEFAULT_TTS_BASE_URL, OpenAICompatTTSBackend
+
+    tts_base = (
+        os.environ.get("SIDEAR_TTS_BASE_URL", "").strip()
+        or os.environ.get("OPENAI_BASE_URL", "").strip()
+        or DEFAULT_TTS_BASE_URL
     )
-
-    if tts_mode == "mock":
-        return MockTTSBackend()
-    if tts_mode == "openai":
-        tts_base = (
-            os.environ.get("SIDEAR_TTS_BASE_URL", "").strip()
-            or os.environ.get("OPENAI_BASE_URL", "").strip()
-            or DEFAULT_TTS_BASE_URL
-        )
-        if _is_hosted_url(tts_base, _HOSTED_TTS_DOMAINS) and not _has_env(
-            "SIDEAR_TTS_API_KEY", "OPENAI_API_KEY"
-        ):
-            raise ValueError(
-                "--tts openai requires SIDEAR_TTS_API_KEY or OPENAI_API_KEY when targeting "
-                f"{tts_base} (set a custom SIDEAR_TTS_BASE_URL for keyless local TTS, "
-                "or use --tts mock)."
-            )
-        return OpenAICompatTTSBackend()
-    if tts_mode == "none":
-        if "secretary" not in presets:
-            return None
-        tts_base_env = os.environ.get("SIDEAR_TTS_BASE_URL", "").strip()
-        has_custom_tts_url = bool(tts_base_env) and not _is_hosted_url(
-            tts_base_env, _HOSTED_TTS_DOMAINS
-        )
-        if _has_env("SIDEAR_TTS_API_KEY", "OPENAI_API_KEY") or has_custom_tts_url:
-            return OpenAICompatTTSBackend()
+    if _is_hosted_url(tts_base, _HOSTED_TTS_DOMAINS) and not _has_env(
+        "SIDEAR_TTS_API_KEY", "OPENAI_API_KEY"
+    ):
         raise ValueError(
-            "The 'secretary' --llm preset requires a TTS backend. "
-            "Set SIDEAR_TTS_API_KEY, OPENAI_API_KEY, or a custom SIDEAR_TTS_BASE_URL, "
-            "or pass --tts mock (or --tts openai)."
+            "--tts openai requires SIDEAR_TTS_API_KEY or OPENAI_API_KEY when targeting "
+            f"{tts_base} (set a custom SIDEAR_TTS_BASE_URL for keyless local TTS, "
+            "or use --tts mock)."
         )
-    raise ValueError(f"Unsupported --tts mode: {tts_mode!r}. Choose 'none', 'openai', or 'mock'.")
+    return OpenAICompatTTSBackend()
 
 
-def _validate_llm_credentials(presets: Sequence[str]) -> None:
+TTS_FACTORIES: dict[str, Callable[[], TTSBackend] | None] = {
+    "none": None,
+    "openai": _openai_tts,
+    "mock": _mock_tts,
+}
+
+
+def validate_llm_credentials(presets: Sequence[str]) -> None:
     if not presets:
         return
     from sidear.processors.llm import DEFAULT_LLM_BASE_URL
@@ -126,18 +109,17 @@ def _validate_llm_credentials(presets: Sequence[str]) -> None:
         )
 
 
-def _make_agent_driver(backend: str, *, driver: AgentDriver | None = None) -> AgentDriver:
+def _codex() -> AgentDriver:
     from sidear.processors.agent import CodexAppServerDriver
 
-    if backend != "codex":
-        raise ValueError(f"Unsupported --agent backend: {backend!r}. Choose 'codex'.")
-    if driver is not None:
-        return driver
     if shutil.which("codex") is None:
         raise FileNotFoundError(
             "Agent binary 'codex' was not found on PATH. Install Codex CLI or omit --agent."
         )
     return CodexAppServerDriver()
+
+
+AGENT_FACTORIES: dict[str, Callable[[], AgentDriver]] = {"codex": _codex}
 
 
 def _mock(emit_deltas: bool) -> Processor:
@@ -152,7 +134,7 @@ def _xfyun(emit_deltas: bool) -> Processor:
     if not _has_xfyun_credentials():
         raise RuntimeError(
             "XFYUN_APP_ID, XFYUN_API_KEY, and XFYUN_API_SECRET are required for --asr xfyun. "
-            "Set them in .env / environment or use --asr deepseek / --asr mock."
+            "Set them in .env or the environment."
         )
     return XfyunASRProcessor(emit_deltas=emit_deltas)
 
@@ -161,9 +143,7 @@ def _deepseek(emit_deltas: bool, *, diarize: bool = False) -> Processor:
     from sidear.processors.deepseek_asr import DeepSeekASRProcessor
 
     if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        raise RuntimeError(
-            "DEEPSEEK_API_KEY is not set. Set it in .env / environment or use --asr mock."
-        )
+        raise RuntimeError("DEEPSEEK_API_KEY is not set. Set it in .env or the environment.")
     split = None
     if diarize:
         from sidear.processors.speaker_turns import LocalSpeakerTurns
@@ -178,7 +158,14 @@ def _deepseek(emit_deltas: bool, *, diarize: bool = False) -> Processor:
     return DeepSeekASRProcessor(emit_deltas=emit_deltas, turn_splitter=split)
 
 
-_ASR_FACTORIES = {
+class ASRFactory(Protocol):
+    """Build a fresh recognizer for one session."""
+
+    def __call__(self, *, emit_deltas: bool) -> Processor: ...
+
+
+DEFAULT_ASR = "deepseek-diarized"
+_ASR_FACTORIES: dict[str, ASRFactory] = {
     "xfyun": _xfyun,
     "deepseek": _deepseek,
     "deepseek-diarized": lambda emit_deltas: _deepseek(emit_deltas, diarize=True),
@@ -187,11 +174,10 @@ _ASR_FACTORIES = {
 ASR_MODES = tuple(_ASR_FACTORIES)
 
 
-def make_asr(mode: str | None, *, emit_deltas: bool) -> Processor | None:
-    resolved = _resolve_asr_mode(mode)
-    if resolved == "none":
+def select_asr(mode: str) -> ASRFactory | None:
+    """Resolve an explicit choice once. Credentials never determine audio routing."""
+    if mode == "none":
         return None
-    factory = _ASR_FACTORIES.get(resolved)
-    if factory is None:
-        raise ValueError(f"Unsupported ASR mode: {resolved!r}")
-    return factory(emit_deltas)
+    if mode not in _ASR_FACTORIES:
+        raise ValueError(f"Unsupported ASR mode: {mode!r}")
+    return _ASR_FACTORIES[mode]

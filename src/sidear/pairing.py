@@ -7,6 +7,7 @@ import hashlib
 import secrets
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 
@@ -94,9 +95,17 @@ class MemoryPairingStore:
                 device.revoked.set()
 
 
-def resolve_pairing_store(enabled: bool, store: PairingStore | None) -> PairingStore | None:
-    if not enabled and store is not None:
-        raise ValueError("A pairing store requires access_token_file")
-    if enabled and store is None:
-        return MemoryPairingStore()
-    return store
+@dataclass(frozen=True, slots=True)
+class Pairing:
+    """One owner credential and its device store, enabled together."""
+
+    owner: str = field(repr=False)
+    store: PairingStore = field(default_factory=MemoryPairingStore)
+
+    def __post_init__(self) -> None:
+        if len(self.owner) < 32 or not self.owner.isascii() or any(c.isspace() for c in self.owner):
+            raise ValueError("Use a random ASCII token of at least 32 characters without spaces")
+
+    @classmethod
+    def from_file(cls, path: Path) -> Pairing:
+        return cls(path.expanduser().read_text(encoding="utf-8").strip())

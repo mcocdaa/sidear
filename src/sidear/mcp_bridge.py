@@ -11,7 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
 
 from sidear import __version__
-from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
+from sidear.core.session import SessionContext, SessionManager
 
 
 class McpBridge:
@@ -24,14 +24,14 @@ class McpBridge:
 
     def __init__(
         self,
-        sessions: SessionManager | SessionContext | None = None,
+        sessions: SessionManager,
         *,
         default_session_id: str = "default",
         server_name: str = "sidear",
     ) -> None:
-        if isinstance(sessions, SessionContext):
-            default_session_id = sessions.session_id
-        self.sessions = coerce_session_manager(sessions, default_session_id=default_session_id)
+        if not isinstance(sessions, SessionManager):
+            raise TypeError("McpBridge requires a SessionManager")
+        self.sessions = sessions
         self.default_session_id = default_session_id
         self.mcp = MCPServer(
             name=server_name,

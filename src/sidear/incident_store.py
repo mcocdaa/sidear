@@ -52,13 +52,3 @@ class LocalIncidentStore:
         except Exception:
             shutil.rmtree(folder, ignore_errors=True)
             raise
-
-
-def resolve_incident_store(
-    directory: Path | None, store: IncidentStore | None
-) -> IncidentStore | None:
-    if directory is None:
-        return store
-    if store is not None:
-        raise ValueError("Choose either diagnostics_dir or incident_store")
-    return LocalIncidentStore(directory)

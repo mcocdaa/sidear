@@ -19,7 +19,6 @@ import httpx
 import pytest
 import uvicorn
 
-from sidear.cli import _resolve_asr_mode
 from sidear.cli import main as cli_main
 from sidear.client import SidearClient
 from sidear.core import (
@@ -29,12 +28,12 @@ from sidear.core import (
     SidearRuntime,
     TrackRole,
 )
+from sidear.core.audio_buffer import resample_pcm16_mono
 from sidear.processors import (
     DeepSeekASRProcessor,
     XfyunASRProcessor,
     build_xfyun_ws_url,
     parse_xfyun_result,
-    resample_pcm16_mono,
     xfyun_asr,
 )
 from sidear.processors.xfyun_asr import XFYUN_FRAME_BYTES, _TrackStream
@@ -535,22 +534,9 @@ async def test_sidear_wait_sse_debounce_timeout_and_md_no_cards() -> None:
         sock.close()
 
 
-def test_cli_asr_auto_priority_speaker_seg_and_lazy_imports(
+def test_cli_speaker_seg_and_lazy_imports(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for key in ("XFYUN_APP_ID", "XFYUN_API_KEY", "XFYUN_API_SECRET", "DEEPSEEK_API_KEY"):
-        monkeypatch.delenv(key, raising=False)
-    assert _resolve_asr_mode("auto") == "mock"
-
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
-    assert _resolve_asr_mode("auto") == "deepseek"
-
-    monkeypatch.setenv("XFYUN_APP_ID", "app")
-    monkeypatch.setenv("XFYUN_API_KEY", "key")
-    monkeypatch.setenv("XFYUN_API_SECRET", "sec")
-    assert _resolve_asr_mode("auto") == "xfyun"
-    assert _resolve_asr_mode("deepseek") == "deepseek"
-
     # CLI `speaker --seg` + `read --what md --no-cards` round-trip.
     sessions = SessionManager()
     ctx = sessions.create("default")

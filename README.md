@@ -84,7 +84,7 @@ Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O + L2** locks the mini
 - **Python 3.12+** and [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 22+** (only needed to build or develop the Web Sink under `web/`)
 - **Rust (stable)** (optional — only needed to build `sidear-io` from source; prebuilt Linux & Windows `.exe` binaries are published on GitHub Releases for `v*` tags)
-- Optional BYO API key (`DEEPSEEK_API_KEY` for live DeepSeek ASR; offline tests and `--asr mock` require no API keys)
+- The default transcription mode needs `DEEPSEEK_API_KEY` and the two speaker models below. Offline tests and `--asr mock` need no keys.
 
 ### 1. Install & Configure
 
@@ -107,20 +107,24 @@ cd web && npm install && npm run build && cd ..
 
 Use `sidear help` to list commands and `sidear help serve` for transcription modes and startup examples. The host capture tool supports `--help`. With the server running, open **Help** in the browser toolbar to see the session’s active transcription mode and capture commands for Windows and Linux.
 
+`serve`, `replay`, and `mcp` with WAV replay default to `deepseek-diarized`. Install the speaker models below before starting. A missing key or model stops startup. For an offline demo, select `--asr mock` explicitly. Remove `--asr auto` from old scripts or select the intended provider.
+
+`--llm secretary` requires `--tts openai` or `--tts mock`. Use `--agent-prompt @path` to load a file. Plain strings are literal prompts. See the [Python integration and migration guide](design/server-boundaries.md).
+
 > Tip: Use `uv run --frozen ...` locally to run against the locked environment without re-resolving `uv.lock`.
 
 ```bash
 # 1. Start the single HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp server (http://127.0.0.1:8765)
 #    Memory-only and zero-LLM/Agent by default
-uv run --frozen sidear serve
+uv run --frozen --extra speakers sidear serve
 
 #    Or enable opt-in L2 cognition, TTS, sandboxed Codex agent, JSONL archiving, or Python --plugin hooks
-uv run --frozen sidear serve --llm notes,qa --tts mock --archive ./archive
-uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt @./prompt.txt
-uv run --frozen sidear serve --plugin ./my_plugin.py:setup
+uv run --frozen --extra speakers sidear serve --llm notes,qa --tts mock --archive ./archive
+uv run --frozen --extra speakers sidear serve --llm secretary --tts openai --agent codex --agent-prompt @./prompt.txt
+uv run --frozen --extra speakers sidear serve --plugin ./my_plugin.py:setup
 
 #    Or replay a WAV file through the same live Web UI + /mcp server (add --asr mock --fast for offline)
-uv run --frozen sidear serve --replay path/to/audio.wav
+uv run --frozen --extra speakers sidear serve --replay path/to/audio.wav
 
 # 2. Pure local CLI replay (FileReplaySource -> Core -> ASR -> CliSubtitleSink, no HTTP server)
 uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
@@ -136,11 +140,11 @@ sidear speaker sys:spk_1 --name Candidate  # rename speaker retroactively (--seg
 sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (body '-' reads stdin)
 ```
 
-**Primary interview workflow (`deepseek-diarized` local speaker diarization).** While `--asr auto` preserves `xfyun -> deepseek -> mock` priority (tune iFlytek streaming VAD sensitivity with `XFYUN_VAD_RMS`, default `220`), the primary dual-track interview setup runs `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized` paired with `sidear-io --sys --mic --no-play --no-ptt` on the audio host. Final captions use per-track voice profiles and separately transcribed turns; live previews have provisional attribution, and overlapping voices may be marked as overlapping or unknown. Set `DEEPSEEK_API_KEY` and place the [pyannote segmentation model](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx) (`segmentation.onnx`) and [Chinese 3D-Speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx) (`embedding.onnx`) in `~/.local/share/sidear/models` (or override with `SIDEAR_SPEAKER_MODELS`).
+**Primary interview workflow (`deepseek-diarized` local speaker diarization).** Use `--asr xfyun` to select iFlytek (tune streaming VAD sensitivity with `XFYUN_VAD_RMS`, default `220`). The primary dual-track interview setup runs `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized` paired with `sidear-io --sys --mic --no-play --no-ptt` on the audio host. Final captions use per-track voice profiles and separately transcribed turns. Live previews have provisional attribution, and overlapping voices may be marked as overlapping or unknown. Set `DEEPSEEK_API_KEY` and place the [pyannote segmentation model](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx) (`segmentation.onnx`) and [Chinese 3D-Speaker embedding model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx) (`embedding.onnx`) in `~/.local/share/sidear/models` (or override with `SIDEAR_SPEAKER_MODELS`).
 
 | Command | Role | Options |
 |---|---|---|
-| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | Thin HTTP client reading live transcript (`--since-seq`, includes `seg=<seg_id>`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
@@ -183,7 +187,7 @@ cd web && npm run dev
 
 ```bash
 # 1. Start the Sidear server (http://127.0.0.1:8765)
-uv run --frozen sidear serve
+uv run --frozen --extra speakers sidear serve
 
 # 2. Attach sidear-io (system loopback + Enter-toggle PTT + Single Playback Authority)
 ./sidear-io/target/release/sidear-io --server http://127.0.0.1:8765 --session default
@@ -242,7 +246,7 @@ Default local endpoint: `http://127.0.0.1:8765`. Unknown `session_id` returns **
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/health` | Health & version check |
-| `GET / POST /api/sessions`, `DELETE /api/sessions/{session_id}` | List, create (`201`, `409` on duplicate), or close & remove a managed session (stopping its attached runtime) |
+| `GET / POST /api/sessions`, `DELETE /api/sessions/{session_id}` | List, create with a required `session_id` (`201` on success, `422` if missing, `409` on duplicate), or close & remove a managed session (stopping its attached runtime) |
 | `GET /api/sessions/{session_id}/snapshot` | Frozen snapshot: `{session_id, last_seq, speakers, segments, states, cards, inputs}` (expired TTL cards pruned) |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | Real-time semantic JSON event stream (`audio.chunk` excluded by default) |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE fallback event stream (`text/event-stream`, `audio.chunk` excluded by default) |

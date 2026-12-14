@@ -27,6 +27,38 @@ def _safe_filename(name: str, *, default: str = "track") -> str:
     return cleaned or default
 
 
+def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int = SAMPLE_RATE) -> bytes:
+    """Resample mono PCM16LE from ``src_rate`` to ``dst_rate`` via linear interpolation."""
+    if not pcm or src_rate == dst_rate:
+        return pcm
+    if src_rate <= 0 or dst_rate <= 0:
+        raise ValueError(f"Sample rates must be positive, got {src_rate} -> {dst_rate}")
+    aligned = len(pcm) & ~1
+    if aligned < 2:
+        return b""
+    src = array.array("h")
+    src.frombytes(pcm[:aligned])
+    if sys.byteorder != "little":
+        src.byteswap()
+    n_in = len(src)
+    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
+    ratio = src_rate / dst_rate
+    out = array.array("h", [0] * n_out)
+    last_idx = n_in - 1
+    for i in range(n_out):
+        pos = i * ratio
+        idx = int(pos)
+        if idx >= last_idx:
+            out[i] = src[last_idx]
+        else:
+            frac = pos - idx
+            val = int(round(src[idx] * (1.0 - frac) + src[idx + 1] * frac))
+            out[i] = max(-32768, min(32767, val))
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
 def pcm16_rms(pcm: bytes) -> float:
     """Compute RMS amplitude of little-endian PCM16 samples (0..32768)."""
     aligned_len = len(pcm) & ~1

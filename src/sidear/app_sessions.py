@@ -8,7 +8,6 @@ import re
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
 from sidear.core.base import SidearRuntime
 from sidear.core.session import SessionContext, SessionManager
@@ -95,8 +94,7 @@ class AppSessions:
             self._owned.clear()
             self._completed.clear()
 
-    async def create(self, session_id: str | None, *, diagnostics: bool) -> str:
-        sid = session_id.strip() if session_id is not None else f"session-{uuid4().hex[:8]}"
+    async def create(self, sid: str, *, diagnostics: bool) -> str:
         if not sid:
             raise ValueError("session_id must be non-empty")
         if not re.fullmatch(r"[A-Za-z0-9-][A-Za-z0-9._-]{0,95}", sid):
@@ -134,11 +132,10 @@ class AppSessions:
 
     def snapshot(self, ctx: SessionContext) -> dict[str, Any]:
         snapshot = ctx.snapshot()
-        if ctx.ending or self.manager.get_runtime(ctx.session_id) is not None:
-            snapshot["status"] = (
-                "finished" if ctx.finished else "finishing" if ctx.ending else "running"
-            )
-            snapshot["asr_mode"] = self.info(ctx).mode
+        snapshot["status"] = (
+            "finished" if ctx.finished else "finishing" if ctx.ending else "running"
+        )
+        snapshot["asr_mode"] = self.info(ctx).mode
         return snapshot
 
     def quality(self, ctx: SessionContext) -> dict[str, Any]:

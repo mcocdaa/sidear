@@ -16,32 +16,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sidear.providers import (
-    _make_agent_driver,
-    _parse_llm_presets,
-    _resolve_tts_backend,
-    _validate_llm_credentials,
-    make_asr,
+    DEFAULT_ASR,
+    ASRFactory,
+    parse_llm_presets,
+    select_asr,
+    validate_llm_credentials,
 )
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-    from sidear.core import Processor, SessionContext, SessionManager, SidearRuntime, Source
+    from sidear.core import SessionContext, SessionManager, SidearRuntime, Source
     from sidear.incident_store import IncidentStore
-    from sidear.pairing import PairingStore
-    from sidear.processors import AgentDriver
+    from sidear.pairing import Pairing
+    from sidear.processors import AgentDriver, TTSBackend
 
 logger = logging.getLogger(__name__)
-_PROMPT_FILE_SUFFIXES: tuple[str, ...] = (".md", ".txt", ".prompt")
 _PLUGIN_COUNTER = 0
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ServeConfig:
     """Consolidated runtime & server configuration for `sidear serve` / `replay` / `mcp`."""
 
     session_id: str = "default"
-    asr_mode: str | None = "auto"
+    asr_factory: ASRFactory | None = select_asr(DEFAULT_ASR)
     record_dir: Path | None = None
     archive_dir: Path | None = None
     flat_record_dir: bool = False
@@ -54,17 +53,13 @@ class ServeConfig:
     sources: Sequence[Source] = ()
     on_sources_done: Callable[[], None] | None = None
     llm_presets: Sequence[str] = ()
-    tts_mode: str = "none"
-    agent_backend: str | None = None
-    agent_prompt: str | Path | None = None
-    agent_driver: AgentDriver | None = None
+    tts_factory: Callable[[], TTSBackend] | None = None
+    agent_factory: Callable[[], AgentDriver] | None = None
+    agent_prompt: str | None = None
     plugins: Sequence[str] = ()
     glossary: Path | None = None
-    diagnostics_dir: Path | None = None
-    access_token_file: Path | None = None
-    pairing_store: PairingStore | None = None
+    pairing: Pairing | None = None
     incident_store: IncidentStore | None = None
-    asr_factory: Callable[[], Processor] | None = None
 
 
 def _mcp_connect_host(bind_host: str) -> str:
@@ -77,51 +72,17 @@ def _mcp_connect_host(bind_host: str) -> str:
     return cleaned
 
 
-def _looks_like_path(value: str) -> bool:
-    s = value.strip()
-    if not s or "\n" in s or "\r" in s:
-        return False
-    if s.startswith(("./", "../", "~/", "/", ".\\", "..\\", "~\\", "\\")):
-        return True
-    if len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"):
-        return True
-    if s.lower().endswith(_PROMPT_FILE_SUFFIXES):
-        return True
-    return ("/" in s or "\\" in s) and not any(ch.isspace() for ch in s)
-
-
-def _resolve_agent_prompt(prompt_arg: str | Path | None) -> str:
+def _resolve_agent_prompt(prompt: str | None) -> str:
     from sidear.processors.agent import DEFAULT_AGENT_SYSTEM_PROMPT
 
-    if prompt_arg is None:
+    if prompt is None or not prompt.strip():
         return DEFAULT_AGENT_SYSTEM_PROMPT
-    if isinstance(prompt_arg, Path):
-        p = prompt_arg.expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Agent prompt file not found: {p}")
-        return p.read_text(encoding="utf-8")
-    if not prompt_arg.strip():
-        return DEFAULT_AGENT_SYSTEM_PROMPT
-    if prompt_arg.startswith("@"):
-        raw_path = prompt_arg[1:].strip()
-        if not raw_path:
-            raise ValueError("Invalid --agent-prompt '@': missing file path.")
-        p = Path(raw_path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Agent prompt file not found: {p}")
-        return p.read_text(encoding="utf-8")
-    try:
-        candidate = Path(prompt_arg).expanduser()
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        pass
-    if _looks_like_path(prompt_arg):
-        raise FileNotFoundError(
-            f"Agent prompt file not found: {prompt_arg!r} "
-            "(prefix with @path/to/file for explicit files, or pass literal prompt text)."
-        )
-    return prompt_arg
+    if not prompt.startswith("@"):
+        return prompt
+    path = Path(prompt[1:].strip()).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Agent prompt file not found: {path}")
+    return path.read_text(encoding="utf-8")
 
 
 def _load_plugin_hook(spec: str) -> Callable[[SidearRuntime, SessionContext], Any]:
@@ -203,13 +164,8 @@ def _wire_transcription(runtime: SidearRuntime, cfg: ServeConfig) -> None:
     """Each session has its own recognizer, speaker profiles and archive."""
     from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
 
-    processor = (
-        cfg.asr_factory()
-        if cfg.asr_factory is not None
-        else make_asr(cfg.asr_mode, emit_deltas=cfg.emit_deltas)
-    )
-    if processor is not None:
-        runtime.add_processor(processor)
+    if cfg.asr_factory is not None:
+        runtime.add_processor(cfg.asr_factory(emit_deltas=cfg.emit_deltas))
     if cfg.glossary is not None:
         from sidear.processors.glossary import GlossaryProcessor
 
@@ -220,11 +176,10 @@ def _wire_transcription(runtime: SidearRuntime, cfg: ServeConfig) -> None:
         runtime.add_sink(JsonlArchiveSink(cfg.archive_dir))
 
 
-def _build_runtime(
-    config: ServeConfig | None = None,
+def build_runtime(
+    cfg: ServeConfig,
     *,
     mcp_url: str | None = None,
-    **kwargs: Any,
 ) -> tuple[SessionManager, SidearRuntime]:
     from sidear.core import SessionManager, SidearRuntime
     from sidear.processors.agent import AgentProcessor
@@ -235,21 +190,22 @@ def _build_runtime(
     )
     from sidear.processors.tts import TTSProcessor
 
-    cfg = config if config is not None else ServeConfig(**kwargs)
-    if cfg.agent_prompt is not None and cfg.agent_backend is None:
+    if cfg.agent_prompt is not None and cfg.agent_factory is None:
         raise ValueError("--agent-prompt requires --agent to be set.")
 
-    presets = _parse_llm_presets(cfg.llm_presets)
-    tts_backend = _resolve_tts_backend(cfg.tts_mode, presets)
-    _validate_llm_credentials(presets)
+    presets = parse_llm_presets(cfg.llm_presets)
+    if "secretary" in presets and cfg.tts_factory is None:
+        raise ValueError("--llm secretary requires --tts openai or --tts mock.")
+    tts_backend = cfg.tts_factory() if cfg.tts_factory is not None else None
+    validate_llm_credentials(presets)
 
     agent_processor: AgentProcessor | None = None
-    if cfg.agent_backend is not None:
+    if cfg.agent_factory is not None:
         resolved_mcp_url = (mcp_url or "").strip()
         if not resolved_mcp_url:
-            raise ValueError("mcp_url is required when agent_backend is set.")
+            raise ValueError("mcp_url is required when agent_factory is set.")
         agent_processor = AgentProcessor(
-            _make_agent_driver(cfg.agent_backend, driver=cfg.agent_driver),
+            cfg.agent_factory(),
             mcp_url=resolved_mcp_url,
             system_prompt=_resolve_agent_prompt(cfg.agent_prompt),
             lazy_start=True,
@@ -287,7 +243,7 @@ def _build_runtime(
 
 
 @contextlib.asynccontextmanager
-async def _managed_runtime(
+async def managed_runtime(
     sessions: SessionManager,
     runtime: SidearRuntime,
     *,
@@ -298,8 +254,9 @@ async def _managed_runtime(
     watcher: asyncio.Task[None] | None = None
     from sidear.quality import SessionQuality
 
+    if sessions.get_runtime(runtime.ctx.session_id) is not runtime:
+        raise ValueError("Register the runtime before starting it")
     try:
-        sessions.attach_runtime(runtime.ctx.session_id, runtime)
         SessionQuality.attach(runtime)
         await runtime.start()
         if watch_sources:
@@ -322,77 +279,22 @@ async def _managed_runtime(
         await sessions.close_all()
 
 
-def build_serve_app(
-    config: ServeConfig | None = None,
-    *,
-    session_id: str = "default",
-    asr_mode: str | None = "auto",
-    record_dir: Path | None = None,
-    archive_dir: Path | None = None,
-    enable_mcp: bool = True,
-    enable_cli_sink: bool = False,
-    emit_deltas: bool = True,
-    host: str = "127.0.0.1",
-    port: int = 8765,
-    context_docs: Sequence[str] | None = None,
-    sources: Sequence[Source] = (),
-    on_sources_done: Callable[[], None] | None = None,
-    llm_presets: Sequence[str] | None = None,
-    tts_mode: str = "none",
-    agent_backend: str | None = None,
-    agent_prompt: str | Path | None = None,
-    agent_driver: AgentDriver | None = None,
-    plugins: Sequence[str] | None = None,
-    glossary: Path | None = None,
-    diagnostics_dir: Path | None = None,
-    access_token_file: Path | None = None,
-) -> tuple[FastAPI, SidearRuntime]:
-    """Build a wired FastAPI + SidearRuntime (+ optional `/mcp`, L2 plugins & replay) app."""
-    cfg = (
-        config
-        if config is not None
-        else ServeConfig(
-            session_id=session_id,
-            asr_mode=asr_mode,
-            record_dir=record_dir,
-            archive_dir=archive_dir,
-            enable_mcp=enable_mcp,
-            enable_cli_sink=enable_cli_sink,
-            emit_deltas=emit_deltas,
-            host=host,
-            port=port,
-            context_docs=tuple(context_docs or ()),
-            sources=tuple(sources),
-            on_sources_done=on_sources_done,
-            llm_presets=tuple(llm_presets or ()),
-            tts_mode=tts_mode,
-            agent_backend=agent_backend,
-            agent_prompt=agent_prompt,
-            agent_driver=agent_driver,
-            plugins=tuple(plugins or ()),
-            glossary=glossary,
-            diagnostics_dir=diagnostics_dir,
-            access_token_file=access_token_file,
-        )
-    )
-    if cfg.agent_prompt is not None and cfg.agent_backend is None:
-        raise ValueError("--agent-prompt requires --agent to be set.")
-    if cfg.agent_backend is not None and not cfg.enable_mcp:
+def build_serve_app(cfg: ServeConfig) -> tuple[FastAPI, SidearRuntime]:
+    """Build the server and its initial session from a single configuration."""
+    if cfg.agent_factory is not None and not cfg.enable_mcp:
         raise ValueError(
             "--agent requires Streamable HTTP /mcp (cannot be combined with --no-mcp)."
         )
-    if cfg.agent_backend is not None and cfg.port == 0:
+    if cfg.agent_factory is not None and cfg.port == 0:
         raise ValueError("--agent requires a non-zero --port so MCP URL is reachable.")
     mcp_url = f"http://{_mcp_connect_host(cfg.host)}:{cfg.port}/mcp"
-    sessions, runtime = _build_runtime(cfg, mcp_url=mcp_url)
+    sessions, runtime = build_runtime(cfg, mcp_url=mcp_url)
     from sidear.server import create_app
 
     app = create_app(
         sessions,
         configure_session=lambda child: _wire_transcription(child, cfg),
-        diagnostics_dir=cfg.diagnostics_dir,
-        access_token_file=cfg.access_token_file,
-        pairing_store=cfg.pairing_store,
+        pairing=cfg.pairing,
         incident_store=cfg.incident_store,
     )
     if cfg.enable_mcp:
@@ -407,7 +309,7 @@ def build_serve_app(
     async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None, None]:
         async with (
             orig_lifespan(target_app),
-            _managed_runtime(
+            managed_runtime(
                 sessions,
                 runtime,
                 watch_sources=bool(cfg.sources),

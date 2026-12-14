@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from sidear import cli
+from sidear.composition import ServeConfig, build_runtime, managed_runtime
 from sidear.processors.glossary import GlossaryProcessor
 from sidear.sinks import render_markdown
 
@@ -57,10 +58,12 @@ def test_bad_glossary_fails_before_capture(tmp_path, bad):
 
 
 async def test_only_final_ambient_transcripts_emit_hints_with_original_preserved(tmp_path):
-    sessions, runtime = cli._build_runtime(asr_mode="none", archive_dir=tmp_path, glossary=EXAMPLE)
+    sessions, runtime = build_runtime(
+        ServeConfig(asr_factory=None, archive_dir=tmp_path, glossary=EXAMPLE)
+    )
     ctx = runtime.ctx
     raw = "计算梯度，先球偏倒，再找暗点。"
-    async with cli._managed_runtime(sessions, runtime):
+    async with managed_runtime(sessions, runtime):
         await ctx.emit_user_input(text=raw, modality="voice")
         await ctx.emit_transcript(seg_id="s1", track="sys", text=raw, final=False)
         await ctx.bus.drain()

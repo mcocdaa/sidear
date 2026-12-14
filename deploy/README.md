@@ -1,6 +1,6 @@
 # Sidear 服务端
 
-一个容器运行 Python 服务和网页。桌面端采音，服务器不需要声卡。镜像和 Compose 默认使用 `deepseek-diarized`，缺少密钥或模型会启动失败。下面首次联调显式使用 `mock`，不会调用付费接口。以下命令在仓库根目录运行。
+一个容器运行 Python 服务和网页。桌面端采音，服务器不需要声卡。镜像沿用 CLI 的默认转写模式，Compose 默认使用 `deepseek-diarized`，缺少密钥或模型会启动失败。下面首次联调显式使用 `mock`，不会调用付费接口。以下命令在仓库根目录运行。
 
 ## 本机部署
 
@@ -64,4 +64,4 @@ uv run --frozen sidear pair revoke DEVICE_ID --token-file "$SIDEAR_HOME/owner.to
 - 同轨持续检出声音 30 秒仍无定稿。能量门限会受噪声影响。
 - DeepSeek 定稿请求最终失败或超时。以丢失语音的中点定位，避免请求延迟导致留错片段。临时预览、私有提问、正常识别为空和重试成功都不触发留样。
 
-独立运行时使用 `sidear serve --access-token-file FILE --diagnostics-dir DIR`。不传诊断目录时，新会话即使请求录音也会被拒绝。单独的完整录音开关 `--record` 只作用于启动时的会话，后续 App 新建的会话不会继承它。
+独立运行时使用 `uv run --frozen --extra speakers sidear serve --access-token-file FILE --diagnostics-dir DIR`。不传诊断目录时，新会话即使请求录音也会被拒绝。单独的完整录音开关 `--record` 只作用于启动时的会话，后续 App 新建的会话不会继承它。

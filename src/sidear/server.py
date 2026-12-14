@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -22,9 +23,9 @@ from sidear.access import install_pairing, session_access
 from sidear.app_sessions import AppSessions, ConfigureSession, SessionConflict, SessionStartError
 from sidear.core.audio_buffer import _safe_filename
 from sidear.core.models import TrackRole
-from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
-from sidear.incident_store import IncidentStore, resolve_incident_store
-from sidear.pairing import PairingStore, resolve_pairing_store
+from sidear.core.session import SessionContext, SessionManager
+from sidear.incident_store import IncidentStore
+from sidear.pairing import Pairing
 from sidear.sinks.archive import render_markdown
 from sidear.sources.ws_ingest import ingest_ws_audio
 from sidear.streams import wait_for_stream
@@ -44,7 +45,7 @@ async def _next_item[T](iterator: AsyncIterator[T]) -> T:
 
 
 class SessionCreateRequest(BaseModel):
-    session_id: str | None = None
+    session_id: str
     diagnostics: StrictBool = False
 
 
@@ -176,20 +177,38 @@ def signal_shutdown(app: FastAPI) -> None:
         event.set()
 
 
+class SidearUvicornServer(uvicorn.Server):
+    """Wake long-lived streams before Uvicorn waits for connections to drain."""
+
+    def __init__(self, config: uvicorn.Config, app: FastAPI) -> None:
+        super().__init__(config)
+        self._sidear_app = app
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        super().handle_exit(sig, frame)
+        try:
+            asyncio.get_running_loop().call_soon_threadsafe(signal_shutdown, self._sidear_app)
+        except RuntimeError:
+            signal_shutdown(self._sidear_app)
+
+    async def shutdown(self, sockets: list[Any] | None = None) -> None:
+        signal_shutdown(self._sidear_app)
+        await super().shutdown(sockets=sockets)
+
+
 def create_app(
-    sessions: SessionManager | SessionContext | None = None,
+    manager: SessionManager,
     *,
     web_dist_dir: Path | None = None,
     cors_origins: list[str] | None = None,
     sse_heartbeat_sec: float = 15.0,
     configure_session: ConfigureSession | None = None,
-    diagnostics_dir: Path | None = None,
-    access_token_file: Path | None = None,
-    pairing_store: PairingStore | None = None,
+    pairing: Pairing | None = None,
     incident_store: IncidentStore | None = None,
 ) -> FastAPI:
     """Build the Sidear HTTP/SSE/WS FastAPI application (strict session lookup)."""
-    manager = coerce_session_manager(sessions, default_session_id="default")
+    if not isinstance(manager, SessionManager):
+        raise TypeError("create_app requires a SessionManager")
     dist_dir = Path(web_dist_dir) if web_dist_dir is not None else DEFAULT_WEB_DIST
     resolved_cors = list(cors_origins) if cors_origins is not None else list(DEFAULT_CORS_ORIGINS)
     allow_all_ws_origins = "*" in resolved_cors
@@ -199,9 +218,8 @@ def create_app(
     shutdown_event = asyncio.Event()
     shutdown_loop: asyncio.AbstractEventLoop | None = None
 
-    pairing = resolve_pairing_store(access_token_file is not None, pairing_store)
     service = AppSessions(
-        manager, configure_session, resolve_incident_store(diagnostics_dir, incident_store), pairing
+        manager, configure_session, incident_store, pairing.store if pairing else None
     )
 
     @contextlib.asynccontextmanager
@@ -212,8 +230,8 @@ def create_app(
     app = FastAPI(title="Sidear", version=__version__, lifespan=lifespan)
     app.state.sessions = manager
     app.state.shutdown_event = shutdown_event
-    if pairing is not None and access_token_file is not None:
-        install_pairing(app, manager, access_token_file, pairing)
+    if pairing is not None:
+        install_pairing(app, manager, pairing)
 
     def _get_shutdown_event() -> asyncio.Event:
         nonlocal shutdown_event, shutdown_loop
@@ -292,10 +310,9 @@ def create_app(
         return {"sessions": manager.list_ids()}
 
     @app.post("/api/sessions", status_code=201)
-    async def create_session(body: SessionCreateRequest | None = None) -> dict[str, str]:
-        options = body or SessionCreateRequest()
+    async def create_session(body: SessionCreateRequest) -> dict[str, str]:
         try:
-            sid = await service.create(options.session_id, diagnostics=options.diagnostics)
+            sid = await service.create(body.session_id, diagnostics=body.diagnostics)
         except SessionConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:

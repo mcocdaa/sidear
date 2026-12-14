@@ -8,6 +8,8 @@ import sys
 from importlib import import_module
 from pathlib import Path
 
+from sidear.core.audio_buffer import resample_pcm16_mono
+
 # Unit-vector cosine scores. Short clips carry less speaker evidence; a clear
 # lead over a *second* enrolled voice can corroborate a weak absolute match.
 _PROFILE_MATCH = 0.60
@@ -70,8 +72,6 @@ class LocalSpeakerTurns:
             return []
         model_rate = self._diarizer.sample_rate
         if sample_rate != model_rate:
-            from sidear.processors.xfyun_asr import resample_pcm16_mono
-
             pcm = resample_pcm16_mono(pcm, sample_rate, model_rate)
         integers = array.array("h")
         integers.frombytes(pcm)

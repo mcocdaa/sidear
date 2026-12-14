@@ -28,7 +28,6 @@ from sidear.core.session import (
     SessionContext,
     SessionManager,
     SpeakerRegistry,
-    coerce_session_manager,
 )
 
 __all__ = [
@@ -61,6 +60,5 @@ __all__ = [
     "TrackRole",
     "TranscriptSegment",
     "UserInput",
-    "coerce_session_manager",
     "pcm16_to_wav_bytes",
 ]

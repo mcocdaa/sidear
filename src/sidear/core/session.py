@@ -861,19 +861,3 @@ class SessionManager:
             await self.close_session(sid)
         self._sessions.clear()
         self._runtimes.clear()
-
-
-def coerce_session_manager(
-    sessions: SessionManager | SessionContext | None,
-    *,
-    default_session_id: str | None = None,
-) -> SessionManager:
-    """Normalize a SessionManager, single SessionContext, or None into a SessionManager."""
-    if isinstance(sessions, SessionManager):
-        return sessions
-    manager = SessionManager()
-    if isinstance(sessions, SessionContext):
-        manager.register(sessions)
-    elif default_session_id is not None:
-        manager.create(default_session_id)
-    return manager

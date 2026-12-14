@@ -84,7 +84,7 @@ Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O + L2** 已夯实单�
 - **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 22+**（仅构建或开发 `web/` 前端时需要）
 - **Rust（stable）**（可选——仅从源码编译 `sidear-io` 时需要；推送 `v*` 标签后会在 GitHub Releases 发布 Linux 与 Windows `.exe` 预编译产物）
-- 可选 BYO API Key（例如配置 `DEEPSEEK_API_KEY` 启用 DeepSeek ASR；离线测试与 `--asr mock` 无需任何 API Key）
+- 默认转写需要 `DEEPSEEK_API_KEY` 和下方的两个分人模型。离线测试与 `--asr mock` 无需密钥。
 
 ### 1. 安装与配置
 
@@ -107,20 +107,24 @@ cd web && npm install && npm run build && cd ..
 
 在终端运行 `sidear help` 查看命令，`sidear help serve` 查看转写模式和启动示例。采集端支持 `--help`。服务启动后，浏览器工具栏的 **Help** 会显示当前会话实际使用的转写模式，以及 Windows 和 Linux 的采音命令。
 
+`serve`、`replay` 和带回放的 `mcp` 默认使用 `deepseek-diarized`。启动前按下方说明放好分人模型。密钥或模型缺失时启动失败。只做离线演示请显式指定 `--asr mock`。旧脚本需删除 `--asr auto` 或改为指定供应商。
+
+`--llm secretary` 需显式选择 `--tts openai` 或 `--tts mock`。用 `--agent-prompt @文件路径` 读取文件，普通字符串作为正文。Python 集成见[装配与迁移](design/server-boundaries.md)。
+
 > 提示：本地运行建议加上 `uv run --frozen ...`，可直接使用锁定的依赖环境而不改写 `uv.lock`。
 
 ```bash
 # 1. 启动唯一的 HTTP / SSE / WS + Web Sink + Streamable HTTP /mcp 服务（默认 http://127.0.0.1:8765）
 #    默认纯内存且不挂载任何 LLM / Agent
-uv run --frozen sidear serve
+uv run --frozen --extra speakers sidear serve
 
 #    或按需启用 L2 快轨认知、流式 TTS、隔离沙箱 Codex Agent、JSONL 归档与 Python --plugin 组合钩子
-uv run --frozen sidear serve --llm notes,qa --tts mock --archive ./archive
-uv run --frozen sidear serve --llm secretary --tts openai --agent codex --agent-prompt @./prompt.txt
-uv run --frozen sidear serve --plugin ./my_plugin.py:setup
+uv run --frozen --extra speakers sidear serve --llm notes,qa --tts mock --archive ./archive
+uv run --frozen --extra speakers sidear serve --llm secretary --tts openai --agent codex --agent-prompt @./prompt.txt
+uv run --frozen --extra speakers sidear serve --plugin ./my_plugin.py:setup
 
 #    或在同一服务中回放本地 WAV 并通过 Web UI + /mcp 实时查看（加 --asr mock --fast 可离线演示）
-uv run --frozen sidear serve --replay path/to/audio.wav
+uv run --frozen --extra speakers sidear serve --replay path/to/audio.wav
 
 # 2. 纯本地 CLI 回放（FileReplaySource -> Core -> ASR -> CliSubtitleSink，不启动 HTTP 服务）
 uv run --frozen sidear replay path/to/audio.wav --asr mock --fast
@@ -136,11 +140,11 @@ sidear speaker sys:spk_1 --name 候选人     # 回溯改名（加 --seg ID 可�
 sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（body 传 '-' 从 stdin 读）
 ```
 
-**面试主力方案（`deepseek-diarized` 本地音色分人）**。默认 `--asr auto` 保持 `xfyun → deepseek → mock` 优先级（讯飞流式 VAD 阈值可通过 `XFYUN_VAD_RMS` 调节，默认 `220`）；双轨面试主力推荐在服务端执行 `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized`，音频宿主机配合 `sidear-io --sys --mic --no-play --no-ptt`。各轨分别按说话人切原音，字幕定稿沿用同轨已识别音色编号；临时字幕的音色待定，同时发声片段可能标为重叠或未知。需配置 `DEEPSEEK_API_KEY`，并在 `~/.local/share/sidear/models`（可用 `SIDEAR_SPEAKER_MODELS` 覆盖）放置 [Pyannote 分段模型](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx)（`segmentation.onnx`）与 [3D-Speaker 中文声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)（`embedding.onnx`）。
+**面试主力方案（`deepseek-diarized` 本地音色分人）**。默认使用 `deepseek-diarized`。切换到讯飞请指定 `--asr xfyun`（可通过 `XFYUN_VAD_RMS` 调节语音检测阈值，默认 `220`）。双轨面试在服务端执行 `uv run --frozen --extra speakers sidear serve --asr deepseek-diarized`，音频宿主机配合 `sidear-io --sys --mic --no-play --no-ptt`。各轨分别按说话人切原音，字幕定稿沿用同轨已识别音色编号；临时字幕的音色待定，同时发声片段可能标为重叠或未知。需配置 `DEEPSEEK_API_KEY`，并在 `~/.local/share/sidear/models`（可用 `SIDEAR_SPEAKER_MODELS` 覆盖）放置 [Pyannote 分段模型](https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx)（`segmentation.onnx`）与 [3D-Speaker 中文声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)（`embedding.onnx`）。
 
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr auto\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`，每行含 `seg=<seg_id>`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
@@ -183,7 +187,7 @@ cd web && npm run dev
 
 ```bash
 # 1. 启动 Sidear 服务（默认 http://127.0.0.1:8765）
-uv run --frozen sidear serve
+uv run --frozen --extra speakers sidear serve
 
 # 2. 启动 sidear-io（系统回环 + Enter 切换 PTT + 单一播报权）
 ./sidear-io/target/release/sidear-io --server http://127.0.0.1:8765 --session default
@@ -242,7 +246,7 @@ cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 | 接口 | 用途 |
 |---|---|
 | `GET /api/health` | 健康检查与版本信息 |
-| `GET / POST /api/sessions`、`DELETE /api/sessions/{session_id}` | 列出、创建（`201`，重复返回 `409`）或关闭并移除受管会话（同步停止关联 runtime） |
+| `GET / POST /api/sessions`、`DELETE /api/sessions/{session_id}` | 列出、创建（必填 `session_id`，成功返回 `201`，缺失返回 `422`，重复返回 `409`）或关闭并移除受管会话（同步停止关联 runtime） |
 | `GET /api/sessions/{session_id}/snapshot` | 冻结会话快照：`{session_id, last_seq, speakers, segments, states, cards, inputs}`（已清理过期 TTL 卡片） |
 | `WS /ws/sessions/{session_id}/events?since_seq=0` | 实时语义 JSON 事件流（默认不含 `audio.chunk`） |
 | `GET /api/sessions/{session_id}/events?since_seq=0` | SSE 回退事件流（`text/event-stream`，默认不含 `audio.chunk`） |

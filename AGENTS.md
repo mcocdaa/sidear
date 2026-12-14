@@ -4,7 +4,7 @@ Sidear (an ear sidecar) is a local-first, remote-capable **real-time audio-seman
 
 ## Core Invariants (Single-Path Kernel)
 
-Follow [the server extension boundaries](design/server-boundaries.md). Keep provider selection in composition, access decisions in policy, and persistence behind replaceable stores. For structural or public contract changes, write the design first and commit the implementation, documentation and contract tests together. Test doubles stay in tests. Use explicit offline mode for demos.
+Follow [the server extension boundaries](design/server-boundaries.md). Keep provider selection in composition, access decisions in policy, and persistence behind replaceable stores. For structural or public contract changes, write the design first and commit the implementation, documentation and contract tests together. Test doubles stay in tests. Use explicit offline mode for demos. Keep one canonical configuration and migrate callers together. Remove superseded arguments, aliases and implicit selection.
 
 Read [design/architecture.md](design/architecture.md) for the single-path kernel contract, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, non-negotiable invariants (Single Playback Authority, `ambient`/`query` boundary, `MediaStore` preemption, read-only agent sandbox), and verified platform constraints, and [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) for v0.3.1 capture recovery, ASR hardening, unified fault alerting, and frontend sync contracts before modifying architecture or adding capabilities.
 
@@ -27,7 +27,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
   - `speaker_id` is track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`), updated/merged/unmerged (`merge_into=""`) retroactively via `SessionContext.update_speaker()` -> `speaker.updated`, or reassigned per individual segment via `SessionContext.reassign_segment_speaker()` -> `speaker.updated(seg_id=...)` (exposed over HTTP, `sidear speaker --seg`, Web UI, and `McpBridge.session_update_speaker(seg_id=...)`), with unified 8-color `SPEAKER_PALETTE`. Finalized segments drop late `transcript.delta` at the kernel boundary (no `seq` commit, log append, or broadcast), and `get_segments()` / `snapshot()["segments"]` sort chronologically by speech-onset `(t_session, seq)`.
   - `SidearRuntime` starts processors/sinks before wiring subscriptions, supports live `attach_*` / `detach_*` / `list_plugins()`, and shuts down cleanly in strict order: sources -> `flush_all()` -> `bus.drain()` -> `bus.stop()` -> processors/sinks -> `media.close()` & `audio.close()`.
 - **Single-mechanism CLI**:
-  - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--asr auto|xfyun|deepseek|deepseek-diarized|mock|none` — `--asr deepseek-diarized` (`LocalSpeakerTurns` + `DeepSeekASRProcessor`) is the primary local-diarized interview ASR while `--asr auto` preserves `xfyun -> deepseek -> mock`; `--replay WAV` for live Web UI + `/mcp` replay; opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex` with hermetic isolated `CODEX_HOME`, `--agent-prompt TEXT_OR_FILE` supporting `@path/to/file`, and repeatable `--plugin SPEC`; memory-only and zero-LLM/Agent by default). Other external MCP clients such as `agy` connect manually to `/mcp` or `sidear mcp`.
+  - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--asr xfyun|deepseek|deepseek-diarized|mock|none` — `--asr deepseek-diarized` (`LocalSpeakerTurns` + `DeepSeekASRProcessor`) is the default for every audio command. Missing dependencies or credentials fail startup; `--replay WAV` for live Web UI + `/mcp` replay; opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex` with hermetic isolated `CODEX_HOME`, `--agent-prompt TEXT_OR_FILE` supporting `@path/to/file`, and repeatable `--plugin SPEC`; memory-only and zero-LLM/Agent by default). Other external MCP clients such as `agy` connect manually to `/mcp` or `sidear mcp`.
   - `sidear replay <wav>`: pure local CLI replay (`FileReplaySource -> Core -> ASR -> CliSubtitleSink`, no HTTP server).
   - `sidear mcp`: pure `stdio` MCP server for CLI agents (`agy` / `codex`). For Streamable HTTP `/mcp`, use `sidear serve`.
   - `sidear read` / `sidear wait` / `sidear card` / `sidear speaker`: fast lazy-imported thin HTTP/SSE client commands (`src/sidear/client.py`) against a running `sidear serve` (`--server` / `--session` / `--json`, zero MCP config, per-session opt-in for any agent; `format_transcript` includes `seg=<seg_id>` per line; `sidear wait` blocks on SSE with idle debounce; `sidear read --what md --no-cards` exports clean transcript Markdown; `sidear speaker --seg` reassigns single segments).
@@ -35,7 +35,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 ## Layout
 
 - `design/server-boundaries.md` and `design/app-api.md` — service extension rules and the desktop/mobile contract
-- `src/sidear/composition.py` and `providers.py` — application wiring, configuration, provider selection and shared transcription factory
+- `src/sidear/composition.py` and `providers.py` — application wiring, `ServeConfig`, provider selection and shared transcription factory
 - `src/sidear/app_sessions.py` and `access.py` — app session orchestration and request, stream and snapshot access policy
 - `src/sidear/pairing.py` and `incident_store.py` — revocable pairing and incident storage contracts with the default in-memory and local implementations
 - `src/sidear/quality.py` and `diagnostics.py` — per-track health, per-session consent, incident selection and retention
@@ -51,7 +51,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 - `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, `/transcript`, `/segments/{seg_id}/speaker`, `/inputs`, `/state`, `/context`, `/cards`, streaming media, `GET /api/sessions/{id}/export?format=md|json&include_cards=true|false`)
 - `src/sidear/client.py` — thin async HTTP/SSE client & text/JSON renderers (`format_transcript` includes `seg=<seg_id>`) backing `sidear read`, `sidear wait`, `sidear card`, and `sidear speaker`
 - `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`, 9 session tools; `session_update_speaker(seg_id=...)` supports single-segment reassignment)
-- `src/sidear/cli.py` — lazy-imported single-mechanism CLI (`ServeConfig`, `sidear serve`, `sidear replay`, `sidear mcp`, `sidear read`, `sidear wait`, `sidear card`, `sidear speaker`, `sidear help`)
+- `src/sidear/cli.py` — lazy-imported single-mechanism CLI (`sidear serve`, `sidear replay`, `sidear mcp`, `sidear read`, `sidear wait`, `sidear card`, `sidear speaker`, `sidear help`)
 - `sidear-io/` — thin unified Rust native Audio I/O sidecar (pure-Rust `sonora` WebRTC AEC3 on `--sys` + `--mic` with `has_clock_drift` & `--no-aec` fallback; Windows WASAPI process-excluded loopback + 6-code capture recovery + default-device-change listener + best-effort `StreamOption::Raw`; Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with reopen loop & half-duplex anti-loop gate; WS connect/send timeouts + Ping-first loop + bounded PTT EOS + `alert-io-<track>` fault/auto-clear cards; `WH_KEYBOARD_LL` global PTT defaulting to `F9` on Windows / `Enter` on Linux; `<25ms` interruptible `media.out` playback; crash-safe volume ducking)
 - `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, always-visible top fault alert banner even in CC Focus Mode, `(t_session, seq)` live sorting, live `seg_id` sync on `speaker.updated` & single-segment reassign UI, Ask AI `user.input`, streaming Web Audio PCM + container `media.out` playback muted by default, 1-click Export Markdown)
 - `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_deepseek_diarized.py`, `test_local_speaker_turns.py`, `test_v02_features.py`, `test_v03_hardening.py`, `test_client_cli.py`, `test_cli_help.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`, `test_contracts.py`)
@@ -60,7 +60,7 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 
 ```bash
 uv sync --frozen                 # sync .venv without mutating uv.lock
-uv run --frozen sidear serve     # HTTP/WS/SSE/Web Sink + /mcp (add --replay WAV for Web UI replay)
+uv run --frozen --extra speakers sidear serve     # HTTP/WS/SSE/Web Sink + /mcp (add --replay WAV for Web UI replay)
 uv run --frozen sidear replay <wav> --asr mock --fast  # pure local CLI replay (no HTTP server)
 uv run --frozen sidear mcp       # pure stdio MCP server (use `sidear serve` for /mcp)
 uv run --frozen ruff check .     # lint

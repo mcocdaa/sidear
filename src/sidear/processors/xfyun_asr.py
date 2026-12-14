@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import array
 import asyncio
 import base64
 import contextlib
@@ -14,7 +13,6 @@ import math
 import os
 import random
 import socket
-import sys
 import time
 import urllib.parse
 import uuid
@@ -25,7 +23,7 @@ from typing import Any, cast
 
 import websockets
 
-from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_rms
+from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_rms, resample_pcm16_mono
 from sidear.core.base import Processor
 from sidear.core.models import AudioRef, Event, EventType, GatePolicy, TrackRole
 from sidear.core.session import SessionContext
@@ -97,38 +95,6 @@ def _extract_xfyun_error(msg: dict[str, Any]) -> str | None:
 
 
 WsConnector = Callable[..., Any]
-
-
-def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int = SAMPLE_RATE) -> bytes:
-    """Resample mono PCM16LE from ``src_rate`` to ``dst_rate`` via linear interpolation."""
-    if not pcm or src_rate == dst_rate:
-        return pcm
-    if src_rate <= 0 or dst_rate <= 0:
-        raise ValueError(f"Sample rates must be positive, got {src_rate} -> {dst_rate}")
-    aligned = len(pcm) & ~1
-    if aligned < 2:
-        return b""
-    src = array.array("h")
-    src.frombytes(pcm[:aligned])
-    if sys.byteorder != "little":
-        src.byteswap()
-    n_in = len(src)
-    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
-    ratio = src_rate / dst_rate
-    out = array.array("h", [0] * n_out)
-    last_idx = n_in - 1
-    for i in range(n_out):
-        pos = i * ratio
-        idx = int(pos)
-        if idx >= last_idx:
-            out[i] = src[last_idx]
-        else:
-            frac = pos - idx
-            val = int(round(src[idx] * (1.0 - frac) + src[idx + 1] * frac))
-            out[i] = max(-32768, min(32767, val))
-    if sys.byteorder != "little":
-        out.byteswap()
-    return out.tobytes()
 
 
 def build_xfyun_ws_url(

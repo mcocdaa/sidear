@@ -23,14 +23,12 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from sidear.cli import (
-    _managed_runtime,
     _resolve_port,
-    _SidearUvicornServer,
     build_parser,
-    build_serve_app,
     load_dotenv,
     main,
 )
+from sidear.composition import ServeConfig, build_serve_app, managed_runtime
 from sidear.core import (
     SAMPLE_RATE,
     SPEAKER_PALETTE,
@@ -42,13 +40,14 @@ from sidear.core import (
     SidearRuntime,
     TrackRole,
 )
+from sidear.core.audio_buffer import pcm16_rms
 from sidear.mcp_bridge import McpBridge
 from sidear.processors import (
     DeepSeekASRProcessor,
     MockASRProcessor,
-    pcm16_rms,
 )
-from sidear.server import create_app, signal_shutdown
+from sidear.providers import select_asr
+from sidear.server import SidearUvicornServer, create_app, signal_shutdown
 from sidear.sinks import CliSubtitleSink
 from sidear.sinks.cli_subtitle import _HEX_TO_ANSI
 from sidear.sources import FileReplaySource
@@ -1003,11 +1002,13 @@ async def test_build_serve_app_wires_runtime_and_mcp_cleanly(tmp_path: Path) -> 
     doc = tmp_path / "notes.md"
     doc.write_text("Meeting agenda: Sidear v0 demo.", encoding="utf-8")
     app, runtime = build_serve_app(
-        session_id="demo",
-        asr_mode="mock",
-        enable_mcp=True,
-        enable_cli_sink=False,
-        context_docs=[f"agenda={doc}"],
+        ServeConfig(
+            session_id="demo",
+            asr_factory=select_asr("mock"),
+            enable_mcp=True,
+            enable_cli_sink=False,
+            context_docs=[f"agenda={doc}"],
+        )
     )
     # McpBridge is mounted as an external transport, never added as a fake Processor
     assert isinstance(app.state.mcp_bridge, McpBridge)
@@ -1079,12 +1080,14 @@ async def test_build_serve_app_with_replay_source_populates_snapshot(tmp_path: P
     wav_path = _write_wav(tmp_path / "lifespan_replay.wav", _tone_pcm(1.0))
     done = asyncio.Event()
     app, _runtime = build_serve_app(
-        session_id="replay-demo",
-        asr_mode="mock",
-        enable_mcp=False,
-        enable_cli_sink=False,
-        sources=(FileReplaySource(wav_path, realtime=False),),
-        on_sources_done=done.set,
+        ServeConfig(
+            session_id="replay-demo",
+            asr_factory=select_asr("mock"),
+            enable_mcp=False,
+            enable_cli_sink=False,
+            sources=(FileReplaySource(wav_path, realtime=False),),
+            on_sources_done=done.set,
+        )
     )
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(done.wait(), timeout=5.0)
@@ -1217,8 +1220,9 @@ async def test_managed_runtime_cleans_up_on_start_failure() -> None:
             return None
 
     rt = SidearRuntime(ctx).add_processor(_ExplodingProc())
+    sessions.attach_runtime(ctx.session_id, rt)
     with pytest.raises(RuntimeError, match="boom during start"):
-        async with _managed_runtime(sessions, rt):
+        async with managed_runtime(sessions, rt):
             pass
 
     assert ctx.bus._closed is True
@@ -1227,10 +1231,12 @@ async def test_managed_runtime_cleans_up_on_start_failure() -> None:
 
 async def test_cli_uvicorn_graceful_shutdown_with_active_sse_client() -> None:
     app, _runtime = build_serve_app(
-        session_id="default",
-        asr_mode="none",
-        enable_mcp=False,
-        enable_cli_sink=False,
+        ServeConfig(
+            session_id="default",
+            asr_factory=None,
+            enable_mcp=False,
+            enable_cli_sink=False,
+        )
     )
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1245,7 +1251,7 @@ async def test_cli_uvicorn_graceful_shutdown_with_active_sse_client() -> None:
         log_level="error",
         timeout_graceful_shutdown=2,
     )
-    server = _SidearUvicornServer(config, app)
+    server = SidearUvicornServer(config, app)
     serve_task = asyncio.create_task(server.serve(sockets=[sock]))
     try:
         for _ in range(100):
@@ -1282,9 +1288,11 @@ async def test_cli_uvicorn_graceful_shutdown_with_active_sse_client() -> None:
 
     # Also verify handle_exit wakes app.state.shutdown_event on signal receipt
     app2, _ = build_serve_app(
-        session_id="sig-test", asr_mode="none", enable_mcp=False, enable_cli_sink=False
+        ServeConfig(
+            session_id="sig-test", asr_factory=None, enable_mcp=False, enable_cli_sink=False
+        )
     )
-    srv2 = _SidearUvicornServer(uvicorn.Config(app2, host="127.0.0.1", port=0), app2)
+    srv2 = SidearUvicornServer(uvicorn.Config(app2, host="127.0.0.1", port=0), app2)
     assert not app2.state.shutdown_event.is_set()
     srv2.handle_exit(2, None)
     await asyncio.sleep(0)
@@ -1464,7 +1472,7 @@ async def test_cli_uvicorn_replay_no_hold_delivers_all_trailing_events_to_sse(
             await start_gate.wait()
             await super().run(run_ctx)
 
-    server_ref: list[_SidearUvicornServer] = []
+    server_ref: list[SidearUvicornServer] = []
     app_ref: list[Any] = []
 
     def _on_done() -> None:
@@ -1474,12 +1482,14 @@ async def test_cli_uvicorn_replay_no_hold_delivers_all_trailing_events_to_sse(
             server_ref[0].should_exit = True
 
     app, runtime = build_serve_app(
-        session_id="default",
-        asr_mode="mock",
-        enable_mcp=False,
-        enable_cli_sink=False,
-        sources=(_GatedReplaySource(wav_path, track="file", chunk_ms=300, realtime=realtime),),
-        on_sources_done=_on_done,
+        ServeConfig(
+            session_id="default",
+            asr_factory=select_asr("mock"),
+            enable_mcp=False,
+            enable_cli_sink=False,
+            sources=(_GatedReplaySource(wav_path, track="file", chunk_ms=300, realtime=realtime),),
+            on_sources_done=_on_done,
+        )
     )
     app_ref.append(app)
 
@@ -1496,7 +1506,7 @@ async def test_cli_uvicorn_replay_no_hold_delivers_all_trailing_events_to_sse(
         log_level="error",
         timeout_graceful_shutdown=2,
     )
-    server = _SidearUvicornServer(config, app)
+    server = SidearUvicornServer(config, app)
     server_ref.append(server)
     serve_task = asyncio.create_task(server.serve(sockets=[sock]))
     received_types: list[str] = []
@@ -1548,10 +1558,12 @@ async def test_cli_uvicorn_idle_sse_shutdown_fast_without_warnings(
     monkeypatch.setattr(signal, "raise_signal", raised_signals.append)
     try:
         app, _runtime = build_serve_app(
-            session_id="default",
-            asr_mode="none",
-            enable_mcp=False,
-            enable_cli_sink=False,
+            ServeConfig(
+                session_id="default",
+                asr_factory=None,
+                enable_mcp=False,
+                enable_cli_sink=False,
+            )
         )
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1566,7 +1578,7 @@ async def test_cli_uvicorn_idle_sse_shutdown_fast_without_warnings(
             log_level="error",
             timeout_graceful_shutdown=2,
         )
-        server = _SidearUvicornServer(config, app)
+        server = SidearUvicornServer(config, app)
         serve_task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
             for _ in range(100):
@@ -1873,10 +1885,12 @@ async def test_deepseek_asr_query_role_pause_tolerant_eos_only_and_private() -> 
 
 async def test_http_l0_endpoints_media_streaming_and_cli_runtime_ownership() -> None:
     app, runtime = build_serve_app(
-        session_id="demo",
-        asr_mode="none",
-        enable_mcp=False,
-        enable_cli_sink=False,
+        ServeConfig(
+            session_id="demo",
+            asr_factory=None,
+            enable_mcp=False,
+            enable_cli_sink=False,
+        )
     )
     sessions: SessionManager = app.state.sessions
     assert sessions.get_runtime("demo") is runtime
@@ -1887,10 +1901,10 @@ async def test_http_l0_endpoints_media_streaming_and_cli_runtime_ownership() -> 
             # 1. Sessions CRUD
             assert (await client.get("/api/sessions")).json() == {"sessions": ["demo"]}
 
-            c_auto = await client.post("/api/sessions", json={})
-            assert c_auto.status_code == 201
-            auto_id = c_auto.json()["session_id"]
-            assert auto_id and sessions.has(auto_id)
+            for invalid in (None, {}, {"session_id": None}, {"session_id": " s2 "}):
+                invalid_response = await client.post("/api/sessions", json=invalid)
+                assert invalid_response.status_code == 422
+            assert sessions.list_ids() == ["demo"]
 
             c_named = await client.post("/api/sessions", json={"session_id": "s2"})
             assert c_named.status_code == 201

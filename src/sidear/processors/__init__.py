@@ -1,6 +1,5 @@
 """Sidear Processor plugins (ASR, fast-track LLM, streaming TTS, sandboxed Agent)."""
 
-from sidear.core.audio_buffer import pcm16_rms
 from sidear.processors.agent import (
     DEFAULT_AGENT_SYSTEM_PROMPT,
     AgentDriver,
@@ -34,7 +33,6 @@ from sidear.processors.xfyun_asr import (
     XfyunASRProcessor,
     build_xfyun_ws_url,
     parse_xfyun_result,
-    resample_pcm16_mono,
 )
 
 __all__ = [
@@ -61,7 +59,5 @@ __all__ = [
     "make_qa_processor",
     "make_secretary_processor",
     "parse_xfyun_result",
-    "pcm16_rms",
-    "resample_pcm16_mono",
     "speak_stream",
 ]

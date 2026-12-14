@@ -9,9 +9,9 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from sidear import __version__
+from sidear import __version__, composition, providers
 from sidear.client import (
     SidearClient,
     default_server_url,
@@ -21,26 +21,12 @@ from sidear.client import (
     format_state,
     format_transcript,
 )
-from sidear.composition import (
-    ServeConfig,
-    _build_runtime,
-    _managed_runtime,
-    build_serve_app,
-)
-from sidear.composition import _mcp_connect_host as _mcp_connect_host
-from sidear.providers import ASR_MODES, _parse_llm_presets, _resolve_asr_mode
 
 if TYPE_CHECKING:
-    import uvicorn
     from fastapi import FastAPI
 
     from sidear.core import Source
     from sidear.sources import FileReplaySource
-
-    class _SidearUvicornServer(uvicorn.Server):
-        def __init__(self, config: uvicorn.Config, app: FastAPI) -> None: ...
-        def handle_exit(self, sig: int, frame: Any) -> None: ...
-        async def shutdown(self, sockets: list[Any] | None = None) -> None: ...
 
 
 def _parse_dotenv_value(raw_val: str) -> str:
@@ -109,49 +95,10 @@ def _make_replay(
 
 def _llm_arg_type(value: str) -> str:
     try:
-        _parse_llm_presets((value,))
+        providers.parse_llm_presets((value,))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
-
-
-def _get_uvicorn_server_cls() -> type[_SidearUvicornServer]:
-    cached = globals().get("_SidearUvicornServer")
-    if cached is not None:
-        return cached
-    import uvicorn as _uvicorn
-
-    from sidear.server import signal_shutdown as _signal_shutdown
-
-    class _Impl(_uvicorn.Server):
-        """Uvicorn server subclass that wakes active Sidear SSE streams before shutdown."""
-
-        def __init__(self, config: _uvicorn.Config, app: FastAPI) -> None:
-            super().__init__(config)
-            self._sidear_app = app
-
-        def handle_exit(self, sig: int, frame: Any) -> None:
-            super().handle_exit(sig, frame)
-            try:
-                loop = asyncio.get_running_loop()
-                loop.call_soon_threadsafe(_signal_shutdown, self._sidear_app)
-            except RuntimeError:
-                _signal_shutdown(self._sidear_app)
-
-        async def shutdown(self, sockets: list[Any] | None = None) -> None:
-            _signal_shutdown(self._sidear_app)
-            await super().shutdown(sockets=sockets)
-
-    _Impl.__name__ = "_SidearUvicornServer"
-    _Impl.__qualname__ = "_SidearUvicornServer"
-    globals()["_SidearUvicornServer"] = _Impl
-    return cast(type[_SidearUvicornServer], _Impl)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "_SidearUvicornServer":
-        return _get_uvicorn_server_cls()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _resolve_port(cli_port: int | None) -> int:
@@ -171,7 +118,9 @@ def _resolve_port(cli_port: int | None) -> int:
 async def _run_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
-    from sidear.server import signal_shutdown
+    from sidear.incident_store import LocalIncidentStore
+    from sidear.pairing import Pairing
+    from sidear.server import SidearUvicornServer, signal_shutdown
 
     port = _resolve_port(args.port)
     sources: tuple[Source, ...] = ()
@@ -179,7 +128,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
         sources = (
             _make_replay(args.replay, track=args.track, chunk_ms=args.chunk_ms, fast=args.fast),
         )
-    server: _SidearUvicornServer | None = None
+    server: SidearUvicornServer | None = None
     app: FastAPI | None = None
 
     def _on_done() -> None:
@@ -191,11 +140,10 @@ async def _run_serve(args: argparse.Namespace) -> int:
             if server is not None:
                 server.should_exit = True
 
-    resolved_asr = _resolve_asr_mode(args.asr)
-    parsed_llm = _parse_llm_presets(args.llm)
-    cfg = ServeConfig(
+    parsed_llm = providers.parse_llm_presets(args.llm)
+    cfg = composition.ServeConfig(
         session_id=args.session,
-        asr_mode=resolved_asr,
+        asr_factory=providers.select_asr(args.asr),
         record_dir=args.record,
         archive_dir=args.archive,
         enable_mcp=not args.no_mcp,
@@ -207,26 +155,26 @@ async def _run_serve(args: argparse.Namespace) -> int:
         sources=sources,
         on_sources_done=_on_done if sources else None,
         llm_presets=parsed_llm,
-        tts_mode=args.tts,
-        agent_backend=args.agent,
+        tts_factory=providers.TTS_FACTORIES[args.tts],
+        agent_factory=providers.AGENT_FACTORIES[args.agent] if args.agent else None,
         agent_prompt=args.agent_prompt,
         plugins=tuple(args.plugin),
         glossary=args.glossary,
-        diagnostics_dir=args.diagnostics_dir,
-        access_token_file=args.access_token_file,
+        incident_store=LocalIncidentStore(args.diagnostics_dir) if args.diagnostics_dir else None,
+        pairing=Pairing.from_file(args.access_token_file) if args.access_token_file else None,
     )
-    app, _ = build_serve_app(cfg)
+    app, _ = composition.build_serve_app(cfg)
     details = [
         f"session={cfg.session_id}",
-        f"asr={resolved_asr}",
+        f"asr={args.asr}",
         f"mcp={'off' if not cfg.enable_mcp else '/mcp'}",
     ]
     if parsed_llm:
         details.append(f"llm={','.join(parsed_llm)}")
-    if cfg.tts_mode != "none":
-        details.append(f"tts={cfg.tts_mode}")
-    if cfg.agent_backend:
-        details.append(f"agent={cfg.agent_backend}")
+    if cfg.tts_factory is not None:
+        details.append(f"tts={args.tts}")
+    if cfg.agent_factory is not None:
+        details.append(f"agent={args.agent}")
     if cfg.archive_dir:
         details.append(f"archive={cfg.archive_dir}")
     if cfg.plugins:
@@ -243,16 +191,16 @@ async def _run_serve(args: argparse.Namespace) -> int:
         port=cfg.port,
         timeout_graceful_shutdown=2,
     )
-    server = _get_uvicorn_server_cls()(config, app)
+    server = SidearUvicornServer(config, app)
     await server.serve()
     return 0
 
 
 async def _run_replay(args: argparse.Namespace) -> int:
     source = _make_replay(args.wav, track=args.track, chunk_ms=args.chunk_ms, fast=args.fast)
-    cfg = ServeConfig(
+    cfg = composition.ServeConfig(
         session_id=args.session,
-        asr_mode=args.asr,
+        asr_factory=providers.select_asr(args.asr),
         record_dir=args.record,
         flat_record_dir=True,
         emit_deltas=not args.no_deltas,
@@ -261,26 +209,24 @@ async def _run_replay(args: argparse.Namespace) -> int:
         sources=(source,),
         glossary=args.glossary,
     )
-    sessions, runtime = _build_runtime(cfg)
-    try:
-        await runtime.run_until_complete()
-    finally:
-        await sessions.close_all()
+    sessions, runtime = composition.build_runtime(cfg)
+    async with composition.managed_runtime(sessions, runtime):
+        await runtime.wait_sources_and_flush()
     return 0
 
 
 async def _run_mcp(args: argparse.Namespace) -> int:
     sources = (_make_replay(args.replay, fast=args.fast),) if args.replay else ()
-    cfg = ServeConfig(
+    cfg = composition.ServeConfig(
         session_id=args.session,
-        asr_mode=args.asr if sources else "none",
+        asr_factory=providers.select_asr(args.asr) if sources else None,
         emit_deltas=False,
         glossary=args.glossary,
         context_docs=tuple(args.context),
         sources=sources,
     )
-    sessions, runtime = _build_runtime(cfg)
-    async with _managed_runtime(sessions, runtime, watch_sources=bool(sources)):
+    sessions, runtime = composition.build_runtime(cfg)
+    async with composition.managed_runtime(sessions, runtime, watch_sources=bool(sources)):
         from sidear.mcp_bridge import McpBridge
 
         await McpBridge(sessions, default_session_id=args.session).run_stdio()
@@ -547,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
     asr_help = (
         "xfyun streams captions with cloud speaker labels. deepseek transcribes speech "
         "segments. deepseek-diarized splits turns locally before DeepSeek transcription. "
-        "mock emits test captions. Automatic selection tries xfyun, then deepseek, then mock."
+        f"mock emits test captions. Default: {providers.DEFAULT_ASR}. No automatic fallback."
     )
     speaker_setup = (
         "deepseek-diarized needs DEEPSEEK_API_KEY and two local files, segmentation.onnx\n"
@@ -584,9 +530,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument(
         "--asr",
-        choices=("auto", *ASR_MODES, "none"),
-        default="auto",
-        help=f"{asr_help} Set none to disable transcription (default auto).",
+        choices=(*providers.ASR_MODES, "none"),
+        default=providers.DEFAULT_ASR,
+        help=f"{asr_help} Set none to disable transcription.",
     )
     p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
     p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
@@ -629,13 +575,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument(
         "--tts",
-        choices=["none", "openai", "mock"],
+        choices=tuple(providers.TTS_FACTORIES),
         default="none",
-        help="Opt-in streaming TTS backend + TTSProcessor (default: none).",
+        help="Streaming voice output (default: none). Required for --llm secretary.",
     )
     p_serve.add_argument(
         "--agent",
-        choices=["codex"],
+        choices=tuple(providers.AGENT_FACTORIES),
         default=None,
         help="Opt-in read-only sandboxed slow-track AgentProcessor (codex).",
     )
@@ -669,7 +615,6 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_replay.add_argument("wav", type=Path, help="Path to local WAV file.")
-    p_replay.add_argument("--asr", choices=ASR_MODES, help=asr_help)
     pacing = p_replay.add_mutually_exclusive_group()
     pacing.add_argument("--fast", action="store_true", help="Replay without 1x pacing.")
     pacing.add_argument("--realtime", action="store_true", help="1x real-time pacing (default).")
@@ -690,11 +635,13 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_mcp.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay in bg.")
-    p_mcp.add_argument(
-        "--asr",
-        choices=ASR_MODES,
-        help=f"Applies with --replay. {asr_help}",
-    )
+    for command in (p_replay, p_mcp):
+        command.add_argument(
+            "--asr",
+            choices=providers.ASR_MODES,
+            default=providers.DEFAULT_ASR,
+            help=f"Transcription for WAV replay. {asr_help}",
+        )
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
     p_read = sub.add_parser(
