@@ -176,3 +176,16 @@ def test_concurrent_similar_voices_never_collapse_into_one_speaker():
     assert turns[1] == (12_800, 19_200, "spk_overlap")
     assert {turns[0][2], turns[2][2]} == {"spk_1", "spk_unknown"}
     assert len(obj._profiles["sys"]) == 1
+
+
+def test_distinct_second_voice_needs_a_full_turn_in_the_uncertainty_band():
+    obj = detector()
+    rate = 16_000
+    a = struct.pack("<h", 1000) * (rate * 3)
+    obj._diarizer.rows = [segment(0, 3, 0)]
+    assert obj.split(a, "mic", rate)[0][2] == "spk_1"
+    obj._extractor.compute = lambda _: (0.37, (1 - 0.37**2) ** 0.5)
+    assert obj.split(a[: 2 * rate], "mic", rate)[0][2] == "spk_unknown"
+    assert obj.split(a, "mic", rate)[0][2] == "spk_2"
+    obj._extractor.compute = lambda _: (1, 0)
+    assert obj.split(a, "mic", rate)[0][2] == "spk_1"

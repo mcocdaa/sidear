@@ -267,7 +267,13 @@ class LocalSpeakerTurns:
             )
             best = scores[0][0] if scores else -1.0
             lead = best - scores[1][0] if len(scores) > 1 else 0.0
-            if best >= _NOVEL_VOICE:
+            # With just one reference a long, distinct reply cannot use a
+            # runner-up score. Reserve the wider uncertainty band for short
+            # replies and for tracks with competing enrolled voices.
+            novel_below = (
+                _RELATIVE_MATCH if len(scores) == 1 and seconds[key] >= 2 else _NOVEL_VOICE
+            )
+            if best >= novel_below:
                 # Uncertain matches do not imply a new person.
                 if len(scores) > 1 and lead < _AMBIGUITY_MARGIN:
                     continue
