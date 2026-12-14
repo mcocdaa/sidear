@@ -76,6 +76,7 @@ class ServeConfig:
     agent_prompt: str | Path | None = None
     agent_driver: AgentDriver | None = None
     plugins: Sequence[str] = ()
+    glossary: Path | None = None
 
 
 def _parse_dotenv_value(raw_val: str) -> str:
@@ -488,6 +489,10 @@ def _build_runtime(
         runtime.add_source(source)
 
     _attach_asr(runtime, cfg.asr_mode, emit_deltas=cfg.emit_deltas)
+    if cfg.glossary is not None:
+        from sidear.processors.glossary import GlossaryProcessor
+
+        runtime.add_processor(GlossaryProcessor(cfg.glossary))
 
     # Attach TTSProcessor before LLM presets so reversed shutdown stops LLMs before closing backend.
     if tts_backend is not None:
@@ -566,6 +571,7 @@ def build_serve_app(
     agent_prompt: str | Path | None = None,
     agent_driver: AgentDriver | None = None,
     plugins: Sequence[str] | None = None,
+    glossary: Path | None = None,
 ) -> tuple[FastAPI, SidearRuntime]:
     """Build a wired FastAPI + SidearRuntime (+ optional `/mcp`, L2 plugins & replay) app."""
     cfg = (
@@ -590,6 +596,7 @@ def build_serve_app(
             agent_prompt=agent_prompt,
             agent_driver=agent_driver,
             plugins=tuple(plugins or ()),
+            glossary=glossary,
         )
     )
     if cfg.agent_prompt is not None and cfg.agent_backend is None:
@@ -727,6 +734,7 @@ async def _run_serve(args: argparse.Namespace) -> int:
         agent_backend=args.agent,
         agent_prompt=args.agent_prompt,
         plugins=tuple(args.plugin),
+        glossary=args.glossary,
     )
     app, _ = build_serve_app(cfg)
     details = [
@@ -744,6 +752,8 @@ async def _run_serve(args: argparse.Namespace) -> int:
         details.append(f"archive={cfg.archive_dir}")
     if cfg.plugins:
         details.append(f"plugins={len(cfg.plugins)}")
+    if cfg.glossary is not None:
+        details.append("glossary=on")
     print(
         f"Sidear v{__version__} serving http://{cfg.host}:{cfg.port} ({', '.join(details)})",
         file=sys.stderr,
@@ -770,6 +780,7 @@ async def _run_replay(args: argparse.Namespace) -> int:
         enable_cli_sink=True,
         context_docs=tuple(args.context),
         sources=(source,),
+        glossary=args.glossary,
     )
     sessions, runtime = _build_runtime(cfg)
     try:
@@ -785,6 +796,7 @@ async def _run_mcp(args: argparse.Namespace) -> int:
         session_id=args.session,
         asr_mode=args.asr if sources else "none",
         emit_deltas=False,
+        glossary=args.glossary,
         context_docs=tuple(args.context),
         sources=sources,
     )
@@ -1290,6 +1302,15 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-deltas", action="store_true", help="Emit finalized captions only.")
     for p in (p_serve, p_replay, p_mcp):
         p.add_argument("--session", default="default", help="Session ID.")
+        p.add_argument(
+            "--glossary",
+            type=Path,
+            metavar="FILE",
+            default=os.environ.get("SIDEAR_GLOSSARY", "").strip() or None,
+            help="Suggest terms locally as cards. Keeps original captions. Defaults to "
+            "$SIDEAR_GLOSSARY when set. "
+            "See examples/math-glossary.json.",
+        )
         p.add_argument("--context", action="append", default=[], metavar="[KEY=]PATH")
     p_help = sub.add_parser("help", help="Show help for a command.")
     p_help.add_argument("topic", nargs="?", choices=tuple(sub.choices), help="Command to explain.")

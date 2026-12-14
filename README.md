@@ -147,6 +147,16 @@ sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (b
 | `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | Rename, set role/color, merge/unmerge a speaker, or reassign individual segment(s) | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 
+**Optional session glossary**
+
+```bash
+uv run --frozen --extra speakers sidear serve --asr deepseek-diarized --glossary examples/math-glossary.json
+```
+
+Use `--glossary FILE` or `SIDEAR_GLOSSARY` with `serve`, `replay` or `mcp`. Leave both unset to disable suggestions. Copy the [example glossary](examples/math-glossary.json) and list a canonical `term` and commonly misheard `aliases`. Optional `context` words require at least one match in the same final caption.
+
+Sidear matches locally and shows suggestions on cards with the track and timestamp. Original captions stay unchanged. Exports and archives can include the matching cards. Use `sidear read --what md --no-cards` for the original transcript. Voice profiles are independent per track. A new speaker's first short reply may remain unknown until later speech confirms a new voice.
+
 For frontend development with hot reload (`http://localhost:5173`, proxying `/api` and `/ws` to `127.0.0.1:8765`):
 
 ```bash

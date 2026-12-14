@@ -147,6 +147,16 @@ sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（b
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | 重命名、设置角色/颜色、合并/解并说话人，或单段改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 
+**本场术语提示（可选）**
+
+```bash
+uv run --frozen --extra speakers sidear serve --asr deepseek-diarized --glossary examples/math-glossary.json
+```
+
+`serve`、`replay` 和 `mcp` 都支持 `--glossary FILE` 或环境变量 `SIDEAR_GLOSSARY`。留空即关闭。复制[示例词表](examples/math-glossary.json)，填写标准词 `term` 和常见误听 `aliases`。可用 `context` 要求同一句至少出现一个提示词。例如“梯度”和“暗点”一起出现时提示“鞍点”，单说“屏幕有暗点”不提示。
+
+词表只在本地匹配定稿。候选词会显示在带轨道和时间的卡片里，原始字幕保持不变。导出和归档可包含命中的卡片。`sidear read --what md --no-cards` 可只看原文。两轨独立分人，新人第一次简短回应可能暂标为未知，后续发言确认后才使用新编号。
+
 若需要前端热更新开发（`http://localhost:5173`，自动将 `/api` 和 `/ws` 代理至 `127.0.0.1:8765`）：
 
 ```bash
