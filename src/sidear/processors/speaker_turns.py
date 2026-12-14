@@ -210,6 +210,7 @@ class LocalSpeakerTurns:
         names = dict.fromkeys(clean, "spk_unknown")
         proposals = []
         new = []
+        lengths = {k: sum(len(clean[m]) for m in members) for k, members in groups.items()}
         first_seen = {key: i for i, key in enumerate(clean)}
         for key, members in groups.items():
             if len(members) > 1:
@@ -229,7 +230,7 @@ class LocalSpeakerTurns:
             if best >= _PROFILE_MATCH or (best >= _RELATIVE_MATCH and lead >= _CLEAR_LEAD):
                 if len(scores) == 1 or lead >= _AMBIGUITY_MARGIN:
                     proposals.append((best, key, scores[0][1]))
-            elif len(clean[key]) >= sample_rate * 0.7:
+            elif lengths[key] >= sample_rate * 0.7:
                 new.append(key)
 
         assigned: dict[int, int] = {}
@@ -246,7 +247,7 @@ class LocalSpeakerTurns:
                 for previous, previous_index in assigned.items()
             )
             if clashes:
-                if len(clean[key]) >= sample_rate * 0.7:
+                if lengths[key] >= sample_rate * 0.7:
                     new.append(key)
                 continue
             assigned[key] = index

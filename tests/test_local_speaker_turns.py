@@ -75,6 +75,13 @@ def test_unidentified_speech_preserves_pcm_and_does_not_enroll():
     assert not obj._profiles.get("sys")
 
 
+def test_enrollment_uses_the_total_duration_of_matching_fragments():
+    obj = detector()
+    pcm = struct.pack("<h", 1000) * 16_000
+    obj._diarizer.rows = [segment(0, 0.45, 2), segment(0.55, 1, 5)]
+    assert obj.split(pcm, "sys", 16_000) == [(0, 16_000, "spk_1")]
+
+
 def test_brief_boundary_overlap_does_not_cut_out_a_subword():
     obj = detector()
     rate = 16_000
