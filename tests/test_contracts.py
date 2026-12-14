@@ -125,6 +125,19 @@ def test_no_legacy_agy_or_deepseek_chat_in_src() -> None:
     assert not offenders, f"Forbidden legacy symbol(s) found in src/sidear/: {offenders}"
 
 
+def test_rust_builds_share_one_parallelism_limit() -> None:
+    import tomllib
+
+    config = REPO_ROOT / ".cargo" / "config.toml"
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["build"]["jobs"] == 2
+    for directory in ("sidear-io", "desktop", "desktop/src-tauri"):
+        for name in ("config", "config.toml"):
+            local = REPO_ROOT / directory / ".cargo" / name
+            if local.is_file():
+                settings = tomllib.loads(local.read_text(encoding="utf-8"))
+                assert "jobs" not in settings.get("build", {}), local
+
+
 def test_version_single_source_of_truth() -> None:
     import tomllib
 

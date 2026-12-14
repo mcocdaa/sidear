@@ -58,6 +58,8 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 
 ## Commands
 
+Run Cargo from inside this checkout so the [shared build settings](.cargo/config.toml) apply to both Rust projects. On a shared development machine, run large builds sequentially across worktrees. If memory is tight, use `--jobs 1` and run focused tests first. See [local build limits](design/client-server.md#多端本机构建).
+
 ```bash
 uv sync --frozen                 # sync .venv without mutating uv.lock
 uv run --frozen --extra speakers sidear serve     # HTTP/WS/SSE/Web Sink + /mcp (add --replay WAV for Web UI replay)

@@ -1,0 +1,3 @@
+[build]
+# Shared by sidear-io and the desktop app. Override per invocation with --jobs.
+jobs = 2
