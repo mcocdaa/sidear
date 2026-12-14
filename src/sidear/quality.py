@@ -1,0 +1,145 @@
+"""Per-track counters and optional local incident recording for a live session."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from sidear.core.base import SidearRuntime, Sink
+from sidear.core.models import Event, EventType, TrackRole
+from sidear.core.session import SessionContext
+from sidear.diagnostics import TRACKS, IncidentRecorder
+from sidear.health import watch_asr_health
+from sidear.processors.deepseek_asr import pcm16_rms
+
+
+@dataclass
+class TrackStats:
+    finals: int = 0
+    unresolved: int = 0
+    failures: int = 0
+    stalled: bool = False
+    last_final: float | None = None
+    speakers: set[str] = field(default_factory=set)
+    new_voices: deque[float] = field(default_factory=lambda: deque(maxlen=4))
+    voice_since: float | None = None
+    last_voice: float | None = None
+    recent: deque[tuple[float, str]] = field(default_factory=lambda: deque(maxlen=12))
+
+
+class SessionQuality(Sink):
+    id = "quality"
+    subscribes = (EventType.AUDIO_CHUNK, EventType.TRANSCRIPT_FINAL)
+
+    def __init__(self, runtime: SidearRuntime, directory: Path | None = None):
+        self.runtime: SidearRuntime | None = runtime
+        self.recorder = IncidentRecorder(directory, self._metrics) if directory else None
+        self.tracks: dict[str, TrackStats] = {}
+        self.last_audio: dict[str, float] = {}
+        self.watcher: asyncio.Task[None] | None = None
+
+    async def start(self, ctx: SessionContext) -> None:
+        assert self.runtime is not None
+        self.watcher = asyncio.create_task(
+            watch_asr_health(ctx, self.runtime), name="sidear-asr-health"
+        )
+
+    def _metrics(self) -> dict[str, Any]:
+        now = time.time()
+
+        def age(ts: float | None) -> float | None:
+            return max(0.0, now - ts) if ts is not None else None
+
+        return {
+            name: {
+                "last_audio_age_sec": age(self.last_audio.get(name)),
+                "last_final_age_sec": age(stats.last_final),
+                "finals": stats.finals,
+                "speakers": len(stats.speakers),
+                "unresolved": stats.unresolved,
+                "failures": stats.failures,
+                "stalled": stats.stalled,
+            }
+            for name, stats in self.tracks.items()
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "diagnostics": self.recorder is not None,
+            "tracks": self._metrics(),
+            "markers": [m.public() for m in self.recorder.markers] if self.recorder else [],
+        }
+
+    def _check_failures(self, ctx: SessionContext) -> None:
+        if self.runtime is None:
+            return
+        for track, stats in self.tracks.items():
+            count = sum(
+                getattr(p, "track_failures", {}).get(track, 0) for p in self.runtime.processors
+            )
+            if count > stats.failures:
+                stats.failures = count
+                if self.recorder:
+                    self.recorder.automatic(ctx, self.last_audio, "asr_failure")
+
+    async def on_event(self, ctx: SessionContext, event: Event) -> None:
+        payload = event.payload
+        track = payload["track"]
+        if track not in TRACKS or ctx.audio.track_role(track) != TrackRole.AMBIENT:
+            return
+        stats = self.tracks.setdefault(track, TrackStats())
+        rec = self.recorder
+        if event.type == EventType.AUDIO_CHUNK:
+            previous = self.last_audio.get(track)
+            self.last_audio[track] = event.ts
+            if previous is None or int(previous) != int(event.ts):
+                self._check_failures(ctx)
+            try:
+                pcm = ctx.audio.read_pcm(payload["audio_ref"])
+            except (IndexError, KeyError):
+                return
+            if pcm16_rms(pcm) >= 350:
+                if stats.last_voice is None or event.ts - stats.last_voice > 2:
+                    stats.voice_since = event.ts
+                stats.last_voice = event.ts
+                if stats.voice_since is not None and event.ts - stats.voice_since >= 30:
+                    if rec and not stats.stalled:
+                        rec.automatic(ctx, self.last_audio, "no_final")
+                    stats.stalled = True
+            return
+
+        stats.last_final = event.ts
+        stats.stalled = False
+        stats.last_voice = stats.voice_since = None
+        stats.finals += 1
+        speaker = payload["speaker_id"]
+        if speaker.endswith((":spk_unknown", ":spk_overlap")):
+            stats.unresolved += 1
+        elif speaker not in stats.speakers:
+            stats.speakers.add(speaker)
+            stats.new_voices.append(event.ts)
+            if rec and len(stats.new_voices) == 4 and event.ts - stats.new_voices[0] <= 60:
+                rec.automatic(ctx, self.last_audio, "speaker_burst", payload["seg_id"])
+        if rec:
+            text = "".join(c for c in payload["text"].casefold() if c.isalnum())
+            if len(text) >= 6:
+                t = payload["t_session"]
+                stats.recent.append((t, text))
+                other = self.tracks.get("mic" if track == "sys" else "sys")
+                if other and any(abs(t - ts) <= 3 and text == old for ts, old in other.recent):
+                    rec.automatic(ctx, self.last_audio, "possible_echo", payload["seg_id"])
+
+    async def stop(self, ctx: SessionContext) -> None:
+        if self.watcher:
+            self.watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.watcher
+        self._check_failures(ctx)
+        self.runtime = None
+        if self.recorder:
+            await self.recorder.close()

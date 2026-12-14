@@ -189,6 +189,11 @@ class AudioRingBuffer:
         state = self._tracks.get(track)
         return state.role if state is not None else TrackRole.AMBIENT
 
+    def retained_range(self, track: str) -> AudioRef:
+        """Return the byte range still available in memory for an existing track."""
+        state = self._tracks[track]
+        return AudioRef(track=track, start_byte=state.base_offset, end_byte=state.total_bytes)
+
     def track_sample_rate(self, track: str) -> int:
         """Return the sample rate in Hz for ``track`` (defaults to buffer ``sample_rate``)."""
         state = self._tracks.get(track)

@@ -82,15 +82,18 @@ class SidearClient:
         *,
         timeout: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        token: str | None = None,
     ) -> None:
         self.base_url = normalize_server_url(server_url)
         self._timeout = timeout
         self._transport = transport
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     def _make_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self.base_url,
             timeout=self._timeout,
+            headers=self._headers,
             trust_env=not _is_loopback_url(self.base_url),
             transport=self._transport,
         )
@@ -267,6 +270,7 @@ class SidearClient:
         async with httpx.AsyncClient(
             base_url=self.base_url,
             timeout=sse_timeout,
+            headers=self._headers,
             trust_env=not _is_loopback_url(self.base_url),
             transport=self._transport,
         ) as client:

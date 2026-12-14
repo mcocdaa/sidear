@@ -133,6 +133,11 @@ class DeepSeekASRProcessor(Processor):
         self._seg_counter = 0
         self.request_count = 0
         self.error_count = 0
+        self.track_failures: dict[str, int] = {}
+
+    def _failed_request(self, track: str) -> str:
+        self.track_failures[track] = self.track_failures.get(track, 0) + 1
+        return ""
 
     def __repr__(self) -> str:
         return (
@@ -504,7 +509,7 @@ class DeepSeekASRProcessor(Processor):
             logger.warning(
                 "DeepSeek ASR deadline exceeded on %s (%gs)", track, self.request_budget_sec
             )
-            return ""
+            return self._failed_request(track)
 
     async def _request_transcript(self, pcm: bytes, track: str, sample_rate: int) -> str:
         raw_key = self._api_key if self._api_key is not None else os.environ.get("DEEPSEEK_API_KEY")
@@ -534,7 +539,7 @@ class DeepSeekASRProcessor(Processor):
                 self.error_count += 1
                 if attempt + 1 >= attempts:
                     logger.warning("DeepSeek ASR transport error (%s): %s", type(exc).__name__, exc)
-                    return ""
+                    return self._failed_request(track)
                 await self._backoff_sleep(attempt)
                 continue
 
@@ -547,7 +552,7 @@ class DeepSeekASRProcessor(Processor):
                     return payload["text"].strip()
                 self.error_count += 1
                 logger.warning("DeepSeek ASR returned invalid transcript data on %s", track)
-                return ""
+                return self._failed_request(track)
 
             self.error_count += 1
             trace_id = resp.headers.get("x-ds-trace-id", "-")
@@ -567,7 +572,7 @@ class DeepSeekASRProcessor(Processor):
                 continue
 
             logger.error("DeepSeek ASR HTTP %d (trace=%s): %s", resp.status_code, trace_id, err_msg)
-            return ""
+            return self._failed_request(track)
         return ""
 
     async def _backoff_sleep(self, attempt: int, retry_after_header: str | None = None) -> None:

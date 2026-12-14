@@ -146,6 +146,10 @@ class SidearRuntime:
         """Currently attached processors, in attachment order."""
         return tuple(self._processors)
 
+    @property
+    def sinks(self) -> tuple[Sink, ...]:
+        return tuple(self._sinks)
+
     def list_plugins(self) -> dict[str, list[str]]:
         """Return currently attached plugin IDs grouped by role."""
         return {

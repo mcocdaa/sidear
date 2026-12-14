@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -153,7 +154,11 @@ class SessionContext:
         if max_inputs < 1:
             raise ValueError(f"max_inputs must be >= 1, got {max_inputs}")
         self.session_id = sid
+        self.ending = False
+        self._end_signals: set[asyncio.Event] = set()
+        self.finished = False
         self._created_at = time.time()
+        self._last_elapsed = 0.0
         self.audio = AudioRingBuffer(max_seconds=audio_max_seconds, record_dir=record_dir)
         self.media = MediaStore(max_items=media_max_items)
         self.bus = EventBus(on_publish=self._apply_event)
@@ -165,6 +170,32 @@ class SessionContext:
         self.context_docs: dict[str, str] = {}
         self._max_cards = max_cards
         self._max_inputs = max_inputs
+
+    @property
+    def created_at(self) -> float:
+        return self._created_at
+
+    def _elapsed(self, now: float) -> float:
+        # A host clock correction must not reverse successive arrival timestamps.
+        # Explicit speech onset times may still arrive out of order.
+        self._last_elapsed = max(self._last_elapsed, now - self._created_at)
+        return self._last_elapsed
+
+    def begin_finish(self) -> None:
+        self.ending = True
+        for signal in self._end_signals:
+            signal.set()
+
+    async def wait_ending(self) -> None:
+        """Each ingest connection owns its signal, including across client reconnects."""
+        if self.ending:
+            return
+        signal = asyncio.Event()
+        self._end_signals.add(signal)
+        try:
+            await signal.wait()
+        finally:
+            self._end_signals.discard(signal)
 
     @property
     def segments(self) -> list[TranscriptSegment]:
@@ -292,7 +323,7 @@ class SessionContext:
             elif existing is not None and existing.t_session is not None:
                 t_session = existing.t_session
             else:
-                t_session = max(0.0, event.ts - self._created_at)
+                t_session = self._elapsed(event.ts)
             segment = TranscriptSegment(
                 seg_id=seg_id,
                 track=track,
@@ -450,6 +481,8 @@ class SessionContext:
         source: str = "source",
     ) -> Event:
         """Append PCM16LE audio into AudioRingBuffer and emit an ``audio.chunk`` event."""
+        if self.ending:
+            raise RuntimeError("Session is ending")
         resolved_role = TrackRole(role)
         audio_ref, t_start, t_end = self.audio.append(
             track, pcm, role=resolved_role, sample_rate=sample_rate
@@ -465,7 +498,7 @@ class SessionContext:
                 "role": resolved_role.value,
                 "t_start": t_start,
                 "t_end": t_end,
-                "t_session": max(0.0, now - self._created_at),
+                "t_session": self._elapsed(now),
                 "audio_ref": audio_ref,
             },
         )
@@ -720,6 +753,7 @@ class SessionManager:
     def __init__(self, *, record_dir: Path | None = None) -> None:
         self._sessions: dict[str, SessionContext] = {}
         self._runtimes: dict[str, SidearRuntime] = {}
+        self._finishing: dict[str, asyncio.Task[None]] = {}
         self._record_dir = Path(record_dir) if record_dir is not None else None
 
     def has(self, session_id: str) -> bool:
@@ -788,16 +822,38 @@ class SessionManager:
     def list_ids(self) -> list[str]:
         return list(self._sessions)
 
-    async def close_session(self, session_id: str) -> bool:
-        """Stop attached runtime (or close ctx) and remove ``session_id`` from the manager."""
-        ctx = self._sessions.pop(session_id, None)
-        runtime = self._runtimes.pop(session_id, None)
-        if ctx is None and runtime is None:
+    async def finish_session(self, session_id: str) -> bool:
+        """Drain once, even if the initiating HTTP request disconnects. Keep the transcript."""
+        ctx = self.get(session_id)
+        if ctx is None:
             return False
-        if runtime is not None:
-            await runtime.stop()
-        elif ctx is not None:
-            await ctx.close()
+        if ctx.finished:
+            return True
+        if session_id not in self._finishing:
+            ctx.begin_finish()
+            self._finishing[session_id] = asyncio.create_task(self._finish(ctx))
+        await asyncio.shield(self._finishing[session_id])
+        return True
+
+    async def _finish(self, ctx: SessionContext) -> None:
+        sid = ctx.session_id
+        try:
+            runtime = self.get_runtime(sid)
+            if runtime is not None:
+                await runtime.stop()
+                self._runtimes.pop(sid, None)
+            else:
+                await ctx.close()
+            ctx.finished = True
+        finally:
+            self._finishing.pop(sid, None)
+
+    async def close_session(self, session_id: str) -> bool:
+        """Stop the session and release its retained snapshot."""
+        ctx = self.get(session_id)
+        if not await self.finish_session(session_id) or self.get(session_id) is not ctx:
+            return False
+        self._sessions.pop(session_id, None)
         return True
 
     async def close_all(self) -> None:

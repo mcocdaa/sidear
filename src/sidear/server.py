@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -16,12 +17,15 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from sidear import __version__
+from sidear.access import install_pairing
 from sidear.core.audio_buffer import _safe_filename
-from sidear.core.models import TrackRole
+from sidear.core.base import SidearRuntime
+from sidear.core.models import EventType, TrackRole
 from sidear.core.session import SessionContext, SessionManager, coerce_session_manager
+from sidear.quality import SessionQuality
 from sidear.sinks.archive import render_markdown
 from sidear.sources.ws_ingest import ingest_ws_audio
 
@@ -41,6 +45,18 @@ async def _next_item[T](iterator: AsyncIterator[T]) -> T:
 
 class SessionCreateRequest(BaseModel):
     session_id: str | None = None
+    diagnostics: StrictBool = False
+
+
+class IncidentRequest(BaseModel):
+    seg_id: str | None = None
+
+
+_CAPTION_EVENTS = (
+    EventType.TRANSCRIPT_FINAL,
+    EventType.TRANSCRIPT_DELTA,
+    EventType.SPEAKER_UPDATED,
+)
 
 
 class SpeakerUpdateRequest(BaseModel):
@@ -173,6 +189,9 @@ def create_app(
     web_dist_dir: Path | None = None,
     cors_origins: list[str] | None = None,
     sse_heartbeat_sec: float = 15.0,
+    configure_session: Callable[[SidearRuntime], None] | None = None,
+    diagnostics_dir: Path | None = None,
+    access_token_file: Path | None = None,
 ) -> FastAPI:
     """Build the Sidear HTTP/SSE/WS FastAPI application (strict session lookup)."""
     manager = coerce_session_manager(sessions, default_session_id="default")
@@ -188,6 +207,9 @@ def create_app(
     app = FastAPI(title="Sidear", version=__version__)
     app.state.sessions = manager
     app.state.shutdown_event = shutdown_event
+    pairing = install_pairing(app, manager, access_token_file) if access_token_file else None
+    starting: set[str] = set()
+    completed: dict[str, tuple[str, SessionQuality | None]] = {}
 
     def _get_shutdown_event() -> asyncio.Event:
         nonlocal shutdown_event, shutdown_loop
@@ -231,6 +253,29 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
         return ctx
 
+    def _running(session_id: str) -> SessionContext:
+        ctx = _require_session(session_id)
+        if ctx.ending:
+            raise HTTPException(409, "Session is ending or finished")
+        return ctx
+
+    def _monitor(session_id: str) -> SessionQuality | None:
+        rt = manager.get_runtime(session_id)
+        if rt is None:
+            return completed[session_id][1] if session_id in completed else None
+        return next((s for s in rt.sinks if isinstance(s, SessionQuality)), None)
+
+    def _asr_mode(session_id: str) -> str:
+        runtime = manager.get_runtime(session_id)
+        if runtime is None:
+            return completed[session_id][0] if session_id in completed else "none"
+        modes = dict.fromkeys(
+            mode
+            for processor in runtime.processors
+            if isinstance(mode := getattr(processor, "asr_mode", None), str) and mode
+        )
+        return " + ".join(modes) or "none"
+
     async def _require_ws_session(websocket: WebSocket, session_id: str) -> SessionContext | None:
         origin = websocket.headers.get("origin")
         if origin is not None and not _is_allowed_ws_origin(
@@ -251,6 +296,10 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
+    @app.get("/api/capabilities")
+    async def capabilities() -> dict[str, bool]:
+        return {"diagnostics": diagnostics_dir is not None, "pairing": pairing is not None}
+
     @app.get("/api/sessions")
     async def list_sessions() -> dict[str, list[str]]:
         return {"sessions": manager.list_ids()}
@@ -264,33 +313,113 @@ def create_app(
             sid = raw_id.strip()
             if not sid:
                 raise HTTPException(status_code=422, detail="session_id must be non-empty")
-        if manager.has(sid):
+        if manager.has(sid) or sid in starting:
             raise HTTPException(status_code=409, detail=f"Session already exists: {sid}")
+        enabled = body is not None and body.diagnostics
+        if enabled and diagnostics_dir is None:
+            raise HTTPException(409, "The server does not allow incident recording")
+        if not re.fullmatch(r"[A-Za-z0-9-][A-Za-z0-9._-]{0,95}", sid):
+            raise HTTPException(422, "Use a short URL-safe session ID")
+        if configure_session is None and not enabled:
+            return {"session_id": manager.create(sid).session_id}
+
+        # Do not expose a session to WS, HTTP or MCP before its models and sinks are ready.
+        starting.add(sid)
+        ctx = SessionContext(sid)
+        runtime = SidearRuntime(ctx)
         try:
-            ctx = manager.create(sid)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"session_id": ctx.session_id}
+            if configure_session is not None:
+                await asyncio.to_thread(configure_session, runtime)
+            runtime.add_sink(SessionQuality(runtime, diagnostics_dir if enabled else None))
+            await runtime.start()
+            manager.register(ctx)
+            manager.attach_runtime(sid, runtime)
+        except BaseException as exc:
+            await runtime.stop()
+            if isinstance(exc, Exception):
+                raise HTTPException(503, "Session initialization failed") from exc
+            raise
+        finally:
+            starting.discard(sid)
+        return {"session_id": sid}
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
         closed = await manager.close_session(session_id)
         if not closed:
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        completed.pop(session_id, None)
+        if pairing:
+            pairing.forget_session(session_id)
         return {"ok": True, "session_id": session_id}
 
-    @app.get("/api/sessions/{session_id}/snapshot")
-    async def get_snapshot(session_id: str) -> dict[str, Any]:
-        snapshot = _require_session(session_id).snapshot()
+    def _snapshot(session_id: str, *, viewer: bool = False) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        snapshot = ctx.snapshot()
         runtime = manager.get_runtime(session_id)
-        if runtime is not None:
-            modes = dict.fromkeys(
-                mode
-                for processor in runtime.processors
-                if isinstance(mode := getattr(processor, "asr_mode", None), str) and mode
+        if runtime is not None or ctx.ending:
+            snapshot["status"] = (
+                "finished" if ctx.finished else "finishing" if ctx.ending else "running"
             )
-            snapshot["asr_mode"] = " + ".join(modes) or "none"
+            snapshot["asr_mode"] = _asr_mode(session_id)
+        if runtime is not None or ctx.ending or viewer:
+            writable = not viewer and not ctx.ending
+            monitor = _monitor(session_id) if writable else None
+            can_mark = monitor is not None and monitor.recorder is not None
+            snapshot["permissions"] = {
+                "edit_speakers": writable,
+                "send_input": writable,
+                "flag_anomaly": can_mark,
+            }
+            snapshot["capabilities"] = (
+                {"diagnostics": True, "diagnostics_path": "/markers"}
+                if can_mark
+                else {"diagnostics": False}
+            )
+        if viewer:
+            snapshot.update(viewer_role="viewer", states={}, cards=[], inputs=[])
         return snapshot
+
+    @app.get("/api/sessions/{session_id}/snapshot")
+    async def get_snapshot(session_id: str, request: Request) -> dict[str, Any]:
+        return _snapshot(session_id, viewer=bool(request.scope.get("sidear_viewer")))
+
+    @app.get("/api/sessions/{session_id}/quality")
+    async def quality(session_id: str) -> dict[str, Any]:
+        _require_session(session_id)
+        monitor = _monitor(session_id)
+        if monitor:
+            return monitor.snapshot()
+        return {"diagnostics": False, "tracks": {}, "markers": []}
+
+    @app.post("/api/sessions/{session_id}/markers", status_code=202)
+    async def mark(session_id: str, body: IncidentRequest) -> dict[str, Any]:
+        ctx = _running(session_id)
+        monitor = _monitor(session_id)
+        if monitor is None or monitor.recorder is None:
+            raise HTTPException(409, "Incident recording is off for this session")
+        try:
+            return monitor.recorder.mark(ctx, monitor.last_audio, seg_id=body.seg_id).public()
+        except KeyError as exc:
+            raise HTTPException(404, "No such ambient final") from exc
+        except IndexError as exc:
+            raise HTTPException(410, str(exc)) from exc
+        except OverflowError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/finish")
+    async def finish_session(session_id: str) -> dict[str, Any]:
+        ctx = _require_session(session_id)
+        if not ctx.finished:
+            # Stop runs independently of the HTTP connection. Keep the monitor
+            # across a cancelled request. It releases the runtime on stop.
+            completed[session_id] = (_asr_mode(session_id), _monitor(session_id))
+            await manager.finish_session(session_id)
+            if manager.get(session_id) is not ctx:
+                raise HTTPException(404, "Session released")
+        return _snapshot(session_id)
 
     @app.get("/api/sessions/{session_id}/transcript")
     async def get_transcript(
@@ -338,7 +467,8 @@ def create_app(
                 return f"id: {ev.seq}\nevent: {ev.type.value}\ndata: {ev.model_dump_json()}\n\n"
 
             shutdown = _get_shutdown_event()
-            stream = ctx.bus.subscribe_stream(since_seq=since_seq)
+            events = _CAPTION_EVENTS if request.scope.get("sidear_viewer") else None
+            stream = ctx.bus.subscribe_stream(since_seq=since_seq, event_types=events)
             iterator = stream.__aiter__()
             next_task: asyncio.Task[Any] | None = None
             shutdown_task: asyncio.Task[Any] | None = None
@@ -421,7 +551,12 @@ def create_app(
         async def _writer() -> None:
             with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                 async with contextlib.aclosing(
-                    ctx.bus.subscribe_stream(since_seq=since_seq)
+                    ctx.bus.subscribe_stream(
+                        since_seq=since_seq,
+                        event_types=_CAPTION_EVENTS
+                        if websocket.scope.get("sidear_viewer")
+                        else None,
+                    )
                 ) as stream:
                     async for event in stream:
                         await websocket.send_text(event.model_dump_json())
@@ -466,6 +601,10 @@ def create_app(
         ctx = await _require_ws_session(websocket, session_id)
         if ctx is None:
             return
+        if ctx.ending:
+            await websocket.accept()
+            await websocket.close(code=4409, reason="Session ending")
+            return
         try:
             track_role = TrackRole(role)
         except ValueError:
@@ -483,19 +622,20 @@ def create_app(
             ingest_ws_audio(websocket, ctx, track, role=track_role, sample_rate=sample_rate)
         )
         shutdown_task = asyncio.create_task(shutdown.wait())
+        ending_task = asyncio.create_task(ctx.wait_ending())
         try:
             done, _ = await asyncio.wait(
-                {ingest_task, shutdown_task}, return_when=asyncio.FIRST_COMPLETED
+                {ingest_task, shutdown_task, ending_task}, return_when=asyncio.FIRST_COMPLETED
             )
-            if shutdown_task in done and not ingest_task.done():
+            if ingest_task not in done:
                 with contextlib.suppress(WebSocketDisconnect, RuntimeError):
                     await websocket.close(code=1001, reason="Server shutting down")
                 ingest_task.cancel()
         finally:
-            for task in (ingest_task, shutdown_task):
+            for task in (ingest_task, shutdown_task, ending_task):
                 if not task.done():
                     task.cancel()
-            for task in (ingest_task, shutdown_task):
+            for task in (ingest_task, shutdown_task, ending_task):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
@@ -504,7 +644,7 @@ def create_app(
         session_id: str,
         body: UserInputCreateRequest,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         event = await ctx.emit_user_input(
             text=body.text,
             modality=body.modality,
@@ -520,7 +660,7 @@ def create_app(
         namespace: str,
         body: StatePatchRequest,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         ns = namespace.strip()
         if not ns:
             raise HTTPException(status_code=422, detail="namespace must be non-empty")
@@ -538,7 +678,7 @@ def create_app(
         name: str,
         body: ContextDocPutRequest,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         doc_name = name.strip()
         if not doc_name:
             raise HTTPException(status_code=422, detail="Context document name must be non-empty")
@@ -547,7 +687,7 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}/context/{name}")
     async def delete_context_doc(session_id: str, name: str) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         doc_name = name.strip()
         if doc_name not in ctx.context_docs:
             raise HTTPException(status_code=404, detail=f"Context document not found: {name}")
@@ -556,7 +696,7 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/media/{media_id}")
     async def stream_media(request: Request, session_id: str, media_id: str) -> StreamingResponse:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         meta = ctx.media.get_meta(media_id)
         if meta is None or meta.cancelled:
             raise HTTPException(status_code=404, detail=f"Media not found: {media_id}")
@@ -613,7 +753,7 @@ def create_app(
         session_id: str,
         body: MediaStopRequest | None = None,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         req = body or MediaStopRequest()
         event = await ctx.stop_media(
             channel=req.channel,
@@ -628,7 +768,7 @@ def create_app(
         speaker_id: str,
         body: SpeakerUpdateRequest,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         fields = body.model_fields_set
         role = "" if ("role" in fields and body.role is None) else body.role
         merge_into = "" if ("merge_into" in fields and body.merge_into is None) else body.merge_into
@@ -652,7 +792,7 @@ def create_app(
         seg_id: str,
         body: SegmentSpeakerRequest,
     ) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         try:
             event = await ctx.reassign_segment_speaker(seg_id, body.speaker_id, source="api")
         except KeyError as exc:
@@ -668,7 +808,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/cards")
     async def create_card(session_id: str, body: CardCreateRequest) -> dict[str, Any]:
-        ctx = _require_session(session_id)
+        ctx = _running(session_id)
         event = await ctx.emit_card(
             card_id=body.card_id,
             plugin=body.plugin,

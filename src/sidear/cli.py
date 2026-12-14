@@ -77,6 +77,8 @@ class ServeConfig:
     agent_driver: AgentDriver | None = None
     plugins: Sequence[str] = ()
     glossary: Path | None = None
+    diagnostics_dir: Path | None = None
+    access_token_file: Path | None = None
 
 
 def _parse_dotenv_value(raw_val: str) -> str:
@@ -441,6 +443,21 @@ def _attach_asr(runtime: SidearRuntime, asr_mode: str | None, *, emit_deltas: bo
         raise ValueError(f"Unsupported ASR mode: {resolved!r}")
 
 
+def _wire_transcription(runtime: SidearRuntime, cfg: ServeConfig) -> None:
+    """Each session has its own recognizer, speaker profiles and archive."""
+    from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
+
+    _attach_asr(runtime, cfg.asr_mode, emit_deltas=cfg.emit_deltas)
+    if cfg.glossary is not None:
+        from sidear.processors.glossary import GlossaryProcessor
+
+        runtime.add_processor(GlossaryProcessor(cfg.glossary))
+    if cfg.enable_cli_sink:
+        runtime.add_sink(CliSubtitleSink(show_deltas=cfg.emit_deltas))
+    if cfg.archive_dir is not None:
+        runtime.add_sink(JsonlArchiveSink(cfg.archive_dir))
+
+
 def _build_runtime(
     config: ServeConfig | None = None,
     *,
@@ -455,7 +472,6 @@ def _build_runtime(
         make_secretary_processor,
     )
     from sidear.processors.tts import TTSProcessor
-    from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
 
     cfg = config if config is not None else ServeConfig(**kwargs)
     if cfg.agent_prompt is not None and cfg.agent_backend is None:
@@ -488,11 +504,7 @@ def _build_runtime(
     for source in cfg.sources:
         runtime.add_source(source)
 
-    _attach_asr(runtime, cfg.asr_mode, emit_deltas=cfg.emit_deltas)
-    if cfg.glossary is not None:
-        from sidear.processors.glossary import GlossaryProcessor
-
-        runtime.add_processor(GlossaryProcessor(cfg.glossary))
+    _wire_transcription(runtime, cfg)
 
     # Attach TTSProcessor before LLM presets so reversed shutdown stops LLMs before closing backend.
     if tts_backend is not None:
@@ -508,11 +520,6 @@ def _build_runtime(
     if agent_processor is not None:
         runtime.add_processor(agent_processor)
 
-    if cfg.enable_cli_sink:
-        runtime.add_sink(CliSubtitleSink(show_deltas=cfg.emit_deltas))
-    if cfg.archive_dir is not None:
-        runtime.add_sink(JsonlArchiveSink(cfg.archive_dir))
-
     _apply_plugins(runtime, ctx, cfg.plugins)
     return sessions, runtime
 
@@ -527,15 +534,13 @@ async def _managed_runtime(
 ) -> AsyncGenerator[None, None]:
     """Start runtime, optionally flush replay sources in background, and cleanly tear down."""
     watcher: asyncio.Task[None] | None = None
-    health_watcher: asyncio.Task[None] | None = None
-    try:
-        await runtime.start()
-        from sidear.health import watch_asr_health
+    from sidear.quality import SessionQuality
 
-        health_watcher = asyncio.create_task(
-            watch_asr_health(runtime.ctx, runtime),
-            name="sidear-asr-health",
-        )
+    try:
+        sessions.attach_runtime(runtime.ctx.session_id, runtime)
+        if not any(isinstance(s, SessionQuality) for s in runtime.sinks):
+            runtime.add_sink(SessionQuality(runtime))
+        await runtime.start()
         if watch_sources:
 
             async def _watch() -> None:
@@ -549,12 +554,10 @@ async def _managed_runtime(
             watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
         yield
     finally:
-        for task in (health_watcher, watcher):
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        await runtime.stop()
+        if watcher is not None and not watcher.done():
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
         await sessions.close_all()
 
 
@@ -580,6 +583,8 @@ def build_serve_app(
     agent_driver: AgentDriver | None = None,
     plugins: Sequence[str] | None = None,
     glossary: Path | None = None,
+    diagnostics_dir: Path | None = None,
+    access_token_file: Path | None = None,
 ) -> tuple[FastAPI, SidearRuntime]:
     """Build a wired FastAPI + SidearRuntime (+ optional `/mcp`, L2 plugins & replay) app."""
     cfg = (
@@ -605,6 +610,8 @@ def build_serve_app(
             agent_driver=agent_driver,
             plugins=tuple(plugins or ()),
             glossary=glossary,
+            diagnostics_dir=diagnostics_dir,
+            access_token_file=access_token_file,
         )
     )
     if cfg.agent_prompt is not None and cfg.agent_backend is None:
@@ -619,7 +626,12 @@ def build_serve_app(
     sessions, runtime = _build_runtime(cfg, mcp_url=mcp_url)
     from sidear.server import create_app
 
-    app = create_app(sessions)
+    app = create_app(
+        sessions,
+        configure_session=lambda child: _wire_transcription(child, cfg),
+        diagnostics_dir=cfg.diagnostics_dir,
+        access_token_file=cfg.access_token_file,
+    )
     if cfg.enable_mcp:
         from sidear.mcp_bridge import McpBridge
 
@@ -639,7 +651,18 @@ def build_serve_app(
                 on_sources_done=cfg.on_sources_done,
             ),
         ):
-            yield
+            cleanup = None
+            if cfg.diagnostics_dir:
+                from sidear.diagnostics import cleanup_loop
+
+                cleanup = asyncio.create_task(cleanup_loop(cfg.diagnostics_dir))
+            try:
+                yield
+            finally:
+                if cleanup:
+                    cleanup.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await cleanup
 
     app.router.lifespan_context = _lifespan
     app.state.runtime = runtime
@@ -743,6 +766,8 @@ async def _run_serve(args: argparse.Namespace) -> int:
         agent_prompt=args.agent_prompt,
         plugins=tuple(args.plugin),
         glossary=args.glossary,
+        diagnostics_dir=args.diagnostics_dir,
+        access_token_file=args.access_token_file,
     )
     app, _ = build_serve_app(cfg)
     details = [
@@ -829,6 +854,10 @@ def _non_negative_int(value: str) -> int:
 def _make_client(args: argparse.Namespace) -> tuple[SidearClient, str]:
     server_url = args.server if args.server is not None else default_server_url()
     session_id = args.session if args.session is not None else default_session_id()
+    token_file = getattr(args, "token_file", None)
+    if token_file:
+        token = token_file.expanduser().read_text(encoding="utf-8").strip()
+        return SidearClient(server_url, token=token), session_id
     return SidearClient(server_url), session_id
 
 
@@ -1092,6 +1121,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --replay, keep server alive after replay finishes (default: true).",
     )
     p_serve.add_argument("--no-mcp", action="store_true", help="Disable Streamable HTTP /mcp.")
+    p_serve.add_argument(
+        "--diagnostics-dir",
+        type=Path,
+        metavar="DIR",
+        help="Allow opt-in mic/sys incident clips in new sessions. Off for the initial session.",
+    )
+    p_serve.add_argument(
+        "--access-token-file",
+        type=Path,
+        metavar="FILE",
+        help="Require a bearer token for API, WebSocket and MCP access and enable pairing.",
+    )
     p_serve.add_argument("--no-cli-sink", action="store_true", help="Disable terminal CC output.")
     p_serve.add_argument(
         "--archive",
@@ -1286,6 +1327,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     for p in (p_read, p_wait, p_card, p_speaker):
+        p.add_argument("--token-file", type=Path, help="Read the server bearer token from FILE.")
         p.add_argument(
             "--server",
             default=None,

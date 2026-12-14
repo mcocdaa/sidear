@@ -57,6 +57,10 @@ async def ingest_ws_audio(
             msg = await websocket.receive()
             if msg.get("type") == "websocket.disconnect":
                 break
+            if writers.get(track) is not token or ctx.ending:
+                with contextlib.suppress(WebSocketDisconnect, RuntimeError):
+                    await websocket.close(code=4409, reason="Inactive audio writer")
+                break
             text_frame = msg.get("text")
             if text_frame is not None:
                 if _is_eos_control_frame(text_frame):
