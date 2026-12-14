@@ -1,5 +1,6 @@
-//! Persistent OS-native desktop configuration (`config.json`) with validation,
-//! redacted `Debug`, `0600` Unix permissions, and atomic temp-file replacement.
+//! Persistent OS-native desktop configuration (`config.json`) with origin-bound
+//! native Bearer credentials, redacted `Debug`, `0600` Unix permissions, and
+//! atomic temp-file replacement.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -16,15 +17,19 @@ use sidear_io::runtime::CaptureOptions;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Persistent desktop client settings matching `web/src/hostBridge.ts` (`DesktopConfig`).
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// WebView-facing desktop client settings matching `web/src/hostBridge.ts` (`DesktopConfig`).
+///
+/// Intentionally omits any raw `auth_token` secret; WebView only observes
+/// `has_auth_token` and `paired_server_url` (both owned natively on disk).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
     pub server_url: String,
     pub session_id: String,
-    pub auth_token: Option<String>,
     #[serde(default)]
     pub has_auth_token: bool,
+    #[serde(default)]
+    pub paired_server_url: Option<String>,
     pub sys: bool,
     pub mic: bool,
     pub sys_device: Option<String>,
@@ -41,8 +46,8 @@ impl Default for DesktopConfig {
         Self {
             server_url: DEFAULT_SERVER.to_string(),
             session_id: DEFAULT_SESSION.to_string(),
-            auth_token: None,
             has_auth_token: false,
+            paired_server_url: None,
             sys: true,
             mic: true,
             sys_device: None,
@@ -56,16 +61,58 @@ impl Default for DesktopConfig {
     }
 }
 
-impl fmt::Debug for DesktopConfig {
+/// Private on-disk desktop configuration (`config.json`, `0600` on Unix).
+///
+/// Stores the native Bearer `auth_token` bound to `paired_server_url` alongside
+/// user preferences. Never serialized directly to WebView.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedConfig {
+    pub server_url: String,
+    pub session_id: String,
+    pub auth_token: Option<String>,
+    pub paired_server_url: Option<String>,
+    pub sys: bool,
+    pub mic: bool,
+    pub sys_device: Option<String>,
+    pub mic_device: Option<String>,
+    pub aec: bool,
+    pub play: bool,
+    pub ptt: bool,
+    pub ptt_key: String,
+    pub duck: Option<f32>,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_SERVER.to_string(),
+            session_id: DEFAULT_SESSION.to_string(),
+            auth_token: None,
+            paired_server_url: None,
+            sys: true,
+            mic: true,
+            sys_device: None,
+            mic_device: None,
+            aec: true,
+            play: false,
+            ptt: false,
+            ptt_key: default_ptt_key(),
+            duck: None,
+        }
+    }
+}
+
+impl fmt::Debug for PersistedConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DesktopConfig")
+        f.debug_struct("PersistedConfig")
             .field("server_url", &self.server_url)
             .field("session_id", &self.session_id)
             .field(
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "<redacted>"),
             )
-            .field("has_auth_token", &self.has_auth_token)
+            .field("paired_server_url", &self.paired_server_url)
             .field("sys", &self.sys)
             .field("mic", &self.mic)
             .field("sys_device", &self.sys_device)
@@ -97,47 +144,86 @@ fn validate_auth_token(token: &Option<String>) -> Result<Option<String>, String>
     Ok(Some(trimmed))
 }
 
-/// Resolve an effective Bearer auth token by preferring a non-empty `explicit` token
-/// and falling back to `stored` when `explicit` is absent or whitespace-only.
-pub fn resolve_auth_token(explicit: Option<String>, stored: Option<String>) -> Option<String> {
-    trim_optional(&explicit).or_else(|| trim_optional(&stored))
-}
-
-/// Produce a WebView-safe copy of `persisted`: sets `has_auth_token` based on whether a
-/// non-empty native token is stored and always strips the raw `auth_token` secret (`None`).
-pub fn sanitize_for_webview(persisted: &DesktopConfig) -> DesktopConfig {
-    let has_auth_token = persisted
-        .auth_token
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty());
-    DesktopConfig {
-        auth_token: None,
-        has_auth_token,
-        ..persisted.clone()
+fn normalize_ptt_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        default_ptt_key()
+    } else {
+        trimmed.to_string()
     }
 }
 
-/// Validate and normalize a [`DesktopConfig`], returning the sanitized value.
-pub fn validate_config(config: &DesktopConfig) -> Result<DesktopConfig, String> {
+/// Extract a canonical lowercase `scheme://host:effective_port` origin key for
+/// origin-scoped Bearer token matching (defaulting to port `80` for `http` and
+/// `443` for `https`, with `ws`/`wss` normalized onto `http`/`https`).
+pub fn server_origin_key(raw_url: &str) -> Option<String> {
+    let endpoint = ServerEndpoint::new(raw_url, DEFAULT_SESSION).ok()?;
+    let normalized = endpoint.server_url();
+    let (scheme_raw, rest) = normalized.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port: u16 = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let tail = &authority[close + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Resolve the stored Bearer token for `target_url`, returning `Some(token)`
+/// **only** when `server_origin_key(target_url)` matches
+/// `server_origin_key(persisted.paired_server_url)`.
+///
+/// Fails closed (`None`) whenever no token is stored, `paired_server_url` is
+/// absent, either URL is invalid, or the scheme/host/effective port differs.
+pub fn resolve_token_for_server(target_url: &str, persisted: &PersistedConfig) -> Option<String> {
+    let token = trim_optional(&persisted.auth_token)?;
+    let paired_url = trim_optional(&persisted.paired_server_url)?;
+    let target_origin = server_origin_key(target_url)?;
+    let paired_origin = server_origin_key(&paired_url)?;
+    if target_origin == paired_origin {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Validate and normalize WebView-provided non-secret preferences.
+///
+/// Strips `has_auth_token` and `paired_server_url` because native auth status
+/// is owned exclusively by [`PersistedConfig`] on disk.
+pub fn validate_desktop_config(config: &DesktopConfig) -> Result<DesktopConfig, String> {
     let endpoint = ServerEndpoint::new(&config.server_url, &config.session_id)?;
-    let auth_token = validate_auth_token(&config.auth_token)?;
-    let has_auth_token = auth_token.is_some();
     if let Some(duck) = config.duck {
         validate_duck(duck)?;
     }
-    let ptt_key = {
-        let trimmed = config.ptt_key.trim();
-        if trimmed.is_empty() {
-            default_ptt_key()
-        } else {
-            trimmed.to_string()
-        }
-    };
     Ok(DesktopConfig {
         server_url: endpoint.server_url().to_string(),
         session_id: endpoint.session_id().to_string(),
-        auth_token,
-        has_auth_token,
+        has_auth_token: false,
+        paired_server_url: None,
         sys: config.sys,
         mic: config.mic,
         sys_device: trim_optional(&config.sys_device),
@@ -145,20 +231,92 @@ pub fn validate_config(config: &DesktopConfig) -> Result<DesktopConfig, String> 
         aec: config.aec,
         play: config.play,
         ptt: config.ptt,
-        ptt_key,
+        ptt_key: normalize_ptt_key(&config.ptt_key),
         duck: config.duck,
     })
 }
 
-impl DesktopConfig {
-    /// Validate and normalize this config into a clean [`DesktopConfig`].
+/// Validate and normalize a [`PersistedConfig`], returning the sanitized value.
+pub fn validate_persisted_config(config: &PersistedConfig) -> Result<PersistedConfig, String> {
+    let endpoint = ServerEndpoint::new(&config.server_url, &config.session_id)?;
+    let auth_token = validate_auth_token(&config.auth_token)?;
+    let paired_server_url = if auth_token.is_some() {
+        match trim_optional(&config.paired_server_url) {
+            Some(raw_paired) => {
+                let paired_ep = ServerEndpoint::new(&raw_paired, DEFAULT_SESSION)?;
+                Some(paired_ep.server_url().to_string())
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(duck) = config.duck {
+        validate_duck(duck)?;
+    }
+    Ok(PersistedConfig {
+        server_url: endpoint.server_url().to_string(),
+        session_id: endpoint.session_id().to_string(),
+        auth_token,
+        paired_server_url,
+        sys: config.sys,
+        mic: config.mic,
+        sys_device: trim_optional(&config.sys_device),
+        mic_device: trim_optional(&config.mic_device),
+        aec: config.aec,
+        play: config.play,
+        ptt: config.ptt,
+        ptt_key: normalize_ptt_key(&config.ptt_key),
+        duck: config.duck,
+    })
+}
+
+impl PersistedConfig {
+    /// Validate and normalize this persisted config.
     pub fn validate(&self) -> Result<Self, String> {
-        validate_config(self)
+        validate_persisted_config(self)
     }
 
-    /// Convert into validated [`CaptureOptions`] ready for `sidear_io::runtime::CaptureRuntime::start`.
-    pub fn to_capture_options(&self) -> Result<CaptureOptions, String> {
-        let clean = validate_config(self)?;
+    /// Produce the WebView-safe [`DesktopConfig`] projection (never exposes `auth_token`).
+    pub fn to_webview_config(&self) -> DesktopConfig {
+        let has_auth_token = self
+            .auth_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let paired_server_url = if has_auth_token {
+            trim_optional(&self.paired_server_url)
+        } else {
+            None
+        };
+        DesktopConfig {
+            server_url: self.server_url.clone(),
+            session_id: self.session_id.clone(),
+            has_auth_token,
+            paired_server_url,
+            sys: self.sys,
+            mic: self.mic,
+            sys_device: self.sys_device.clone(),
+            mic_device: self.mic_device.clone(),
+            aec: self.aec,
+            play: self.play,
+            ptt: self.ptt,
+            ptt_key: self.ptt_key.clone(),
+            duck: self.duck,
+        }
+    }
+}
+
+impl DesktopConfig {
+    /// Validate and normalize non-secret desktop preferences.
+    pub fn validate(&self) -> Result<Self, String> {
+        validate_desktop_config(self)
+    }
+
+    /// Convert validated preferences + an origin-resolved native `auth_token`
+    /// into [`CaptureOptions`] ready for `sidear_io::runtime::CaptureRuntime::start`.
+    pub fn to_capture_options(&self, auth_token: Option<String>) -> Result<CaptureOptions, String> {
+        let clean = validate_desktop_config(self)?;
+        let clean_token = validate_auth_token(&auth_token)?;
         if !(clean.sys || clean.mic || clean.play || clean.ptt) {
             return Err(
                 "enable at least one audio source (system audio or microphone) before starting capture"
@@ -168,7 +326,7 @@ impl DesktopConfig {
         Ok(CaptureOptions {
             server_url: clean.server_url,
             session_id: clean.session_id,
-            auth_token: clean.auth_token,
+            auth_token: clean_token,
             sys: clean.sys,
             sys_device: clean.sys_device,
             include_pid: None,
@@ -260,90 +418,104 @@ pub fn default_config_path() -> Result<PathBuf, String> {
     }
 }
 
-/// Load [`DesktopConfig`] from the OS config path, returning defaults when no file exists yet.
-pub fn load_config() -> Result<DesktopConfig, String> {
+/// Load [`PersistedConfig`] from the OS config path, returning defaults when no file exists yet.
+pub fn load_persisted_config() -> Result<PersistedConfig, String> {
     let path = default_config_path()?;
-    load_config_from(&path)
+    load_persisted_config_from(&path)
 }
 
-/// Best-effort read of the natively stored Bearer auth token from the OS config path.
-pub fn load_stored_auth_token() -> Option<String> {
-    load_config().ok().and_then(|cfg| cfg.auth_token)
+/// Best-effort read of the natively stored Bearer token for `target_url` (origin-checked).
+pub fn load_token_for_server(target_url: &str) -> Option<String> {
+    let persisted = load_persisted_config().ok()?;
+    resolve_token_for_server(target_url, &persisted)
 }
 
-/// Load [`DesktopConfig`] from `path`, returning defaults when the file does not exist.
-pub fn load_config_from(path: &Path) -> Result<DesktopConfig, String> {
+/// Load [`PersistedConfig`] from `path`, returning defaults when the file does not exist.
+pub fn load_persisted_config_from(path: &Path) -> Result<PersistedConfig, String> {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DesktopConfig::default());
+            return Ok(PersistedConfig::default());
         }
         Err(err) => {
             return Err(format!("failed to read desktop config: {err}"));
         }
     };
-    let parsed: DesktopConfig = serde_json::from_str(&raw)
+    let parsed: PersistedConfig = serde_json::from_str(&raw)
         .map_err(|err| format!("failed to parse desktop config JSON: {err}"))?;
-    validate_config(&parsed)
+    validate_persisted_config(&parsed)
 }
 
-/// Validate and atomically save [`DesktopConfig`] to the OS config path.
-pub fn save_config(config: &DesktopConfig) -> Result<DesktopConfig, String> {
+/// Atomically save non-secret WebView preferences to the OS config path,
+/// leaving any stored `auth_token` and `paired_server_url` untouched on disk.
+pub fn save_preferences(prefs: &DesktopConfig) -> Result<PersistedConfig, String> {
     let path = default_config_path()?;
-    save_config_to(&path, config)
+    save_preferences_to(&path, prefs)
 }
 
-/// Atomically save [`DesktopConfig`] to the OS config path, preserving any existing
-/// natively stored `auth_token` when `config.auth_token` is `None` or blank.
-pub fn save_config_preserving_auth(config: &DesktopConfig) -> Result<DesktopConfig, String> {
-    let path = default_config_path()?;
-    save_config_preserving_auth_to(&path, config)
-}
-
-/// Atomically save [`DesktopConfig`] to `path`, preserving any existing stored `auth_token`
-/// when `config.auth_token` is `None` or whitespace-only.
-pub fn save_config_preserving_auth_to(
-    path: &Path,
-    config: &DesktopConfig,
-) -> Result<DesktopConfig, String> {
-    let existing_token = load_config_from(path).ok().and_then(|cfg| cfg.auth_token);
-    let merged = DesktopConfig {
-        auth_token: resolve_auth_token(config.auth_token.clone(), existing_token),
-        ..config.clone()
+/// Atomically save non-secret WebView preferences to `path`, preserving any
+/// existing stored `auth_token` and `paired_server_url` untouched on disk.
+pub fn save_preferences_to(path: &Path, prefs: &DesktopConfig) -> Result<PersistedConfig, String> {
+    let clean_prefs = validate_desktop_config(prefs)?;
+    let existing = load_persisted_config_from(path).unwrap_or_default();
+    let merged = PersistedConfig {
+        server_url: clean_prefs.server_url,
+        session_id: clean_prefs.session_id,
+        auth_token: existing.auth_token,
+        paired_server_url: existing.paired_server_url,
+        sys: clean_prefs.sys,
+        mic: clean_prefs.mic,
+        sys_device: clean_prefs.sys_device,
+        mic_device: clean_prefs.mic_device,
+        aec: clean_prefs.aec,
+        play: clean_prefs.play,
+        ptt: clean_prefs.ptt,
+        ptt_key: clean_prefs.ptt_key,
+        duck: clean_prefs.duck,
     };
-    save_config_to(path, &merged)
+    save_persisted_config_to(path, &merged)
 }
 
-/// Atomically persist paired `server_url` and `auth_token` into `path` (`0600` on Unix)
-/// while keeping other saved desktop preferences intact.
+/// Atomically persist paired `server_url`, `paired_server_url`, and `auth_token`
+/// into `path` (`0600` on Unix) while keeping other saved desktop preferences intact.
 pub fn save_paired_credentials_to(
     path: &Path,
     server_url: &str,
     token: &str,
-) -> Result<DesktopConfig, String> {
-    let mut cfg = load_config_from(path).unwrap_or_default();
-    cfg.server_url = server_url.to_string();
-    cfg.auth_token = Some(token.to_string());
-    save_config_to(path, &cfg)
+) -> Result<PersistedConfig, String> {
+    let endpoint = ServerEndpoint::new(server_url, DEFAULT_SESSION)?;
+    let clean_token = validate_auth_token(&Some(token.to_string()))?
+        .ok_or_else(|| "auth_token must be non-empty".to_string())?;
+    let normalized = endpoint.server_url().to_string();
+
+    let mut cfg = load_persisted_config_from(path).unwrap_or_default();
+    cfg.server_url = normalized.clone();
+    cfg.paired_server_url = Some(normalized);
+    cfg.auth_token = Some(clean_token);
+    save_persisted_config_to(path, &cfg)
 }
 
-/// Clear any stored native `auth_token` in the OS config path atomically.
-pub fn clear_auth_token() -> Result<DesktopConfig, String> {
+/// Atomically clear both `auth_token` and `paired_server_url` in the OS config path.
+pub fn clear_auth_token() -> Result<PersistedConfig, String> {
     let path = default_config_path()?;
     clear_auth_token_at(&path)
 }
 
-/// Clear any stored native `auth_token` in `path` atomically (`0600` on Unix).
-pub fn clear_auth_token_at(path: &Path) -> Result<DesktopConfig, String> {
-    let mut cfg = load_config_from(path)?;
+/// Atomically clear both `auth_token` and `paired_server_url` in `path` (`0600` on Unix)
+/// while preserving all non-secret preferences.
+pub fn clear_auth_token_at(path: &Path) -> Result<PersistedConfig, String> {
+    let mut cfg = load_persisted_config_from(path)?;
     cfg.auth_token = None;
-    cfg.has_auth_token = false;
-    save_config_to(path, &cfg)
+    cfg.paired_server_url = None;
+    save_persisted_config_to(path, &cfg)
 }
 
-/// Validate and atomically save [`DesktopConfig`] to `path` (temp file + rename; `0600` on Unix).
-pub fn save_config_to(path: &Path, config: &DesktopConfig) -> Result<DesktopConfig, String> {
-    let clean = validate_config(config)?;
+/// Validate and atomically save [`PersistedConfig`] to `path` (temp file + rename; `0600` on Unix).
+pub fn save_persisted_config_to(
+    path: &Path,
+    config: &PersistedConfig,
+) -> Result<PersistedConfig, String> {
+    let clean = validate_persisted_config(config)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -416,12 +588,12 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_desktop_interview_ux_and_json_schema() {
+    fn desktop_config_defaults_and_json_schema_have_no_auth_token() {
         let cfg = DesktopConfig::default();
         assert_eq!(cfg.server_url, "http://127.0.0.1:8765");
         assert_eq!(cfg.session_id, "default");
-        assert_eq!(cfg.auth_token, None);
         assert!(!cfg.has_auth_token);
+        assert_eq!(cfg.paired_server_url, None);
         assert!(cfg.sys);
         assert!(cfg.mic);
         assert_eq!(cfg.sys_device, None);
@@ -434,17 +606,21 @@ mod tests {
 
         let val = serde_json::to_value(&cfg).unwrap();
         let obj = val.as_object().unwrap();
+        assert!(
+            !obj.contains_key("auth_token"),
+            "WebView DesktopConfig must NEVER serialize an auth_token key"
+        );
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
             vec![
                 "aec",
-                "auth_token",
                 "duck",
                 "has_auth_token",
                 "mic",
                 "mic_device",
+                "paired_server_url",
                 "play",
                 "ptt",
                 "ptt_key",
@@ -457,75 +633,211 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_auth_token() {
-        let cfg = DesktopConfig {
+    fn persisted_debug_redacts_auth_token() {
+        let cfg = PersistedConfig {
             auth_token: Some("super-secret-bearer-token".to_string()),
-            ..DesktopConfig::default()
+            paired_server_url: Some("https://sidear.example".to_string()),
+            ..PersistedConfig::default()
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-bearer-token"));
         assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("https://sidear.example"));
     }
 
     #[test]
-    fn validate_config_sanitizes_and_rejects_invalid_values() {
-        let dirty = DesktopConfig {
+    fn server_origin_key_normalizes_scheme_host_and_default_ports() {
+        assert_eq!(
+            server_origin_key("http://127.0.0.1:80").as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            server_origin_key("http://127.0.0.1").as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            server_origin_key("  HTTP://127.0.0.1/prefix/sub  ").as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            server_origin_key("ws://127.0.0.1:80/ws").as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            server_origin_key("https://Example.COM:443/sidear").as_deref(),
+            Some("https://example.com:443")
+        );
+        assert_eq!(
+            server_origin_key("https://example.com").as_deref(),
+            Some("https://example.com:443")
+        );
+        assert_eq!(
+            server_origin_key("wss://EXAMPLE.COM").as_deref(),
+            Some("https://example.com:443")
+        );
+        assert_eq!(
+            server_origin_key("http://[::1]:80/test").as_deref(),
+            Some("http://[::1]:80")
+        );
+        assert_eq!(
+            server_origin_key("http://[::1]").as_deref(),
+            Some("http://[::1]:80")
+        );
+        assert_eq!(
+            server_origin_key("http://[::1]:8765").as_deref(),
+            Some("http://[::1]:8765")
+        );
+        assert_eq!(
+            server_origin_key("http://example.com:443").as_deref(),
+            Some("http://example.com:443")
+        );
+
+        assert_eq!(server_origin_key("not-a-url"), None);
+        assert_eq!(server_origin_key(""), None);
+        assert_eq!(server_origin_key("ftp://example.com"), None);
+        assert_eq!(server_origin_key("http://user:pass@127.0.0.1:8765"), None);
+    }
+
+    #[test]
+    fn resolve_token_for_server_attaches_only_on_matching_origin() {
+        let persisted_http_default = PersistedConfig {
+            auth_token: Some("tok-http-80".into()),
+            paired_server_url: Some("http://127.0.0.1".into()),
+            ..PersistedConfig::default()
+        };
+        assert_eq!(
+            resolve_token_for_server("http://127.0.0.1:80", &persisted_http_default).as_deref(),
+            Some("tok-http-80")
+        );
+        assert_eq!(
+            resolve_token_for_server("http://127.0.0.1/sidear", &persisted_http_default).as_deref(),
+            Some("tok-http-80")
+        );
+        assert_eq!(
+            resolve_token_for_server("http://127.0.0.1:8765", &persisted_http_default),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("https://127.0.0.1", &persisted_http_default),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("http://localhost:80", &persisted_http_default),
+            None
+        );
+
+        let persisted_https = PersistedConfig {
+            auth_token: Some("  tok-prod  ".into()),
+            paired_server_url: Some("https://Sidear.Example:443/app".into()),
+            ..PersistedConfig::default()
+        };
+        assert_eq!(
+            resolve_token_for_server("https://sidear.example/other", &persisted_https).as_deref(),
+            Some("tok-prod")
+        );
+        assert_eq!(
+            resolve_token_for_server("https://sidear.example:8443/app", &persisted_https),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("http://sidear.example/app", &persisted_https),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("https://evil.example/app", &persisted_https),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("not-a-url", &persisted_https),
+            None
+        );
+
+        // Unbound legacy token (missing paired_server_url) must fail closed.
+        let unbound = PersistedConfig {
+            server_url: "http://127.0.0.1:8765".into(),
+            auth_token: Some("legacy-unbound".into()),
+            paired_server_url: None,
+            ..PersistedConfig::default()
+        };
+        assert_eq!(
+            resolve_token_for_server("http://127.0.0.1:8765", &unbound),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_configs_sanitize_and_reject_invalid_values() {
+        let dirty = PersistedConfig {
             server_url: "  https://sidear.example:8443/prefix/  ".into(),
             session_id: "  interview-1  ".into(),
             auth_token: Some("   tok-123   ".into()),
+            paired_server_url: Some("  https://sidear.example:8443/prefix/  ".into()),
             sys_device: Some("   ".into()),
             mic_device: Some("  USB Mic  ".into()),
             ptt_key: "   ".into(),
             duck: Some(0.25),
-            ..DesktopConfig::default()
+            ..PersistedConfig::default()
         };
-        let clean = validate_config(&dirty).unwrap();
+        let clean = validate_persisted_config(&dirty).unwrap();
         assert_eq!(clean.server_url, "https://sidear.example:8443/prefix");
         assert_eq!(clean.session_id, "interview-1");
         assert_eq!(clean.auth_token.as_deref(), Some("tok-123"));
+        assert_eq!(
+            clean.paired_server_url.as_deref(),
+            Some("https://sidear.example:8443/prefix")
+        );
         assert_eq!(clean.sys_device, None);
         assert_eq!(clean.mic_device.as_deref(), Some("USB Mic"));
         assert_eq!(clean.ptt_key, default_ptt_key());
         assert_eq!(clean.duck, Some(0.25));
 
-        let blank_token = DesktopConfig {
+        let blank_token = PersistedConfig {
             auth_token: Some("   ".into()),
-            ..DesktopConfig::default()
+            paired_server_url: Some("https://sidear.example".into()),
+            ..PersistedConfig::default()
         };
-        assert_eq!(validate_config(&blank_token).unwrap().auth_token, None);
+        let clean_blank = validate_persisted_config(&blank_token).unwrap();
+        assert_eq!(clean_blank.auth_token, None);
+        assert_eq!(clean_blank.paired_server_url, None);
 
         // Invalid URLs, credentials in URL, empty session, bad duck, control chars in token.
-        assert!(validate_config(&DesktopConfig {
+        assert!(validate_desktop_config(&DesktopConfig {
             server_url: "not-a-url".into(),
             ..DesktopConfig::default()
         })
         .is_err());
-        assert!(validate_config(&DesktopConfig {
+        assert!(validate_desktop_config(&DesktopConfig {
             server_url: "http://user:pass@127.0.0.1:8765".into(),
             ..DesktopConfig::default()
         })
         .is_err());
-        assert!(validate_config(&DesktopConfig {
+        assert!(validate_desktop_config(&DesktopConfig {
             session_id: "   ".into(),
             ..DesktopConfig::default()
         })
         .is_err());
-        assert!(validate_config(&DesktopConfig {
+        assert!(validate_desktop_config(&DesktopConfig {
             duck: Some(1.5),
             ..DesktopConfig::default()
         })
         .is_err());
-        assert!(validate_config(&DesktopConfig {
+        assert!(validate_desktop_config(&DesktopConfig {
             duck: Some(f32::NAN),
             ..DesktopConfig::default()
         })
         .is_err());
-        let bad_tok_err = validate_config(&DesktopConfig {
+        let bad_tok_err = validate_persisted_config(&PersistedConfig {
             auth_token: Some("bad\r\nsecret-token".into()),
-            ..DesktopConfig::default()
+            ..PersistedConfig::default()
         })
         .unwrap_err();
         assert!(!bad_tok_err.contains("secret-token"));
+        assert!(validate_persisted_config(&PersistedConfig {
+            auth_token: Some("tok-ok".into()),
+            paired_server_url: Some("not-a-url".into()),
+            ..PersistedConfig::default()
+        })
+        .is_err());
     }
 
     #[test]
@@ -533,8 +845,8 @@ mod tests {
         let cfg = DesktopConfig {
             server_url: "http://127.0.0.1:8765/".into(),
             session_id: "room-7".into(),
-            auth_token: Some("  tok-abc  ".into()),
-            has_auth_token: false,
+            has_auth_token: true,
+            paired_server_url: Some("http://127.0.0.1:8765".into()),
             sys: true,
             mic: true,
             sys_device: Some("monitor-1".into()),
@@ -545,7 +857,7 @@ mod tests {
             ptt_key: "F9".into(),
             duck: Some(0.2),
         };
-        let opts = cfg.to_capture_options().unwrap();
+        let opts = cfg.to_capture_options(Some("  tok-abc  ".into())).unwrap();
         assert_eq!(opts.server_url, "http://127.0.0.1:8765");
         assert_eq!(opts.session_id, "room-7");
         assert_eq!(opts.auth_token.as_deref(), Some("tok-abc"));
@@ -568,7 +880,7 @@ mod tests {
             ptt: false,
             ..DesktopConfig::default()
         };
-        assert!(all_off.to_capture_options().is_err());
+        assert!(all_off.to_capture_options(None).is_err());
     }
 
     #[test]
@@ -612,13 +924,16 @@ mod tests {
         let path = dir.join("nested").join("config.json");
 
         // Missing file falls back cleanly to defaults.
-        assert_eq!(load_config_from(&path).unwrap(), DesktopConfig::default());
+        assert_eq!(
+            load_persisted_config_from(&path).unwrap(),
+            PersistedConfig::default()
+        );
 
-        let first = DesktopConfig {
+        let first = PersistedConfig {
             server_url: "https://remote.example:8765/".into(),
             session_id: "s1".into(),
             auth_token: Some("tok-1".into()),
-            has_auth_token: false,
+            paired_server_url: Some("https://remote.example:8765/".into()),
             sys: true,
             mic: false,
             sys_device: Some("dev-sys".into()),
@@ -629,10 +944,13 @@ mod tests {
             ptt_key: "F10".into(),
             duck: Some(0.15),
         };
-        let saved = save_config_to(&path, &first).unwrap();
+        let saved = save_persisted_config_to(&path, &first).unwrap();
         assert_eq!(saved.server_url, "https://remote.example:8765");
-        assert!(saved.has_auth_token);
-        assert_eq!(load_config_from(&path).unwrap(), saved);
+        assert_eq!(
+            saved.paired_server_url.as_deref(),
+            Some("https://remote.example:8765")
+        );
+        assert_eq!(load_persisted_config_from(&path).unwrap(), saved);
 
         #[cfg(unix)]
         {
@@ -642,14 +960,16 @@ mod tests {
         }
 
         // Atomic overwrite works cleanly and leaves no temp files behind.
-        let second = DesktopConfig {
+        let second = PersistedConfig {
             session_id: "s2".into(),
             auth_token: None,
+            paired_server_url: None,
             ..saved
         };
-        let saved2 = save_config_to(&path, &second).unwrap();
-        assert!(!saved2.has_auth_token);
-        assert_eq!(load_config_from(&path).unwrap(), saved2);
+        let saved2 = save_persisted_config_to(&path, &second).unwrap();
+        assert_eq!(saved2.auth_token, None);
+        assert_eq!(saved2.paired_server_url, None);
+        assert_eq!(load_persisted_config_from(&path).unwrap(), saved2);
 
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -661,108 +981,104 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_for_webview_strips_secret_and_reflects_has_auth_token() {
-        let with_token = DesktopConfig {
+    fn to_webview_config_omits_auth_token_and_exposes_has_auth_token_and_paired_server_url() {
+        let with_token = PersistedConfig {
+            server_url: "https://other.example".into(),
             auth_token: Some("super-secret-bearer".into()),
-            has_auth_token: false,
-            ..DesktopConfig::default()
+            paired_server_url: Some("https://paired.example".into()),
+            ..PersistedConfig::default()
         };
-        let view = sanitize_for_webview(&with_token);
-        assert_eq!(view.auth_token, None);
+        let view = with_token.to_webview_config();
         assert!(view.has_auth_token);
-        let json = serde_json::to_string(&view).unwrap();
-        assert!(!json.contains("super-secret-bearer"));
-        assert!(json.contains("\"has_auth_token\":true"));
+        assert_eq!(
+            view.paired_server_url.as_deref(),
+            Some("https://paired.example")
+        );
+        let val = serde_json::to_value(&view).unwrap();
+        assert!(val.get("auth_token").is_none());
+        assert_eq!(val["has_auth_token"], true);
+        assert_eq!(val["paired_server_url"], "https://paired.example");
+        assert!(!val.to_string().contains("super-secret-bearer"));
 
-        let blank_token = DesktopConfig {
+        let blank_token = PersistedConfig {
             auth_token: Some("   ".into()),
-            has_auth_token: true,
-            ..DesktopConfig::default()
+            paired_server_url: Some("https://paired.example".into()),
+            ..PersistedConfig::default()
         };
-        let blank_view = sanitize_for_webview(&blank_token);
-        assert_eq!(blank_view.auth_token, None);
+        let blank_view = blank_token.to_webview_config();
         assert!(!blank_view.has_auth_token);
+        assert_eq!(blank_view.paired_server_url, None);
 
-        let no_token = DesktopConfig {
-            auth_token: None,
-            has_auth_token: true,
-            ..DesktopConfig::default()
-        };
-        let no_view = sanitize_for_webview(&no_token);
-        assert_eq!(no_view.auth_token, None);
+        let no_token = PersistedConfig::default();
+        let no_view = no_token.to_webview_config();
         assert!(!no_view.has_auth_token);
+        assert_eq!(no_view.paired_server_url, None);
     }
 
     #[test]
-    fn resolve_auth_token_prefers_explicit_and_falls_back_to_stored() {
-        assert_eq!(
-            resolve_auth_token(Some("  explicit-tok  ".into()), Some("stored-tok".into())),
-            Some("explicit-tok".into())
-        );
-        assert_eq!(
-            resolve_auth_token(None, Some("  stored-tok  ".into())),
-            Some("stored-tok".into())
-        );
-        assert_eq!(
-            resolve_auth_token(Some("   ".into()), Some("stored-tok".into())),
-            Some("stored-tok".into())
-        );
-        assert_eq!(resolve_auth_token(None, None), None);
-        assert_eq!(resolve_auth_token(Some(" ".into()), Some(" ".into())), None);
-    }
-
-    #[test]
-    fn save_preserving_auth_keeps_stored_token_and_clear_removes_it() {
-        let dir = unique_temp_dir("preserve-auth");
+    fn pair_save_preferences_and_clear_lifecycle_preserves_and_clears_origin_binding() {
+        let dir = unique_temp_dir("pair-save-clear");
         let path = dir.join("config.json");
 
-        // 1. Pair / save an initial token natively.
+        // 1. Pair binds auth_token + paired_server_url atomically on disk.
         let paired =
             save_paired_credentials_to(&path, "https://sidear.example/", "tok-initial").unwrap();
         assert_eq!(paired.server_url, "https://sidear.example");
-        assert_eq!(paired.auth_token.as_deref(), Some("tok-initial"));
-        assert!(paired.has_auth_token);
-
-        // 2. WebView saves updated device settings with auth_token: None -> token preserved!
-        let mut from_webview = sanitize_for_webview(&paired);
-        assert_eq!(from_webview.auth_token, None);
-        assert!(from_webview.has_auth_token);
-        from_webview.mic_device = Some("USB Mic".into());
-
-        let persisted = save_config_preserving_auth_to(&path, &from_webview).unwrap();
-        assert_eq!(persisted.auth_token.as_deref(), Some("tok-initial"));
-        assert!(persisted.has_auth_token);
-        assert_eq!(persisted.mic_device.as_deref(), Some("USB Mic"));
         assert_eq!(
-            load_config_from(&path).unwrap().auth_token.as_deref(),
+            paired.paired_server_url.as_deref(),
+            Some("https://sidear.example")
+        );
+        assert_eq!(paired.auth_token.as_deref(), Some("tok-initial"));
+        assert_eq!(
+            resolve_token_for_server("https://sidear.example:443", &paired).as_deref(),
             Some("tok-initial")
         );
 
-        // 3. Explicit non-empty token replaces the stored token.
-        let mut rotated = from_webview.clone();
-        rotated.auth_token = Some("  tok-rotated  ".into());
-        let persisted2 = save_config_preserving_auth_to(&path, &rotated).unwrap();
-        assert_eq!(persisted2.auth_token.as_deref(), Some("tok-rotated"));
-        assert!(persisted2.has_auth_token);
+        // 2. WebView saves updated server_url & device preferences (even attempting to spoof
+        // paired_server_url / has_auth_token) -> disk auth_token & paired_server_url stay untouched!
+        let mut from_webview = paired.to_webview_config();
+        from_webview.server_url = "https://other.example:8765".into();
+        from_webview.mic_device = Some("USB Mic".into());
+        from_webview.has_auth_token = false;
+        from_webview.paired_server_url = Some("https://other.example:8765".into());
 
-        // 4. Invalid explicit token fails without mutating the stored token on disk.
-        let mut bad = from_webview.clone();
-        bad.auth_token = Some("bad\r\nsecret".into());
-        let err = save_config_preserving_auth_to(&path, &bad).unwrap_err();
-        assert!(!err.contains("secret"));
+        let persisted = save_preferences_to(&path, &from_webview).unwrap();
+        assert_eq!(persisted.server_url, "https://other.example:8765");
+        assert_eq!(persisted.mic_device.as_deref(), Some("USB Mic"));
+        assert_eq!(persisted.auth_token.as_deref(), Some("tok-initial"));
         assert_eq!(
-            load_config_from(&path).unwrap().auth_token.as_deref(),
-            Some("tok-rotated")
+            persisted.paired_server_url.as_deref(),
+            Some("https://sidear.example")
         );
+        // Token must NOT resolve for the newly saved non-paired server, only for the paired one.
+        assert_eq!(
+            resolve_token_for_server("https://other.example:8765", &persisted),
+            None
+        );
+        assert_eq!(
+            resolve_token_for_server("https://sidear.example", &persisted).as_deref(),
+            Some("tok-initial")
+        );
+        let reloaded = load_persisted_config_from(&path).unwrap();
+        assert_eq!(reloaded, persisted);
 
-        // 5. clear_auth_token_at removes the stored token atomically while preserving preferences.
+        // 3. clear_auth_token_at removes BOTH auth_token and paired_server_url while keeping preferences.
         let cleared = clear_auth_token_at(&path).unwrap();
         assert_eq!(cleared.auth_token, None);
-        assert!(!cleared.has_auth_token);
+        assert_eq!(cleared.paired_server_url, None);
+        assert_eq!(cleared.server_url, "https://other.example:8765");
         assert_eq!(cleared.mic_device.as_deref(), Some("USB Mic"));
-        let reloaded = load_config_from(&path).unwrap();
-        assert_eq!(reloaded.auth_token, None);
-        assert!(!reloaded.has_auth_token);
+        let cleared_view = cleared.to_webview_config();
+        assert!(!cleared_view.has_auth_token);
+        assert_eq!(cleared_view.paired_server_url, None);
+
+        let reloaded2 = load_persisted_config_from(&path).unwrap();
+        assert_eq!(reloaded2.auth_token, None);
+        assert_eq!(reloaded2.paired_server_url, None);
+        assert_eq!(
+            resolve_token_for_server("https://sidear.example", &reloaded2),
+            None
+        );
 
         #[cfg(unix)]
         {
@@ -770,6 +1086,37 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_paired_server_url_loads_safely_and_fails_closed() {
+        let dir = unique_temp_dir("legacy");
+        let path = dir.join("config.json");
+        fs::write(
+            &path,
+            r#"{
+                "server_url": "http://127.0.0.1:8765",
+                "session_id": "default",
+                "auth_token": "legacy-tok",
+                "has_auth_token": true,
+                "sys": true,
+                "mic": true
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_persisted_config_from(&path).unwrap();
+        assert_eq!(loaded.auth_token.as_deref(), Some("legacy-tok"));
+        assert_eq!(loaded.paired_server_url, None);
+        assert_eq!(
+            resolve_token_for_server("http://127.0.0.1:8765", &loaded),
+            None
+        );
+        let view = loaded.to_webview_config();
+        assert!(view.has_auth_token);
+        assert_eq!(view.paired_server_url, None);
 
         let _ = fs::remove_dir_all(&dir);
     }
