@@ -1,5 +1,7 @@
 # Sidear — 根架构设计稿（单路径 · 插件化）
 
+桌面 App、手机网页与 Linux Docker 服务如何协作，见 [多端架构提案](client-server.md)。
+
 > **一句话定位**：**Sidear（耳朵的 Sidecar）** 是一个本地优先、可平滑切换远端的**实时音频-语义流内核**。
 > **核心铁律：内核零双路径、零伪继承。** 系统由三层清晰构成：**Core 流内核**（`AudioRingBuffer` + `MediaStore` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`）、**外部传输层**（`server.py` HTTP/SSE/WS 与 `mcp_bridge.py` Live MCP，基于 `SessionManager`），以及 **3 个纯插件基类**（`Source` / `Processor` / `Sink`）。
 > **v1 演进蓝图**：8 场景 × 7 正交积木、L0→L3 严格依赖序、不可妥协不变量（排己回环 + 单一播报权、`ambient`/`query` 边界、`MediaStore` 抢占、只读 Agent 沙箱）与已核实平台约束，见 [v1-foundation.md](v1-foundation.md)。
