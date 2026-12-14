@@ -1,0 +1,29 @@
+[package]
+name = "sidear-desktop"
+version = "0.3.1-rc.1"
+edition = "2021"
+description = "Thin Tauri v2 desktop host for Sidear (system tray, persistent settings, native sidear-io capture)"
+license = "MIT"
+
+[lib]
+name = "sidear_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sidear-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sidear-io = { path = "../../sidear-io" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
