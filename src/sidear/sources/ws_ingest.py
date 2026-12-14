@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+from weakref import WeakKeyDictionary
 
 from fastapi import WebSocket, WebSocketDisconnect
 
 from sidear.core.audio_buffer import SAMPLE_WIDTH
 from sidear.core.models import TrackRole
 from sidear.core.session import SessionContext
+
+_ACTIVE_WRITERS: WeakKeyDictionary[SessionContext, dict[str, object]] = WeakKeyDictionary()
 
 
 def _is_eos_control_frame(raw: str) -> bool:
@@ -40,6 +43,9 @@ async def ingest_ws_audio(
     """
     resolved_role = TrackRole(role)
     await websocket.accept()
+    token = object()
+    writers = _ACTIVE_WRITERS.setdefault(ctx, {})
+    writers[track] = token
     chunk_source = source or f"ws:{track}"
     eos_source = source or "ws-ingest"
     carry = b""
@@ -99,7 +105,13 @@ async def ingest_ws_audio(
         with contextlib.suppress(WebSocketDisconnect, RuntimeError):
             await websocket.close(code=1001, reason="Session closed")
     finally:
-        if bytes_since_eos > 0:
+        active_map = _ACTIVE_WRITERS.get(ctx)
+        is_active_writer = active_map is not None and active_map.get(track) is token
+        if is_active_writer and active_map is not None:
+            active_map.pop(track, None)
+            if not active_map:
+                _ACTIVE_WRITERS.pop(ctx, None)
+        if bytes_since_eos > 0 and is_active_writer:
             with contextlib.suppress(RuntimeError, ValueError):
                 await ctx.end_track(track, role=resolved_role, source=eos_source)
     return total_bytes

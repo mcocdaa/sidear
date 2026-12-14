@@ -201,28 +201,64 @@ class McpBridge:
             role: str | None = None,
             color: str | None = None,
             merge_into: str | None = None,
+            seg_id: str | None = None,
             session_id: str | None = None,
         ) -> dict[str, Any]:
-            """Update speaker metadata or merge/unmerge via ``speaker.updated``.
+            """Update speaker metadata, merge/unmerge, or reassign one segment.
 
-            Pass ``role=""`` to clear role and ``merge_into=""`` to unmerge; omit to keep unchanged.
+            Pass ``seg_id`` to reassign only that transcript segment to ``speaker_id``
+            (optionally combined with profile updates). Pass ``role=""`` to clear role
+            and ``merge_into=""`` to unmerge; omit to keep unchanged.
             """
             ctx = self._get_session(session_id)
-            event = await ctx.update_speaker(
-                speaker_id,
-                name=display_name,
-                role=role,
-                color=color,
-                merge_into=merge_into,
-                source="mcp",
+            cleaned_seg = seg_id.strip() if seg_id is not None else ""
+            if seg_id is not None and not cleaned_seg:
+                raise ValueError("seg_id must be non-empty")
+            has_profile_fields = any(
+                val is not None for val in (display_name, role, color, merge_into)
             )
-            profile = ctx.speakers.get(speaker_id, resolve_alias=True)
-            return {
+
+            segment_dict: dict[str, Any] | None = None
+            resolved_speaker_id = speaker_id
+            if cleaned_seg:
+                event = await ctx.reassign_segment_speaker(
+                    cleaned_seg,
+                    speaker_id,
+                    source="mcp",
+                )
+                resolved_speaker_id = str(event.payload.get("speaker_id", speaker_id))
+                seg = next((s for s in ctx.segments if s.seg_id == cleaned_seg), None)
+                segment_dict = seg.model_dump() if seg is not None else None
+                if has_profile_fields:
+                    event = await ctx.update_speaker(
+                        resolved_speaker_id,
+                        name=display_name,
+                        role=role,
+                        color=color,
+                        merge_into=merge_into,
+                        source="mcp",
+                    )
+            else:
+                event = await ctx.update_speaker(
+                    speaker_id,
+                    name=display_name,
+                    role=role,
+                    color=color,
+                    merge_into=merge_into,
+                    source="mcp",
+                )
+                resolved_speaker_id = str(event.payload.get("speaker_id", speaker_id))
+
+            profile = ctx.speakers.get(resolved_speaker_id, resolve_alias=True)
+            res: dict[str, Any] = {
                 "ok": True,
                 "session_id": ctx.session_id,
                 "seq": event.seq,
                 "speaker": profile.model_dump() if profile is not None else None,
             }
+            if cleaned_seg:
+                res["segment"] = segment_dict
+            return res
 
         @self.mcp.tool()
         async def session_emit_media(
