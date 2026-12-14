@@ -1,6 +1,10 @@
+import type { HostBridge } from './hostBridge.ts';
 import {
   LIVE_EVENT_TYPES,
   type MediaStopRequest,
+  type QualityMarker,
+  type QualitySnapshot,
+  type QualityTrackMetrics,
   type SessionSnapshot,
   type SidearEvent,
   type SidearStore,
@@ -20,8 +24,28 @@ export interface HealthResponse {
   version?: string;
 }
 
+export interface ServerCapabilitiesInfo {
+  pairing: boolean;
+  diagnostics: boolean;
+}
+
 export interface CreateSessionResult {
   session_id: string;
+}
+
+export interface CreateSessionOptions extends RequestTargetOverride {
+  diagnostics?: boolean;
+}
+
+export interface SessionInviteResult {
+  code: string;
+  expires_in: number;
+}
+
+export interface BrowserPairResult {
+  role: string;
+  session_id?: string | null;
+  device_id?: string | null;
 }
 
 export interface ClientRequestError extends Error {
@@ -33,12 +57,46 @@ export interface RequestTargetOverride {
   authToken?: string | null;
 }
 
+export interface PrepareSessionOptions {
+  mode: 'new' | 'existing';
+  sessionId?: string;
+  pendingNewSessionId?: string | null;
+  diagnostics?: boolean;
+  override?: RequestTargetOverride;
+  generateId?: () => string;
+}
+
+export interface PrepareSessionResult {
+  sessionId: string;
+  snapshot: SessionSnapshot;
+  created: boolean;
+}
+
+export interface PrepareSessionError extends ClientRequestError {
+  retrySessionId?: string | null;
+  conflictSnapshot?: SessionSnapshot | null;
+  conflictSessionId?: string | null;
+}
+
+interface RawHttpResult {
+  status: number;
+  ok: boolean;
+  body: unknown;
+  text: string;
+}
+
 const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
+const AUTH_REQUIRED_DETAIL = 'Pairing required — scan or enter a fresh invite link.';
+const FORBIDDEN_DETAIL = 'Access denied (read-only).';
 
 function normalizeAuthToken(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   return trimmed || null;
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function formatErrorDetail(raw: unknown): string | null {
@@ -52,6 +110,55 @@ function formatErrorDetail(raw: unknown): string | null {
     return parts.length ? parts.join('; ') : null;
   }
   return raw != null && typeof raw === 'object' ? JSON.stringify(raw) : raw == null ? null : String(raw);
+}
+
+function extractBodyReason(body: unknown, text: string): string | null {
+  if (body !== undefined) {
+    if (isObj(body)) {
+      return formatErrorDetail(body['detail']) ?? formatErrorDetail(body['message']);
+    }
+    return null;
+  }
+  const trimmed = text.trim();
+  if (trimmed && !trimmed.startsWith('<')) return trimmed.slice(0, 200);
+  return null;
+}
+
+export function generateSessionId(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return `call-${cryptoApi.randomUUID()}`;
+  }
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoApi.getRandomValues(bytes);
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return `call-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `call-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function extractHashPairCode(
+  locationLike?: { hash?: string; pathname?: string; search?: string } | null,
+  historyLike?: { replaceState?: (data: unknown, unused: string, url?: string | URL | null) => void } | null,
+): string | null {
+  const loc = locationLike === undefined ? globalThis.location : locationLike;
+  const hist = historyLike === undefined ? globalThis.history : historyLike;
+  const rawHash = typeof loc?.hash === 'string' ? loc.hash : '';
+  if (!rawHash || rawHash === '#') return null;
+
+  const fragment = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+  const params = new URLSearchParams(fragment);
+  const code = params.get('pair')?.trim() || '';
+  if (!code) return null;
+
+  const cleanUrl = `${loc?.pathname || '/'}${loc?.search || ''}`;
+  try {
+    hist?.replaceState?.(null, '', cleanUrl);
+  } catch {
+    /* Ignore opaque origin replaceState restrictions */
+  }
+  return code;
 }
 
 export function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
@@ -77,25 +184,163 @@ export function resolveSinkConfig(search = globalThis.location?.search ?? ''): S
   return { ...parseApiBase(params.get('api') ?? ''), sessionId: (params.get('session') ?? 'default').trim() || 'default' };
 }
 
+function normalizeQualityMarker(raw: unknown): QualityMarker | null {
+  if (!isObj(raw)) return null;
+  const markerId = typeof raw['marker_id'] === 'string' && raw['marker_id'].trim()
+    ? raw['marker_id'].trim()
+    : `marker_${Date.now()}`;
+  const reason = typeof raw['reason'] === 'string' && raw['reason'].trim() ? raw['reason'].trim() : 'manual';
+  const status = typeof raw['status'] === 'string' && raw['status'].trim() ? raw['status'].trim() : 'pending';
+  const segId = typeof raw['seg_id'] === 'string' && raw['seg_id'].trim() ? raw['seg_id'].trim() : null;
+  const error = typeof raw['error'] === 'string' && raw['error'].trim() ? raw['error'].trim() : null;
+  return { marker_id: markerId, reason, status, seg_id: segId, error };
+}
+
+function normalizeQualitySnapshot(raw: unknown): QualitySnapshot {
+  const obj = isObj(raw) ? raw : {};
+  const tracks: Record<string, QualityTrackMetrics> = {};
+  if (isObj(obj['tracks'])) {
+    for (const [name, entry] of Object.entries(obj['tracks'])) {
+      if (!isObj(entry)) continue;
+      const lastAudio = typeof entry['last_audio_age_sec'] === 'number' && Number.isFinite(entry['last_audio_age_sec'])
+        ? entry['last_audio_age_sec']
+        : null;
+      const lastFinal = typeof entry['last_final_age_sec'] === 'number' && Number.isFinite(entry['last_final_age_sec'])
+        ? entry['last_final_age_sec']
+        : null;
+      const failures = typeof entry['failures'] === 'number' && Number.isFinite(entry['failures'])
+        ? entry['failures']
+        : undefined;
+      tracks[name] = {
+        last_audio_age_sec: lastAudio,
+        last_final_age_sec: lastFinal,
+        finals: typeof entry['finals'] === 'number' && Number.isFinite(entry['finals']) ? entry['finals'] : 0,
+        speakers: typeof entry['speakers'] === 'number' && Number.isFinite(entry['speakers']) ? entry['speakers'] : 0,
+        unresolved: typeof entry['unresolved'] === 'number' && Number.isFinite(entry['unresolved']) ? entry['unresolved'] : 0,
+        ...(failures !== undefined ? { failures } : {}),
+        ...(typeof entry['stalled'] === 'boolean' ? { stalled: entry['stalled'] } : {}),
+      };
+    }
+  }
+  const markers: QualityMarker[] = [];
+  if (Array.isArray(obj['markers'])) {
+    for (const item of obj['markers']) {
+      const m = normalizeQualityMarker(item);
+      if (m) markers.push(m);
+    }
+  }
+  return {
+    diagnostics: obj['diagnostics'] === true,
+    tracks,
+    markers,
+  };
+}
+
+export async function prepareSessionForCapture(
+  client: SidearClient,
+  opts: PrepareSessionOptions,
+): Promise<PrepareSessionResult> {
+  let resolvedId: string;
+  let created = false;
+
+  if (opts.mode === 'new') {
+    const customId = opts.sessionId?.trim() || '';
+    const candidateId = customId || opts.pendingNewSessionId?.trim() || (opts.generateId ?? generateSessionId)();
+    try {
+      const res = await client.createSession(candidateId, {
+        ...(opts.override ?? {}),
+        diagnostics: Boolean(opts.diagnostics),
+      });
+      resolvedId = res.session_id || candidateId;
+      created = true;
+    } catch (err) {
+      const reqErr = err as ClientRequestError | undefined;
+      const status = reqErr?.status;
+      if (status === 409) {
+        const conflictSnap = await client.getSnapshot(candidateId, undefined, opts.override).catch(() => null);
+        const detail = conflictSnap
+          ? `status: ${conflictSnap.status ?? 'unknown'}, ASR: ${conflictSnap.asr_mode ?? 'unknown'}`
+          : 'HTTP 409';
+        const conflictErr = new Error(
+          `Session "${candidateId}" already exists (${detail}). Select it explicitly to join if running, or start with a new session ID.`,
+        ) as PrepareSessionError;
+        conflictErr.status = 409;
+        conflictErr.retrySessionId = null;
+        conflictErr.conflictSnapshot = conflictSnap;
+        conflictErr.conflictSessionId = candidateId;
+        throw conflictErr;
+      }
+      const isTransient = status === undefined || status >= 500 || status === 408;
+      const wrapped = (err instanceof Error ? err : new Error('Could not create session.')) as PrepareSessionError;
+      wrapped.retrySessionId = isTransient && !customId ? candidateId : null;
+      throw wrapped;
+    }
+  } else {
+    resolvedId = opts.sessionId?.trim() || '';
+    if (!resolvedId) {
+      throw new Error('Select an existing session or start a new session.');
+    }
+  }
+
+  const snapshot = await client.getSnapshot(resolvedId, undefined, opts.override);
+  if (snapshot.status !== undefined && snapshot.status !== 'running') {
+    const statusErr = new Error(
+      `Cannot start capture: session "${resolvedId}" is ${snapshot.status} (must be running). Start a new session instead.`,
+    ) as PrepareSessionError;
+    statusErr.retrySessionId = null;
+    throw statusErr;
+  }
+  if (typeof snapshot.asr_mode === 'string' && snapshot.asr_mode.trim().toLowerCase() === 'none') {
+    const asrErr = new Error(
+      'Cannot start capture: server has no ASR engine active (asr_mode=none). Configure an ASR backend on the server before capturing.',
+    ) as PrepareSessionError;
+    asrErr.retrySessionId = null;
+    throw asrErr;
+  }
+
+  return { sessionId: resolvedId, snapshot, created };
+}
+
 export class SidearClient {
   private config: SinkConfig;
   private readonly store: SidearStore;
+  private readonly bridge?: HostBridge;
   private ws?: WebSocket;
   private sse?: EventSource;
   private abort?: AbortController;
   private timer?: ReturnType<typeof setTimeout>;
+  private nativeUnlisten?: () => void;
+  private nativeSubscribed = false;
   private gen = 0;
   private attempt = 0;
 
-  constructor(config: SinkConfig, store: SidearStore) {
+  constructor(config: SinkConfig, store: SidearStore, bridge?: HostBridge) {
     const token = normalizeAuthToken(config.authToken);
     const base = config.apiError ? config : { ...config, ...parseApiBase(config.apiBase) };
     this.config = token ? { ...base, authToken: token } : base;
     this.store = store;
+    this.bridge = bridge;
+  }
+
+  private get isDesktop(): boolean {
+    return Boolean(this.bridge?.isDesktopHost);
   }
 
   getConfig(): Readonly<SinkConfig> {
     return { ...this.config };
+  }
+
+  private assertNotViewer(action: string): void {
+    if (this.store.isViewer) {
+      throw new Error(`Read-only viewer cannot ${action}.`);
+    }
+  }
+
+  private assertWritable(action: string): void {
+    this.assertNotViewer(action);
+    if (this.store.capabilities.readOnly) {
+      throw new Error(`Cannot ${action} in read-only mode.`);
+    }
   }
 
   private resolveTarget(override?: RequestTargetOverride): { apiBase: string; authToken: string | null; apiError?: string } {
@@ -118,8 +363,8 @@ export class SidearClient {
     return { ...(extra ?? {}), Authorization: `Bearer ${token}` };
   }
 
-  private apiRoot(path: string, apiBase = this.config.apiBase): string {
-    return `${apiBase}/api${path}`;
+  private sessionApiPath(path: string, sessionId = this.config.sessionId): string {
+    return `/api/sessions/${encodeURIComponent(sessionId)}${path}`;
   }
 
   private url(path: string, ws = false): string {
@@ -128,6 +373,58 @@ export class SidearClient {
     const wsOrigin = `${loc?.protocol === 'https:' ? 'wss:' : 'ws:'}//${loc?.host || 'localhost'}`;
     const wsRoot = /^https?:\/\//.test(api) ? api.replace(/^http/, 'ws') : `${wsOrigin}${api}`;
     return `${ws ? wsRoot : api}${ws ? '/ws' : '/api'}/sessions/${encodeURIComponent(this.config.sessionId)}${path}`;
+  }
+
+  private async requestRaw(
+    method: string,
+    apiPath: string,
+    opts?: { body?: unknown; signal?: AbortSignal; override?: RequestTargetOverride },
+  ): Promise<RawHttpResult> {
+    const target = this.resolveTarget(opts?.override);
+    if (target.apiError) throw new Error(target.apiError);
+
+    if (this.isDesktop && this.bridge) {
+      const res = await this.bridge.serverRequest({
+        serverUrl: target.apiBase,
+        authToken: target.authToken,
+        method,
+        path: apiPath,
+        ...(opts?.body !== undefined ? { body: opts.body } : {}),
+      });
+      return {
+        status: res.status,
+        ok: res.ok,
+        body: res.body,
+        text: typeof res.text === 'string' ? res.text : '',
+      };
+    }
+
+    const headers = this.buildHeaders(
+      target.authToken,
+      opts?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    );
+    const init: RequestInit = {
+      method,
+      cache: 'no-store',
+      credentials: 'same-origin',
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(headers ? { headers } : {}),
+      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    };
+    const res = await fetch(`${target.apiBase}${apiPath}`, init);
+    const text = await res.text();
+    let body: unknown = undefined;
+    if (text.trim()) {
+      try { body = JSON.parse(text); } catch { /* Non-JSON response */ }
+    }
+    return { status: res.status, ok: res.ok, body, text };
+  }
+
+  private toRequestError(res: RawHttpResult, action: string): ClientRequestError {
+    const reason = extractBodyReason(res.body, res.text) ?? `HTTP ${res.status}`;
+    const error = new Error(`Could not ${action} (${reason})`) as ClientRequestError;
+    error.status = res.status;
+    return error;
   }
 
   reconfigure(next: Partial<SinkConfig>): void {
@@ -176,119 +473,161 @@ export class SidearClient {
     this.abort?.abort();
     this.ws?.close();
     this.sse?.close();
-    this.timer = this.abort = this.ws = this.sse = undefined;
+    this.nativeUnlisten?.();
+    this.timer = this.abort = this.ws = this.sse = this.nativeUnlisten = undefined;
+    if (this.nativeSubscribed && this.bridge?.isDesktopHost) {
+      this.nativeSubscribed = false;
+      void this.bridge.unsubscribeSessionEvents().catch(() => undefined);
+    }
   }
 
   mediaUrl(mediaId: string): string {
+    this.assertNotViewer('access media');
     if (this.config.apiError) throw new Error(this.config.apiError);
     return this.url(`/media/${encodeURIComponent(mediaId)}`);
   }
 
   exportUrl(format: 'md' | 'json' = 'md'): string {
+    this.assertNotViewer('export session');
     if (this.config.apiError) throw new Error(this.config.apiError);
     return this.url(`/export?format=${encodeURIComponent(format)}`);
   }
 
   async fetchExportText(format: 'md' | 'json' = 'md'): Promise<string> {
-    const target = this.resolveTarget();
-    if (target.apiError) throw new Error(target.apiError);
-    const headers = this.buildHeaders(target.authToken);
-    const res = await fetch(this.exportUrl(format), headers ? { cache: 'no-store', headers } : { cache: 'no-store' });
-    if (!res.ok) throw await this.toRequestError(res, 'export session');
-    return res.text();
+    this.assertNotViewer('export session');
+    const res = await this.requestRaw('GET', this.sessionApiPath(`/export?format=${encodeURIComponent(format)}`));
+    if (!res.ok) throw this.toRequestError(res, 'export session');
+    return res.text;
   }
 
-  private async toRequestError(res: Response, action: string): Promise<ClientRequestError> {
-    const err = (await res.json().catch(() => null)) as { detail?: unknown; message?: unknown } | null;
-    const reason = formatErrorDetail(err?.detail) ?? formatErrorDetail(err?.message) ?? `HTTP ${res.status}`;
-    const error = new Error(`Could not ${action} (${reason})`) as ClientRequestError;
-    error.status = res.status;
-    return error;
-  }
-
-  private fetchSnapshot(signal: AbortSignal): Promise<Response> {
-    const headers = this.buildHeaders(normalizeAuthToken(this.config.authToken));
-    return fetch(this.url('/snapshot'), headers ? { signal, cache: 'no-store', headers } : { signal, cache: 'no-store' });
+  async getSnapshot(sessionId?: string, signal?: AbortSignal, override?: RequestTargetOverride): Promise<SessionSnapshot> {
+    const id = (sessionId ?? this.config.sessionId).trim();
+    if (!id) throw new Error('Session ID is required.');
+    const res = await this.requestRaw('GET', this.sessionApiPath('/snapshot', id), { signal, override });
+    if (!res.ok) throw this.toRequestError(res, 'read session snapshot');
+    if (!isObj(res.body)) throw new Error('Invalid session snapshot response.');
+    return res.body as unknown as SessionSnapshot;
   }
 
   async readAsrMode(signal: AbortSignal): Promise<string | undefined> {
-    const res = await this.fetchSnapshot(signal);
-    if (!res.ok) return undefined;
-    const snap = await res.json() as SessionSnapshot;
-    return typeof snap.asr_mode === 'string' ? snap.asr_mode : undefined;
+    const res = await this.requestRaw('GET', this.sessionApiPath('/snapshot'), { signal });
+    if (!res.ok || !isObj(res.body)) return undefined;
+    const mode = res.body['asr_mode'];
+    return typeof mode === 'string' ? mode : undefined;
   }
 
   async checkHealth(signal?: AbortSignal, override?: RequestTargetOverride): Promise<HealthResponse> {
-    const target = this.resolveTarget(override);
-    if (target.apiError) throw new Error(target.apiError);
-    const headers = this.buildHeaders(target.authToken);
-    const init: RequestInit = { cache: 'no-store', ...(signal ? { signal } : {}), ...(headers ? { headers } : {}) };
-    const res = await fetch(this.apiRoot('/health', target.apiBase), init);
-    if (!res.ok) throw await this.toRequestError(res, 'check server health');
-    return (await res.json()) as HealthResponse;
+    const res = await this.requestRaw('GET', '/api/health', { signal, override });
+    if (!res.ok) throw this.toRequestError(res, 'check server health');
+    return res.body as HealthResponse;
+  }
+
+  async checkCapabilities(signal?: AbortSignal, override?: RequestTargetOverride): Promise<ServerCapabilitiesInfo> {
+    const res = await this.requestRaw('GET', '/api/capabilities', { signal, override });
+    if (res.status === 404) return { pairing: false, diagnostics: false };
+    if (!res.ok) throw this.toRequestError(res, 'check server capabilities');
+    const obj = isObj(res.body) ? res.body : {};
+    return {
+      pairing: obj['pairing'] === true,
+      diagnostics: obj['diagnostics'] === true,
+    };
   }
 
   async listSessions(signal?: AbortSignal, override?: RequestTargetOverride): Promise<string[]> {
-    const target = this.resolveTarget(override);
-    if (target.apiError) throw new Error(target.apiError);
-    const headers = this.buildHeaders(target.authToken);
-    const init: RequestInit = { cache: 'no-store', ...(signal ? { signal } : {}), ...(headers ? { headers } : {}) };
-    const res = await fetch(this.apiRoot('/sessions', target.apiBase), init);
-    if (!res.ok) throw await this.toRequestError(res, 'list sessions');
-    const data = (await res.json()) as { sessions?: unknown };
-    return Array.isArray(data.sessions) ? data.sessions.filter((s): s is string => typeof s === 'string') : [];
+    this.assertNotViewer('list sessions');
+    const res = await this.requestRaw('GET', '/api/sessions', { signal, override });
+    if (!res.ok) throw this.toRequestError(res, 'list sessions');
+    const data = isObj(res.body) ? res.body : {};
+    return Array.isArray(data['sessions']) ? data['sessions'].filter((s): s is string => typeof s === 'string') : [];
   }
 
-  async createSession(sessionId?: string, override?: RequestTargetOverride): Promise<CreateSessionResult> {
-    const target = this.resolveTarget(override);
-    if (target.apiError) throw new Error(target.apiError);
+  async createSession(sessionId?: string, options?: CreateSessionOptions): Promise<CreateSessionResult> {
+    this.assertNotViewer('create session');
     const trimmed = sessionId?.trim();
-    const body = trimmed ? { session_id: trimmed } : {};
-    const headers = this.buildHeaders(target.authToken, { 'Content-Type': 'application/json' });
-    const res = await fetch(this.apiRoot('/sessions', target.apiBase), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) throw await this.toRequestError(res, 'create session');
-    return (await res.json()) as CreateSessionResult;
+    const body: { session_id?: string; diagnostics: boolean } = {
+      diagnostics: Boolean(options?.diagnostics),
+    };
+    if (trimmed) body.session_id = trimmed;
+    const res = await this.requestRaw('POST', '/api/sessions', { body, override: options });
+    if (!res.ok) throw this.toRequestError(res, 'create session');
+    return res.body as CreateSessionResult;
+  }
+
+  async finishSession(sessionId?: string, override?: RequestTargetOverride): Promise<SessionSnapshot> {
+    this.assertNotViewer('finish session');
+    const id = (sessionId ?? this.config.sessionId).trim();
+    if (!id) throw new Error('Session ID is required.');
+    const res = await this.requestRaw('POST', this.sessionApiPath('/finish', id), { override });
+    if (!res.ok) throw this.toRequestError(res, 'finish session');
+    if (!isObj(res.body)) throw new Error('Invalid finish session response.');
+    const snap = res.body as unknown as SessionSnapshot;
+    if (!override?.apiBase && id === this.config.sessionId) {
+      this.store.applySnapshot(snap);
+    }
+    return snap;
   }
 
   async deleteSession(sessionId?: string, override?: RequestTargetOverride): Promise<{ ok: boolean; session_id: string }> {
-    const target = this.resolveTarget(override);
-    if (target.apiError) throw new Error(target.apiError);
+    this.assertNotViewer('delete session');
     const id = (sessionId ?? this.config.sessionId).trim();
     if (!id) throw new Error('Session ID is required.');
-    const headers = this.buildHeaders(target.authToken);
-    const res = await fetch(
-      this.apiRoot(`/sessions/${encodeURIComponent(id)}`, target.apiBase),
-      headers ? { method: 'DELETE', headers } : { method: 'DELETE' },
-    );
-    if (!res.ok) throw await this.toRequestError(res, 'delete session');
-    return (await res.json()) as { ok: boolean; session_id: string };
+    const res = await this.requestRaw('DELETE', `/api/sessions/${encodeURIComponent(id)}`, { override });
+    if (!res.ok) throw this.toRequestError(res, 'delete session');
+    return res.body as { ok: boolean; session_id: string };
   }
 
-  private async postEndpoint(endpoint: string, body: unknown, action: string): Promise<void> {
-    if (this.config.apiError) throw new Error(this.config.apiError);
-    const headers = this.buildHeaders(normalizeAuthToken(this.config.authToken), { 'Content-Type': 'application/json' });
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
+  async fetchQuality(signal?: AbortSignal, override?: RequestTargetOverride): Promise<QualitySnapshot | null> {
+    this.assertNotViewer('read session quality');
+    const res = await this.requestRaw('GET', this.sessionApiPath('/quality'), { signal, override });
+    if (res.status === 404) return null;
+    if (!res.ok) throw this.toRequestError(res, 'read session quality');
+    return normalizeQualitySnapshot(res.body);
+  }
+
+  async createSessionInvite(sessionId?: string, override?: RequestTargetOverride): Promise<SessionInviteResult> {
+    this.assertNotViewer('create viewer invite');
+    const id = (sessionId ?? this.config.sessionId).trim();
+    if (!id) throw new Error('Session ID is required.');
+    const res = await this.requestRaw('POST', this.sessionApiPath('/invites', id), { override });
+    if (!res.ok) throw this.toRequestError(res, 'create viewer invite');
+    const obj = isObj(res.body) ? res.body : {};
+    const code = typeof obj['code'] === 'string' ? obj['code'].trim() : '';
+    if (!code) throw new Error('Server returned an empty invite code.');
+    const expiresIn = typeof obj['expires_in'] === 'number' && Number.isFinite(obj['expires_in'])
+      ? obj['expires_in']
+      : 120;
+    return { code, expires_in: expiresIn };
+  }
+
+  async pairBrowser(code: string, override?: RequestTargetOverride): Promise<BrowserPairResult> {
+    const trimmed = code.trim();
+    if (!trimmed) throw new Error('Pairing code is required.');
+    const res = await this.requestRaw('POST', '/api/pair', {
+      body: { code: trimmed },
+      override,
     });
-    if (!res.ok) throw await this.toRequestError(res, action);
+    if (!res.ok) throw this.toRequestError(res, 'pair browser');
+    const obj = isObj(res.body) ? res.body : {};
+    return {
+      role: typeof obj['role'] === 'string' ? obj['role'] : 'viewer',
+      session_id: typeof obj['session_id'] === 'string' ? obj['session_id'] : null,
+      device_id: typeof obj['device_id'] === 'string' ? obj['device_id'] : null,
+    };
   }
 
   private async postJson(path: string, body: unknown, action: string): Promise<void> {
-    await this.postEndpoint(this.url(path), body, action);
+    const res = await this.requestRaw('POST', this.sessionApiPath(path), { body });
+    if (!res.ok) throw this.toRequestError(res, action);
   }
 
   // Mutations return void intentionally: ordered WS/SSE delivers state updates so lastSeq never skips ahead.
   async updateSpeaker(speakerId: string, payload: SpeakerUpdateRequest): Promise<void> {
+    this.assertWritable('update speaker');
     await this.postJson(`/speakers/${encodeURIComponent(speakerId)}`, payload, 'update speaker');
   }
 
   async reassignSegmentSpeaker(segId: string, speakerId: string): Promise<void> {
+    this.assertWritable('reassign segment speaker');
     const trimmedSeg = segId.trim();
     const trimmedSpeaker = speakerId.trim();
     if (!trimmedSeg) throw new Error('Segment ID is required.');
@@ -300,25 +639,56 @@ export class SidearClient {
     );
   }
 
-  async flagSegmentAnomaly(segId: string, note?: string): Promise<void> {
+  async flagSegmentAnomaly(segId?: string, note?: string): Promise<QualityMarker> {
+    this.assertNotViewer('mark anomaly');
     if (this.config.apiError) throw new Error(this.config.apiError);
-    const trimmedSeg = segId.trim();
-    if (!trimmedSeg) throw new Error('Segment ID is required.');
+    if (segId !== undefined && !segId.trim()) {
+      throw new Error('Segment ID is required.');
+    }
     const caps = this.store.capabilities;
     if (!caps.diagnostics) {
       throw new Error('Diagnostics anomaly flagging is not supported by this server.');
     }
     const diagPath = caps.diagnosticsPath;
-    const endpoint = diagPath
-      ? (diagPath.startsWith('/api/') ? `${this.config.apiBase}${diagPath}` : this.url(diagPath))
-      : this.url('/diagnostics/mark');
+    const apiPath = diagPath
+      ? (diagPath.startsWith('/api/') ? diagPath : this.sessionApiPath(diagPath))
+      : this.sessionApiPath('/markers');
+    const body: { seg_id?: string; note?: string } = {};
+    if (segId !== undefined) body.seg_id = segId.trim();
     const trimmedNote = note?.trim();
-    const body: { seg_id: string; note?: string } = { seg_id: trimmedSeg };
     if (trimmedNote) body.note = trimmedNote;
-    await this.postEndpoint(endpoint, body, 'flag segment anomaly');
+
+    const res = await this.requestRaw('POST', apiPath, { body });
+    if (!res.ok) {
+      const detail = extractBodyReason(res.body, res.text);
+      let msg: string;
+      if (res.status === 409) {
+        msg = `Cannot mark issue: diagnostics is off, session ended, or no recent audio is available (${detail ?? 'HTTP 409'}).`;
+      } else if (res.status === 410) {
+        msg = `Audio expired from diagnostic buffer — mark issues within 15 seconds (${detail ?? 'HTTP 410'}).`;
+      } else if (res.status === 429) {
+        msg = `Diagnostic marker limit reached for this session (${detail ?? 'HTTP 429'}).`;
+      } else if (res.status === 404) {
+        msg = `Segment not found or not finalized yet (${detail ?? 'HTTP 404'}).`;
+      } else {
+        throw this.toRequestError(res, 'mark issue');
+      }
+      const err = new Error(msg) as ClientRequestError;
+      err.status = res.status;
+      throw err;
+    }
+
+    return normalizeQualityMarker(res.body) ?? {
+      marker_id: `marker_${Date.now()}`,
+      reason: 'manual',
+      status: 'pending',
+      seg_id: body.seg_id ?? null,
+      error: null,
+    };
   }
 
   async sendUserInput(text: string, opts?: Omit<UserInputRequest, 'text'>): Promise<void> {
+    this.assertWritable('send input');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Input text is required.');
     const body: UserInputRequest = { text: trimmed, modality: opts?.modality ?? 'text' };
@@ -328,6 +698,7 @@ export class SidearClient {
   }
 
   async stopMedia(opts?: MediaStopRequest): Promise<void> {
+    this.assertWritable('stop media');
     const body: { channel?: string; media_id?: string } = {};
     if (opts?.channel) body.channel = opts.channel;
     if (opts?.media_id) body.media_id = opts.media_id;
@@ -338,23 +709,93 @@ export class SidearClient {
     this.stop();
     const gen = this.gen;
     if (this.config.apiError) return this.store.setTransport('error', this.config.apiError);
+
+    if (this.isDesktop && this.bridge) {
+      await this.connectDesktop(gen);
+      return;
+    }
+
     this.store.setTransport(
       this.attempt === 0 ? 'connecting' : 'reconnecting',
       this.attempt === 0 ? 'Connecting…' : `Reconnecting (attempt ${this.attempt})…`,
     );
     this.abort = new AbortController();
     try {
-      const res = await this.fetchSnapshot(this.abort.signal);
+      const res = await this.requestRaw('GET', this.sessionApiPath('/snapshot'), { signal: this.abort.signal });
       if (gen !== this.gen) return;
+      if (res.status === 401) return this.store.setTransport('auth_required', AUTH_REQUIRED_DETAIL);
+      if (res.status === 403) return this.store.setTransport('forbidden', FORBIDDEN_DETAIL);
       if (res.status === 404) return this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (HTTP 404).`);
       if (!res.ok) throw new Error(`Snapshot HTTP ${res.status}`);
-      const snap = (await res.json()) as SessionSnapshot;
-      if (gen === this.gen) this.store.applySnapshot(snap);
+      if (!isObj(res.body)) throw new Error('Invalid snapshot response');
+      const snap = res.body as unknown as SessionSnapshot;
+      if (gen === this.gen) {
+        this.store.applySnapshot(snap);
+        if (snap.status === 'finished') {
+          this.attempt = 0;
+          this.store.setTransport('ws', 'Session finished');
+          return;
+        }
+      }
     } catch (err) {
       if (gen === this.gen) this.retry(err instanceof Error ? err.message : 'Unable to reach server');
       return;
     }
     if (gen === this.gen) this.openWs(gen);
+  }
+
+  private async connectDesktop(gen: number): Promise<void> {
+    const bridge = this.bridge;
+    if (!bridge) return;
+    if (!this.config.apiBase) {
+      this.store.setTransport('connecting', 'Waiting for desktop server configuration…');
+      return;
+    }
+    this.store.setTransport('connecting', 'Connecting…');
+    try {
+      const unlisten = await bridge.subscribeNativeSession({
+        onSnapshot: (snap) => {
+          if (gen !== this.gen) return;
+          this.store.applySnapshot(snap);
+        },
+        onEvent: (ev) => {
+          if (gen !== this.gen) return;
+          this.store.applyEvent(ev);
+        },
+        onTransport: (t) => {
+          if (gen !== this.gen) return;
+          const detail = t.detail
+            || (t.kind === 'auth_required'
+              ? AUTH_REQUIRED_DETAIL
+              : t.kind === 'forbidden'
+                ? FORBIDDEN_DETAIL
+                : '');
+          this.store.setTransport(t.kind, detail);
+        },
+      });
+      if (gen !== this.gen) {
+        unlisten();
+        return;
+      }
+      this.nativeUnlisten = unlisten;
+      this.nativeSubscribed = true;
+      await bridge.subscribeSessionEvents({
+        serverUrl: this.config.apiBase,
+        sessionId: this.config.sessionId,
+        authToken: normalizeAuthToken(this.config.authToken),
+      });
+      if (gen !== this.gen) {
+        this.nativeSubscribed = false;
+        void bridge.unsubscribeSessionEvents().catch(() => undefined);
+      }
+    } catch (err) {
+      if (gen === this.gen) {
+        this.nativeUnlisten?.();
+        this.nativeUnlisten = undefined;
+        this.nativeSubscribed = false;
+        this.store.setTransport('error', err instanceof Error ? err.message : 'Unable to subscribe to session events.');
+      }
+    }
   }
 
   private onFrame(gen: number, raw: unknown): void {
@@ -381,7 +822,9 @@ export class SidearClient {
     socket.onclose = (ev) => {
       if (gen !== this.gen) return;
       this.ws = undefined;
-      if (ev.code === 4404) this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (WS 4404).`);
+      if (ev.code === 4401) this.store.setTransport('auth_required', AUTH_REQUIRED_DETAIL);
+      else if (ev.code === 4403) this.store.setTransport('forbidden', FORBIDDEN_DETAIL);
+      else if (ev.code === 4404) this.store.setTransport('not_found', `Session "${this.config.sessionId}" not found (WS 4404).`);
       else if (!opened) this.openSse(gen);
       else this.retry('WebSocket closed');
     };

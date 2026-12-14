@@ -1,3 +1,5 @@
+import type { SessionSnapshot, SidearEvent, TransportKind, TransportState } from './store.ts';
+
 export type AudioDeviceKind = 'loopback' | 'mic';
 
 export interface AudioDevice {
@@ -32,6 +34,7 @@ export interface DesktopConfig {
   server_url: string;
   session_id: string;
   auth_token?: string | null;
+  has_auth_token?: boolean;
   sys: boolean;
   mic: boolean;
   sys_device?: string | null;
@@ -47,7 +50,48 @@ export interface ServerCheckResult {
   ok: boolean;
   version?: string | null;
   sessions: string[];
+  pairing?: boolean;
+  diagnostics?: boolean;
   error?: string | null;
+}
+
+export interface ServerHttpResponse {
+  status: number;
+  ok: boolean;
+  body?: unknown;
+  text: string;
+}
+
+export interface ServerRequestParams {
+  serverUrl: string;
+  authToken?: string | null;
+  method: string;
+  path: string;
+  body?: unknown;
+}
+
+export interface SubscribeSessionEventsParams {
+  serverUrl: string;
+  sessionId: string;
+  authToken?: string | null;
+}
+
+export interface PairDesktopParams {
+  serverUrl: string;
+  code: string;
+}
+
+export interface DesktopPairResult {
+  role: string;
+  session_id?: string | null;
+  device_id?: string | null;
+  paired: boolean;
+}
+
+export interface NativeSessionHandlers {
+  onSnapshot: (snap: SessionSnapshot) => void;
+  onEvent: (ev: SidearEvent) => void;
+  onTransport: (t: TransportState) => void;
 }
 
 export interface HostInfo {
@@ -86,6 +130,12 @@ export interface HostBridge {
   stopCapture(): Promise<TelemetrySnapshot>;
   getCaptureStatus(): Promise<TelemetrySnapshot>;
   subscribeTelemetry(listener: (snapshot: TelemetrySnapshot) => void): () => void;
+  serverRequest(req: ServerRequestParams): Promise<ServerHttpResponse>;
+  subscribeSessionEvents(req: SubscribeSessionEventsParams): Promise<void>;
+  unsubscribeSessionEvents(): Promise<void>;
+  pairDesktop(req: PairDesktopParams): Promise<DesktopPairResult>;
+  clearDesktopAuth(): Promise<void>;
+  subscribeNativeSession(handlers: NativeSessionHandlers): Promise<() => void>;
 }
 
 export interface LocalCaptureAlert {
@@ -203,6 +253,52 @@ export function isTauriRuntime(tauriObj?: TauriGlobal | null): boolean {
   return Boolean(target?.core?.invoke) && typeof target?.core?.invoke === 'function';
 }
 
+const VALID_TRANSPORT_KINDS = new Set<TransportKind>([
+  'connecting',
+  'ws',
+  'sse',
+  'reconnecting',
+  'error',
+  'not_found',
+  'auth_required',
+  'forbidden',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function unwrapSnapshotPayload(payload: unknown): SessionSnapshot | null {
+  if (!isRecord(payload)) return null;
+  if ('snapshot' in payload && isRecord(payload['snapshot']) && !('segments' in payload)) {
+    return payload['snapshot'] as unknown as SessionSnapshot;
+  }
+  return payload as unknown as SessionSnapshot;
+}
+
+function unwrapEventPayload(payload: unknown): SidearEvent | null {
+  if (!isRecord(payload)) return null;
+  if ('event' in payload && isRecord(payload['event']) && typeof payload['type'] !== 'string') {
+    const inner = payload['event'];
+    return typeof inner['type'] === 'string' ? (inner as unknown as SidearEvent) : null;
+  }
+  return typeof payload['type'] === 'string' ? (payload as unknown as SidearEvent) : null;
+}
+
+function unwrapTransportPayload(payload: unknown): TransportState | null {
+  if (!isRecord(payload)) return null;
+  const rawKind = typeof payload['kind'] === 'string'
+    ? payload['kind']
+    : typeof payload['status'] === 'string'
+      ? payload['status']
+      : '';
+  const kind: TransportKind = VALID_TRANSPORT_KINDS.has(rawKind as TransportKind)
+    ? (rawKind as TransportKind)
+    : 'error';
+  const detail = typeof payload['detail'] === 'string' ? payload['detail'] : '';
+  return { kind, detail };
+}
+
 export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
   const tauri = resolveTauriGlobal(tauriObj);
   const invoke = tauri?.core?.invoke;
@@ -213,11 +309,17 @@ export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
       listAudioDevices: async () => [],
       loadConfig: async () => ({ ...DEFAULT_DESKTOP_CONFIG }),
       saveConfig: async () => { throw new Error(DESKTOP_ONLY_ERROR); },
-      checkServer: async () => ({ ok: false, version: null, sessions: [], error: DESKTOP_ONLY_ERROR }),
+      checkServer: async () => ({ ok: false, version: null, sessions: [], pairing: false, diagnostics: false, error: DESKTOP_ONLY_ERROR }),
       startCapture: async () => { throw new Error(DESKTOP_ONLY_ERROR); },
       stopCapture: async () => createIdleTelemetry(),
       getCaptureStatus: async () => createIdleTelemetry(),
       subscribeTelemetry: () => () => undefined,
+      serverRequest: async () => { throw new Error(DESKTOP_ONLY_ERROR); },
+      subscribeSessionEvents: async () => { throw new Error(DESKTOP_ONLY_ERROR); },
+      unsubscribeSessionEvents: async () => undefined,
+      pairDesktop: async () => { throw new Error(DESKTOP_ONLY_ERROR); },
+      clearDesktopAuth: async () => undefined,
+      subscribeNativeSession: async () => () => undefined,
     };
   }
 
@@ -271,6 +373,71 @@ export function createHostBridge(tauriObj?: TauriGlobal | null): HostBridge {
           try { unlisten(); } catch { /* ignore cleanup errors */ }
         }
       };
+    },
+    serverRequest: (req: ServerRequestParams) => invoke<ServerHttpResponse>('server_request', {
+      serverUrl: req.serverUrl,
+      authToken: req.authToken?.trim() || null,
+      method: req.method,
+      path: req.path,
+      ...(req.body !== undefined ? { body: req.body } : {}),
+    }),
+    subscribeSessionEvents: (req: SubscribeSessionEventsParams) => invoke<void>('subscribe_session_events', {
+      serverUrl: req.serverUrl,
+      sessionId: req.sessionId,
+      authToken: req.authToken?.trim() || null,
+    }),
+    unsubscribeSessionEvents: () => invoke<void>('unsubscribe_session_events'),
+    pairDesktop: (req: PairDesktopParams) => invoke<DesktopPairResult>('pair_desktop', {
+      serverUrl: req.serverUrl,
+      code: req.code.trim(),
+    }),
+    clearDesktopAuth: () => invoke<void>('clear_desktop_auth'),
+    async subscribeNativeSession(handlers: NativeSessionHandlers): Promise<() => void> {
+      const listen = tauri?.event?.listen;
+      if (typeof listen !== 'function') return () => undefined;
+      let disposed = false;
+      const unlisteners: TauriUnlisten[] = [];
+
+      const cleanup = () => {
+        disposed = true;
+        for (const unlisten of unlisteners.splice(0)) {
+          try { unlisten(); } catch { /* ignore cleanup errors */ }
+        }
+      };
+
+      try {
+        const registered = await Promise.all([
+          Promise.resolve(listen<unknown>('sidear://session-snapshot', (ev) => {
+            if (disposed) return;
+            const snap = unwrapSnapshotPayload(ev?.payload);
+            if (snap) handlers.onSnapshot(snap);
+          })),
+          Promise.resolve(listen<unknown>('sidear://session-event', (ev) => {
+            if (disposed) return;
+            const parsed = unwrapEventPayload(ev?.payload);
+            if (parsed) handlers.onEvent(parsed);
+          })),
+          Promise.resolve(listen<unknown>('sidear://session-transport', (ev) => {
+            if (disposed) return;
+            const state = unwrapTransportPayload(ev?.payload);
+            if (state) handlers.onTransport(state);
+          })),
+        ]);
+        for (const unlisten of registered) {
+          if (typeof unlisten === 'function') {
+            if (disposed) {
+              try { unlisten(); } catch { /* ignore cleanup errors */ }
+            } else {
+              unlisteners.push(unlisten);
+            }
+          }
+        }
+      } catch (err) {
+        cleanup();
+        throw err;
+      }
+
+      return cleanup;
     },
   };
 }

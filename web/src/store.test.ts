@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
-import { SidearClient, resolveSinkConfig, type ClientRequestError } from './client.ts';
+import {
+  SidearClient,
+  extractHashPairCode,
+  generateSessionId,
+  prepareSessionForCapture,
+  resolveSinkConfig,
+  type ClientRequestError,
+  type PrepareSessionError,
+} from './client.ts';
 import {
   DEFAULT_DESKTOP_CONFIG,
   createHostBridge,
@@ -11,8 +19,10 @@ import {
   perceptualMeterLevel,
   type AudioDevice,
   type DesktopConfig,
+  type DesktopPairResult,
   type HostInfo,
   type ServerCheckResult,
+  type ServerHttpResponse,
   type TauriEvent,
   type TauriGlobal,
   type TelemetrySnapshot,
@@ -21,9 +31,11 @@ import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
+  extractQualityAlerts,
   isFaultAlertCard,
   parseServerCapabilities,
   sanitizeColor,
+  type QualitySnapshot,
   type SessionSnapshot,
   type SidearEvent,
 } from './store.ts';
@@ -1464,7 +1476,7 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
         states: { summary: { topic: 'Old' } },
         cards: [{ card_id: 'c1', plugin: 'notes', kind: 'info', title: 'Old card', body: 'hi', ts: Date.now() / 1000 }],
         capabilities: { diagnostics: true },
-        viewer_role: 'viewer',
+        permissions: { edit_speakers: false },
       };
       return new Response(JSON.stringify(snap), { status: 200 });
     }
@@ -1567,7 +1579,14 @@ test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never c
       capabilities: { diagnostics: true, diagnostics_path: '//evil.example/steal' },
       viewer_role: 'viewer',
     }),
-    { diagnostics: true, readOnly: true },
+    { diagnostics: false, readOnly: true },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true, diagnostics_path: '//evil.example/steal' },
+      viewer_role: 'host',
+    }),
+    { diagnostics: true, readOnly: false },
   );
   assert.deepEqual(
     parseServerCapabilities({
@@ -1601,7 +1620,7 @@ test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never c
   await assert.rejects(() => client.flagSegmentAnomaly('seg_1', 'overlap'), /not supported by this server/);
   assert.equal(calls.length, 0);
 
-  // Advertised diagnostics without custom path -> posts to session /diagnostics/mark
+  // Advertised diagnostics without custom path -> posts to session /markers
   store.applySnapshot({
     session_id: 'demo',
     last_seq: 1,
@@ -1616,7 +1635,7 @@ test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never c
   await client.flagSegmentAnomaly('  seg_1  ', '  speaker drift  ');
   assert.deepEqual(calls, [
     {
-      url: 'http://127.0.0.1:8765/api/sessions/demo/diagnostics/mark',
+      url: 'http://127.0.0.1:8765/api/sessions/demo/markers',
       method: 'POST',
       auth: 'Bearer diag-tok',
       body: { seg_id: 'seg_1', note: 'speaker drift' },
@@ -1632,9 +1651,9 @@ test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never c
     states: {},
     cards: [],
     capabilities: { diagnostics: true, diagnostics_path: '/api/diagnostics/flag' },
-    viewer_role: 'viewer',
+    viewer_role: 'host',
   });
-  assert.deepEqual(store.capabilities, { diagnostics: true, diagnosticsPath: '/api/diagnostics/flag', readOnly: true });
+  assert.deepEqual(store.capabilities, { diagnostics: true, diagnosticsPath: '/api/diagnostics/flag', readOnly: false });
   await client.flagSegmentAnomaly('seg_2');
   assert.deepEqual(calls[1], {
     url: 'http://127.0.0.1:8765/api/diagnostics/flag',
@@ -1644,4 +1663,559 @@ test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never c
   });
 
   await assert.rejects(() => client.flagSegmentAnomaly('   '), /Segment ID is required/);
+});
+
+test('extractHashPairCode parses #pair fragment, strips history immediately, and pairBrowser uses same-origin cookie', async (t) => {
+  const replaced: string[] = [];
+  const fakeHistory = {
+    replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => {
+      replaced.push(String(url ?? ''));
+    },
+  };
+
+  assert.equal(
+    extractHashPairCode({ hash: '#pair=invite_code_123', pathname: '/live', search: '?v=1' }, fakeHistory),
+    'invite_code_123',
+  );
+  assert.deepEqual(replaced, ['/live?v=1']);
+
+  assert.equal(
+    extractHashPairCode({ hash: '#foo=bar&pair=second_code_456&baz=1', pathname: '/', search: '' }, fakeHistory),
+    'second_code_456',
+  );
+  assert.deepEqual(replaced, ['/live?v=1', '/']);
+
+  // Non-pair or blank fragments return null without touching history
+  assert.equal(extractHashPairCode({ hash: '#other=1', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(extractHashPairCode({ hash: '#pair=%20%20', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(extractHashPairCode({ hash: '', pathname: '/', search: '' }, fakeHistory), null);
+  assert.equal(replaced.length, 2);
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { url: string; method?: string; credentials?: RequestCredentials; body?: unknown }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      url: String(input),
+      method: init?.method,
+      credentials: init?.credentials,
+      body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    });
+    return new Response(
+      JSON.stringify({ role: 'viewer', session_id: 'call-paired', device_id: 'dev_9', token: 'secret-never-exposed' }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const store = new SidearStore('default');
+  const client = new SidearClient({ apiBase: '', sessionId: 'default' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  const paired = await client.pairBrowser('  invite_code_123  ');
+  assert.deepEqual(paired, { role: 'viewer', session_id: 'call-paired', device_id: 'dev_9' });
+  assert.equal('token' in paired, false);
+  assert.deepEqual(calls, [
+    {
+      url: '/api/pair',
+      method: 'POST',
+      credentials: 'same-origin',
+      body: { code: 'invite_code_123' },
+    },
+  ]);
+});
+
+test('Desktop SidearClient routes HTTP via serverRequest and live stream via native events with zero browser sockets', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  });
+
+  // Traps: Desktop mode must NEVER touch browser fetch, WebSocket, or EventSource
+  globalThis.fetch = (() => { throw new Error('Browser fetch must not be called in desktop host mode'); }) as typeof fetch;
+  globalThis.WebSocket = class ForbiddenWs {
+    constructor() { throw new Error('Browser WebSocket must not be called in desktop host mode'); }
+  } as unknown as typeof WebSocket;
+  globalThis.EventSource = class ForbiddenEs {
+    constructor() { throw new Error('Browser EventSource must not be called in desktop host mode'); }
+  } as unknown as typeof EventSource;
+
+  const invoked: { cmd: string; args?: Record<string, unknown> }[] = [];
+  const listeners = new Map<string, (ev: TauriEvent<unknown>) => void>();
+  const unlistened: string[] = [];
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        invoked.push(args ? { cmd, args } : { cmd });
+        if (cmd === 'server_request') {
+          const path = String(args?.['path'] ?? '');
+          const method = String(args?.['method'] ?? 'GET');
+          if (path === '/api/capabilities') {
+            return { status: 200, ok: true, body: { pairing: true, diagnostics: true }, text: '{"pairing":true,"diagnostics":true}' } as ServerHttpResponse as T;
+          }
+          if (path === '/api/sessions/call-desk/invites' && method === 'POST') {
+            return { status: 200, ok: true, body: { code: 'mob_code_1', expires_in: 120 }, text: '{"code":"mob_code_1","expires_in":120}' } as ServerHttpResponse as T;
+          }
+          if (path === '/api/sessions/call-desk/export?format=md') {
+            return { status: 200, ok: true, body: undefined, text: '# Transcript\nHello' } as ServerHttpResponse as T;
+          }
+          return { status: 200, ok: true, body: { ok: true }, text: '{"ok":true}' } as ServerHttpResponse as T;
+        }
+        if (cmd === 'pair_desktop') {
+          return { role: 'desktop', session_id: null, device_id: 'desk-1', paired: true } as DesktopPairResult as T;
+        }
+        if (cmd === 'subscribe_session_events' || cmd === 'unsubscribe_session_events' || cmd === 'clear_desktop_auth') {
+          return undefined as T;
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    },
+    event: {
+      listen: async <T = unknown>(eventName: string, cb: (ev: TauriEvent<T>) => void) => {
+        listeners.set(eventName, cb as (ev: TauriEvent<unknown>) => void);
+        return () => {
+          unlistened.push(eventName);
+          listeners.delete(eventName);
+        };
+      },
+    },
+  };
+
+  const bridge = createHostBridge(mockTauri);
+  assert.equal(bridge.isDesktopHost, true);
+
+  const pairRes = await bridge.pairDesktop({ serverUrl: 'https://sidear.example', code: '  one-time-code  ' });
+  assert.deepEqual(pairRes, { role: 'desktop', session_id: null, device_id: 'desk-1', paired: true });
+  await bridge.clearDesktopAuth();
+
+  const store = new SidearStore('call-desk');
+  const client = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 'call-desk' }, store, bridge);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.deepEqual([...listeners.keys()].sort(), [
+    'sidear://session-event',
+    'sidear://session-snapshot',
+    'sidear://session-transport',
+  ]);
+
+  const subCall = invoked.find((c) => c.cmd === 'subscribe_session_events');
+  assert.deepEqual(subCall, {
+    cmd: 'subscribe_session_events',
+    args: { serverUrl: 'https://sidear.example', sessionId: 'call-desk', authToken: null },
+  });
+
+  // Deliver native snapshot, live event, and Rust RawEventMsg transport status
+  listeners.get('sidear://session-snapshot')?.({
+    payload: {
+      session_id: 'call-desk',
+      status: 'running',
+      asr_mode: 'deepseek-diarized',
+      last_seq: 4,
+      speakers: {},
+      segments: [{ seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Native start', t_start: 0, t_end: 1, is_final: true }],
+      states: {},
+      cards: [],
+    },
+  });
+  listeners.get('sidear://session-transport')?.({
+    payload: { status: 'ws', detail: 'Live via native WebSocket' },
+  });
+  listeners.get('sidear://session-event')?.({
+    payload: ev(5, 'transcript.final', { seg_id: 's2', track: 'sys', speaker_id: 'sys:spk_1', text: 'Native event', t_start: 1, t_end: 2 }),
+  });
+
+  assert.equal(store.sessionStatus, 'running');
+  assert.equal(store.asrMode, 'deepseek-diarized');
+  assert.equal(store.transport.kind, 'ws');
+  assert.equal(store.segments.length, 2);
+  assert.equal(store.segments[1]?.text, 'Native event');
+
+  // HTTP helpers route exclusively through server_request
+  assert.deepEqual(await client.checkCapabilities(), { pairing: true, diagnostics: true });
+  assert.deepEqual(await client.createSessionInvite(), { code: 'mob_code_1', expires_in: 120 });
+  assert.equal(await client.fetchExportText('md'), '# Transcript\nHello');
+
+  // Auth transport states propagate cleanly from native host
+  listeners.get('sidear://session-transport')?.({ payload: { kind: 'auth_required', detail: 'HTTP 401' } });
+  assert.equal(store.transport.kind, 'auth_required');
+
+  client.stop();
+  assert.deepEqual([...unlistened].sort(), [
+    'sidear://session-event',
+    'sidear://session-snapshot',
+    'sidear://session-transport',
+  ]);
+  assert.ok(invoked.some((c) => c.cmd === 'unsubscribe_session_events'));
+});
+
+test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, never auto-adopt 409, and pre-capture snapshot checks', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  assert.match(generateSessionId(), /^call-[0-9a-f-]+$/i);
+
+  const requests: { method: string; url: string; body?: unknown }[] = [];
+  let transientFailuresLeft = 1;
+  const snapshots = new Map<string, SessionSnapshot>([
+    ['call-conflict', { session_id: 'call-conflict', status: 'finished', asr_mode: 'deepseek-diarized', last_seq: 9, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-dead-asr', { session_id: 'call-dead-asr', status: 'running', asr_mode: 'none', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-finishing', { session_id: 'call-finishing', status: 'finishing', asr_mode: 'deepseek', last_seq: 3, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-ok-1', { session_id: 'call-ok-1', status: 'running', asr_mode: 'deepseek-diarized', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-diag-1', { session_id: 'call-diag-1', status: 'running', asr_mode: 'deepseek-diarized', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [], capabilities: { diagnostics: true, diagnostics_path: '/markers' } }],
+  ]);
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ method, url, body });
+
+    if (url.endsWith('/api/sessions') && method === 'POST') {
+      const sid = String((body as { session_id?: string }).session_id ?? '');
+      if (sid === 'call-conflict') {
+        return new Response(JSON.stringify({ detail: 'Session already exists' }), { status: 409 });
+      }
+      if (sid === 'call-ok-1' && transientFailuresLeft > 0) {
+        transientFailuresLeft -= 1;
+        return new Response(JSON.stringify({ detail: 'Temporary init failure' }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ session_id: sid }), { status: 201 });
+    }
+    const snapMatch = /\/api\/sessions\/([^/]+)\/snapshot$/.exec(url);
+    if (snapMatch) {
+      const sid = decodeURIComponent(snapMatch[1] ?? '');
+      const snap = snapshots.get(sid);
+      if (snap) return new Response(JSON.stringify(snap), { status: 200 });
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ detail: 'Unhandled' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('default');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'default' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // 1. Transient 503 returns retrySessionId so retry reuses the exact same generated UUID with diagnostics: false default
+  let retryId: string | null | undefined;
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-ok-1' }),
+    (err: unknown) => {
+      retryId = (err as PrepareSessionError).retrySessionId;
+      return err instanceof Error && /Temporary init failure/.test(err.message);
+    },
+  );
+  assert.equal(retryId, 'call-ok-1');
+
+  const okRes = await prepareSessionForCapture(client, {
+    mode: 'new',
+    pendingNewSessionId: retryId,
+    generateId: () => 'call-should-not-be-used',
+  });
+  assert.equal(okRes.sessionId, 'call-ok-1');
+  assert.equal(okRes.created, true);
+  assert.deepEqual(requests[0]?.body, { session_id: 'call-ok-1', diagnostics: false });
+  assert.deepEqual(requests[1]?.body, { session_id: 'call-ok-1', diagnostics: false });
+
+  // 2. Explicit diagnostics: true opt-in sends diagnostics: true
+  const diagRes = await prepareSessionForCapture(client, {
+    mode: 'new',
+    diagnostics: true,
+    generateId: () => 'call-diag-1',
+  });
+  assert.equal(diagRes.sessionId, 'call-diag-1');
+  const diagPost = requests.find((r) => r.method === 'POST' && (r.body as { session_id?: string })?.session_id === 'call-diag-1');
+  assert.deepEqual(diagPost?.body, { session_id: 'call-diag-1', diagnostics: true });
+
+  // 3. HTTP 409 NEVER auto-adopts; fetches snapshot and reports status + asr_mode
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-conflict' }),
+    (err: unknown) => {
+      const prep = err as PrepareSessionError;
+      assert.equal(prep.status, 409);
+      assert.equal(prep.retrySessionId, null);
+      assert.equal(prep.conflictSnapshot?.status, 'finished');
+      assert.match(prep.message, /already exists.*status: finished.*ASR: deepseek-diarized/);
+      return true;
+    },
+  );
+
+  // 4. Aborts capture when snapshot status is not 'running' (e.g. finishing / finished)
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { mode: 'existing', sessionId: 'call-finishing' }),
+    /is finishing \(must be running\)/,
+  );
+
+  // 5. Aborts capture when snapshot asr_mode is 'none'
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-dead-asr' }),
+    /no ASR engine active \(asr_mode=none\)/,
+  );
+});
+
+test('POST /api/sessions/{id}/finish applies final snapshot with status finished while keeping host exportable', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const calls: { method: string; url: string; credentials?: RequestCredentials }[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    calls.push({ method, url, credentials: init?.credentials });
+    if (url.endsWith('/api/sessions/call-9/finish') && method === 'POST') {
+      const finalSnap: SessionSnapshot = {
+        session_id: 'call-9',
+        status: 'finished',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 18,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Host', color: '#3b82f6' } },
+        segments: [
+          { seg_id: 'seg_last', track: 'mic', speaker_id: 'mic:spk_1', text: 'Final flushed sentence', t_start: 10, t_end: 12, is_final: true },
+        ],
+        states: {},
+        cards: [],
+        permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+        capabilities: { diagnostics: false },
+      };
+      return new Response(JSON.stringify(finalSnap), { status: 200 });
+    }
+    if (url.endsWith('/api/sessions/call-9/export?format=md')) {
+      return new Response('# call-9\nFinal flushed sentence', { status: 200 });
+    }
+    return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-9');
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-9' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  const finalSnap = await client.finishSession();
+  assert.equal(finalSnap.status, 'finished');
+  assert.equal(store.sessionStatus, 'finished');
+  assert.equal(store.lastSeq, 18);
+  assert.equal(store.segments[0]?.text, 'Final flushed sentence');
+  assert.equal(store.capabilities.readOnly, true);
+  assert.equal(store.isViewer, false);
+  // Host can still export a finished session, while live write mutations are blocked
+  assert.equal(store.canExport, true);
+  assert.equal(await client.fetchExportText('md'), '# call-9\nFinal flushed sentence');
+  await assert.rejects(() => client.sendUserInput('late question'), /read-only mode/);
+  assert.equal(calls[0]?.method, 'POST');
+  assert.equal(calls[0]?.url, 'http://127.0.0.1:8765/api/sessions/call-9/finish');
+  assert.equal(calls[0]?.credentials, 'same-origin');
+});
+
+test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stalled/failure alert extraction', async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+
+  const markerResponses: Array<{ status: number; body: unknown }> = [
+    { status: 202, body: { marker_id: 'm1', reason: 'manual', seg_id: null, status: 'pending' } },
+    { status: 202, body: { marker_id: 'm2', reason: 'manual', seg_id: 'sys_1', status: 'pending' } },
+    { status: 409, body: { detail: 'No recent audio available' } },
+    { status: 410, body: { detail: 'Requested window expired' } },
+    { status: 429, body: { detail: 'Maximum 20 clips reached' } },
+  ];
+  let qualityMode: 'ok' | '404' = 'ok';
+  const postedBodies: unknown[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/api/sessions/call-q/markers') && init?.method === 'POST') {
+      postedBodies.push(init.body ? JSON.parse(String(init.body)) : undefined);
+      const next = markerResponses.shift()!;
+      return new Response(JSON.stringify(next.body), { status: next.status });
+    }
+    if (url.endsWith('/api/sessions/call-q/quality')) {
+      if (qualityMode === '404') return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+      const snap: QualitySnapshot = {
+        diagnostics: true,
+        tracks: {
+          sys: { last_audio_age_sec: 0.2, last_final_age_sec: 34.5, finals: 10, speakers: 2, unresolved: 1, failures: 2, stalled: true },
+          mic: { last_audio_age_sec: 0.1, last_final_age_sec: 1.2, finals: 8, speakers: 1, unresolved: 0, failures: 0, stalled: false },
+        },
+        markers: [
+          { marker_id: 'm1', reason: 'manual', seg_id: null, status: 'saved' },
+          { marker_id: 'm2', reason: 'manual', seg_id: 'sys_1', status: 'failed', error: 'disk full' },
+        ],
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    return new Response(JSON.stringify({ detail: 'Unexpected' }), { status: 404 });
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-q');
+  store.applySnapshot({
+    session_id: 'call-q',
+    status: 'running',
+    asr_mode: 'deepseek-diarized',
+    last_seq: 1,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [],
+    capabilities: { diagnostics: true, diagnostics_path: '/markers' },
+  });
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-q' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // General marker ({}) and segment marker ({ seg_id }) handle 202 pending
+  const m1 = await client.flagSegmentAnomaly();
+  assert.equal(m1.marker_id, 'm1');
+  assert.equal(m1.status, 'pending');
+  assert.equal(m1.seg_id, null);
+
+  const m2 = await client.flagSegmentAnomaly('sys_1');
+  assert.equal(m2.marker_id, 'm2');
+  assert.equal(m2.seg_id, 'sys_1');
+  assert.deepEqual(postedBodies.slice(0, 2), [{}, { seg_id: 'sys_1' }]);
+
+  // 409 / 410 / 429 mapped to clear actionable errors preserving HTTP status
+  await assert.rejects(
+    () => client.flagSegmentAnomaly(),
+    (err: unknown) => (err as ClientRequestError).status === 409 && /No recent audio available/.test((err as Error).message),
+  );
+  await assert.rejects(
+    () => client.flagSegmentAnomaly('sys_1'),
+    (err: unknown) => (err as ClientRequestError).status === 410 && /Audio expired/.test((err as Error).message),
+  );
+  await assert.rejects(
+    () => client.flagSegmentAnomaly(),
+    (err: unknown) => (err as ClientRequestError).status === 429 && /limit reached/.test((err as Error).message),
+  );
+
+  // QualitySnapshot polling + stalled/failures alert extraction + legacy 404 handling
+  const quality = await client.fetchQuality();
+  assert.ok(quality);
+  store.setQuality(quality);
+  assert.equal(store.quality?.markers[0]?.status, 'saved');
+  assert.equal(store.quality?.markers[1]?.status, 'failed');
+
+  const alerts = extractQualityAlerts(store.quality);
+  assert.deepEqual(
+    alerts.map((a) => [a.id, a.kind, a.detail]),
+    [
+      ['quality-stalled-sys', 'error', 'Track sys stalled: speech detected >30s without captions'],
+      ['quality-failures-sys', 'warning', 'Track sys recorded 2 ASR failures.'],
+    ],
+  );
+
+  // Alert auto-clears once stalled recovers and failures reset
+  assert.deepEqual(
+    extractQualityAlerts({
+      diagnostics: true,
+      tracks: { sys: { last_audio_age_sec: 0.1, last_final_age_sec: 0.4, finals: 11, speakers: 2, unresolved: 1, failures: 0, stalled: false } },
+      markers: [],
+    }),
+    [],
+  );
+
+  qualityMode = '404';
+  assert.equal(await client.fetchQuality(), null);
+});
+
+test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /quality, /markers, and handles 401/403', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  let fetchCalls = 0;
+  let snapshotStatus = 200;
+  const wsInstances: Array<{ onclose?: (e: CloseEvent) => void }> = [];
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      wsInstances.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls += 1;
+    assert.equal(init?.credentials, 'same-origin');
+    const url = String(input);
+    if (url.endsWith('/api/sessions/call-mob/snapshot')) {
+      if (snapshotStatus !== 200) {
+        return new Response(JSON.stringify({ detail: 'Access denied' }), { status: snapshotStatus });
+      }
+      const snap: SessionSnapshot = {
+        session_id: 'call-mob',
+        status: 'running',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 3,
+        speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Alice', color: '#3b82f6' } },
+        segments: [{ seg_id: 's1', track: 'mic', speaker_id: 'mic:spk_1', text: 'Read-only caption', t_start: 0, t_end: 1, is_final: true }],
+        states: {},
+        cards: [],
+        inputs: [],
+        permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+        capabilities: { diagnostics: true, diagnostics_path: '/markers' },
+        viewer_role: 'viewer',
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+    throw new Error(`Viewer must never request ${url}`);
+  }) as typeof fetch;
+
+  const store = new SidearStore('call-mob');
+  const client = new SidearClient({ apiBase: '', sessionId: 'call-mob' }, store);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.equal(fetchCalls, 1);
+  assert.equal(store.isViewer, true);
+  assert.equal(store.capabilities.readOnly, true);
+  assert.equal(store.capabilities.diagnostics, false);
+  assert.equal(store.canExport, false);
+
+  // All blocked viewer endpoints must reject with ZERO network requests
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Bob' }), /Read-only viewer/);
+  await assert.rejects(() => client.reassignSegmentSpeaker('s1', 'mic:spk_2'), /Read-only viewer/);
+  await assert.rejects(() => client.sendUserInput('hello'), /Read-only viewer/);
+  await assert.rejects(() => client.stopMedia(), /Read-only viewer/);
+  await assert.rejects(() => client.flagSegmentAnomaly('s1'), /Read-only viewer/);
+  await assert.rejects(() => client.fetchExportText('md'), /Read-only viewer/);
+  await assert.rejects(() => client.fetchQuality(), /Read-only viewer/);
+  await assert.rejects(() => client.listSessions(), /Read-only viewer/);
+  await assert.rejects(() => client.createSession('x'), /Read-only viewer/);
+  await assert.rejects(() => client.finishSession(), /Read-only viewer/);
+  await assert.rejects(() => client.deleteSession(), /Read-only viewer/);
+  await assert.rejects(() => client.createSessionInvite(), /Read-only viewer/);
+  await assert.rejects(async () => client.exportUrl('md'), /Read-only viewer/);
+  await assert.rejects(async () => client.mediaUrl('m1'), /Read-only viewer/);
+  assert.equal(fetchCalls, 1);
+
+  // WS close 4403 -> forbidden without retrying
+  wsInstances[0]?.onclose?.({ code: 4403 } as CloseEvent);
+  assert.equal(store.transport.kind, 'forbidden');
+
+  // HTTP 401 -> auth_required without retrying
+  snapshotStatus = 401;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.transport.kind, 'auth_required');
+  assert.match(store.transport.detail, /Pairing required/);
+
+  // HTTP 403 -> forbidden without retrying
+  snapshotStatus = 403;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(store.transport.kind, 'forbidden');
+  assert.match(store.transport.detail, /Access denied/);
 });

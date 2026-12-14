@@ -141,8 +141,10 @@ export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }:
     return () => { mountedRef.current = false; };
   }, []);
 
-  const unavailable = store.transport.kind === 'not_found';
-  const readOnly = store.capabilities.readOnly;
+  const unavailable = store.transport.kind === 'not_found'
+    || store.transport.kind === 'auth_required'
+    || store.transport.kind === 'forbidden';
+  const readOnly = store.capabilities.readOnly || store.isViewer;
 
   async function submitQuestion() {
     const text = draft.trim();
@@ -257,7 +259,7 @@ export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }:
                   </span>
                   <span class="card-right">
                     <span class="muted tabular">{fmtClock(activeMedia.ts)}</span>
-                    <button type="button" class="chip-btn" onClick={() => onStopMedia(activeMedia.channel)}>Stop</button>
+                    {!readOnly && <button type="button" class="chip-btn" onClick={() => onStopMedia(activeMedia.channel)}>Stop</button>}
                   </span>
                 </div>
                 {activeReply && (
