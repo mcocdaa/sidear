@@ -1,0 +1,27 @@
+# Sidear App 首版接口
+
+桌面管理本机设备、采音和回声消除。Web 与桌面共用会话界面。服务管理会话、转写、分人、归档和诊断。只在用户确认本场允许保存问题音频后发送 `diagnostics: true`，默认关闭。
+
+## 开始和结束
+
+| 操作 | 请求 | 返回与客户端行为 |
+| --- | --- | --- |
+| 检查服务 | `GET /api/health` | `status` 和 `version`。使用 `GET /api/capabilities` 读取布尔值 `pairing` 和 `diagnostics`。 |
+| 新建一场 | `POST /api/sessions`，示例 `{"session_id":"call-7ce4852d","diagnostics":false}` | 201 返回 `{"session_id":"call-7ce4852d"}`。每次开始生成一个新 UUID，重试复用同一 ID。409 时核对快照，禁止自动接管其他会话。 |
+| 读快照 | `GET /api/sessions/{id}/snapshot` | 现有字段加 `asr_mode` 和 `status`（`running`、`finishing`、`finished`）。只在 running 且转写模式符合预期时采音。 |
+| 接收字幕 | `WS /ws/sessions/{id}/events?since_seq={last_seq}` | 保留原事件。重连先重新取快照，按 `seg_id` 更新，按 `(t_session, seq)` 排序。 |
+| 上传两轨 | `WS /ws/sessions/{id}/audio/{track}?sample_rate=48000` | `mic`、`sys` 各一个连接，二进制单声道 PCM16LE，采样率必须与实际上传一致。私有提问用另一轨并传 `role=query`。 |
+| 质量状态 | `GET /api/sessions/{id}/quality` | `{"diagnostics":false,"tracks":{},"markers":[]}`。可每 2 秒读取。各轨含 `last_audio_age_sec`、`last_final_age_sec`、`finals`、`speakers`、`unresolved`。无数据的时间为 null。 |
+| 标记异常 | `POST /api/sessions/{id}/markers`，传 `{}` 或 `{"seg_id":"sys_1"}` | 202 返回 `marker_id`、`reason`、`status`。轮询 quality 观察 pending → saved / failed。409 表示未开启、会话已结束或无可用音频，410 表示音频过期，429 表示超限。 |
+| 结束 | 两轨各发送文本 `{"type":"eos"}` 并等连接关闭，再 `POST /api/sessions/{id}/finish` | 可重试。等服务器处理最后一句，返回最终快照。事件流断开后读取一次快照确认结束。 |
+| 释放 | `DELETE /api/sessions/{id}` | 确认无需再看或导出后释放内存，已落盘的归档保留。 |
+
+## 配对
+
+本机未配置配对时仍可直接使用。启用配对后，桌面原生进程在 HTTP 和 WebSocket 握手中携带 `Authorization: Bearer <token>`。不要将凭据写入 URL、前端日志或永久网页存储。
+
+1. 管理端通过 `POST /api/invites` 生成桌面配对码。已授权桌面通过 `POST /api/sessions/{id}/invites` 生成只读手机配对码。返回 `code`、`expires_in`，两分钟内一次有效。
+2. 手机链接把码放在 URL 片段 `#pair=...`，页面读取后立即清除片段。同源 `POST /api/pair` 传 `{"code":"..."}`，返回 `role`、`session_id`、`token`、`device_id`。桌面将 token 放系统凭据库。手机使用服务设的 HttpOnly Cookie。
+3. 手机只读本场的 snapshot、transcript 和 events。不得请求列表、音频、提问、卡片、导出或写接口。401 重新配对，403 提示无权访问。管理端用 `DELETE /api/devices/{device_id}` 撤销授权。
+
+远程部署通过 HTTPS / WSS 同源反向代理。第一版配对状态保存在服务内存，重启需重新配对。服务端不会把诊断音频传给手机。
