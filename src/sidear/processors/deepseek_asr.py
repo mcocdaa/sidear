@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_ASR_PATH = "/v1/tools/asr"
 MAX_API_DURATION_MS = 115_000  # API limit is 120s (3.68 MiB PCM < 8 MiB limit).
-RETRYABLE_STATUS_CODES = frozenset({429, 503, 504})
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 SpeakerResolver = Callable[[bytes, str], str]
 TurnSplitter = Callable[[bytes, str, int], list[tuple[int, int, str]]]
@@ -88,9 +88,12 @@ class DeepSeekASRProcessor(Processor):
     overlap_ms: int = 250
     delta_interval_ms: int = 2_000
     max_concurrency: int = 4
+    max_pending: int = 32
     max_retries: int = 3
     retry_base_delay_sec: float = 0.5
     timeout_sec: float = 15.0
+    request_budget_sec: float = 20.0
+    split_timeout_sec: float = 10.0
 
     def __init__(
         self,
@@ -169,6 +172,9 @@ class DeepSeekASRProcessor(Processor):
         track = str(event.payload.get("track", ""))
         if not track:
             return
+        # Keep queued audio as ring-buffer references instead of unbounded PCM copies.
+        if len(self._tasks) >= self.max_pending:
+            await asyncio.wait(self._tasks, return_when=asyncio.FIRST_COMPLETED)
         role = self._resolve_role(ctx, track, event)
         if event.type == EventType.AUDIO_EOS:
             if (state := self._tracks.get(track)) is not None:
@@ -437,13 +443,19 @@ class DeepSeekASRProcessor(Processor):
         t_session: float | None,
         wait_for: asyncio.Task[None] | None,
     ) -> None:
-        # Update session speaker profiles in capture order, independently of HTTP latency.
-        async with self._split_lock:
-            try:
-                turns = await asyncio.to_thread(split, pcm, track, sample_rate)
-            except Exception:
-                logger.exception("Local speaker segmentation failed on %s", track)
-                turns = [(0, len(pcm) // SAMPLE_WIDTH, "spk_unknown")]
+        try:
+            async with asyncio.timeout(self.split_timeout_sec):
+                # A timed-out native call keeps running. Only its completion can safely
+                # hand the shared model and speaker profiles to the next utterance.
+                await self._split_lock.acquire()
+                job = asyncio.create_task(asyncio.to_thread(split, pcm, track, sample_rate))
+                job.add_done_callback(self._split_done)
+                turns = await asyncio.shield(job)
+        except Exception:
+            logger.exception(
+                "Local speaker segmentation failed on %s; transcribing unlabeled", track
+            )
+            turns = [(0, len(pcm) // SAMPLE_WIDTH, "spk_unknown")]
         async with asyncio.TaskGroup() as group:
             requests = [
                 group.create_task(
@@ -475,9 +487,27 @@ class DeepSeekASRProcessor(Processor):
                 )
                 emitted += 1
 
+    def _split_done(self, job: asyncio.Task[list[tuple[int, int, str]]]) -> None:
+        self._split_lock.release()
+        if not job.cancelled():
+            job.exception()  # Retrieve late failures even if the caller already timed out.
+
     async def _transcribe_pcm(
         self, pcm: bytes, track: str, *, sample_rate: int = SAMPLE_RATE
     ) -> str:
+        # Bound queueing, all HTTP phases and backoff together. Subsequent finals
+        # are published in order, so a single stuck request would stall the track.
+        try:
+            async with asyncio.timeout(self.request_budget_sec):
+                return await self._request_transcript(pcm, track, sample_rate)
+        except TimeoutError:
+            self.error_count += 1
+            logger.warning(
+                "DeepSeek ASR deadline exceeded on %s (%gs)", track, self.request_budget_sec
+            )
+            return ""
+
+    async def _request_transcript(self, pcm: bytes, track: str, sample_rate: int) -> str:
         raw_key = self._api_key if self._api_key is not None else os.environ.get("DEEPSEEK_API_KEY")
         api_key = (raw_key or "").strip()
         if not api_key:
@@ -511,11 +541,14 @@ class DeepSeekASRProcessor(Processor):
 
             if resp.status_code == 200:
                 try:
-                    return str(resp.json().get("text", "")).strip()
+                    payload = resp.json()
                 except ValueError:
-                    self.error_count += 1
-                    logger.warning("DeepSeek ASR returned non-JSON 200 response")
-                    return ""
+                    payload = None
+                if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                    return payload["text"].strip()
+                self.error_count += 1
+                logger.warning("DeepSeek ASR returned invalid transcript data on %s", track)
+                return ""
 
             self.error_count += 1
             trace_id = resp.headers.get("x-ds-trace-id", "-")
