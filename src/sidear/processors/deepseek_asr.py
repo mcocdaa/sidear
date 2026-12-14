@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_ASR_PATH = "/v1/tools/asr"
 MAX_API_DURATION_MS = 115_000  # API limit is 120s (3.68 MiB PCM < 8 MiB limit).
-RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 SpeakerResolver = Callable[[bytes, str], str]
 TurnSplitter = Callable[[bytes, str, int], list[tuple[int, int, str]]]
@@ -553,7 +552,9 @@ class DeepSeekASRProcessor(Processor):
             self.error_count += 1
             trace_id = resp.headers.get("x-ds-trace-id", "-")
             err_msg = self._extract_error_message(resp)
-            if resp.status_code in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
+            # Include gateway-specific 5xx responses such as origin timeout (522).
+            retryable = resp.is_server_error or resp.status_code in (408, 429)
+            if retryable and attempt + 1 < attempts:
                 logger.warning(
                     "DeepSeek ASR HTTP %d (trace=%s, attempt=%d/%d): %s",
                     resp.status_code,

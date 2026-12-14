@@ -60,11 +60,12 @@ async def test_split_uploads_both_tracks_and_preserves_ptt_privacy() -> None:
     assert [item.text for item in ctx.inputs] == ["完整提问"]
 
 
-async def test_gateway_errors_retry_without_losing_a_turn():
+@pytest.mark.parametrize("status", [408, 500, 502, 522])
+async def test_gateway_errors_retry_without_losing_a_turn(status):
     responses = iter(
         [
-            httpx.Response(500),
-            httpx.Response(502),
+            httpx.Response(status),
+            httpx.Response(status),
             httpx.Response(200, json={"text": "听得见"}),
         ]
     )
