@@ -1,5 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
-import { parseApiBase, type ClientRequestError, type SidearClient } from './client.ts';
+import {
+  parseApiBase,
+  prepareSessionForCapture,
+  type PrepareSessionError,
+  type ServerCapabilitiesInfo,
+  type SidearClient,
+} from './client.ts';
 import {
   DEFAULT_DESKTOP_CONFIG,
   createIdleTelemetry,
@@ -13,7 +19,19 @@ import {
   type TrackState,
   type TrackTelemetry,
 } from './hostBridge.ts';
-import { IconCheck, IconClose, IconPlay, IconRefresh, IconSliders, IconStop } from './icons.tsx';
+import {
+  IconCheck,
+  IconClose,
+  IconCopy,
+  IconKey,
+  IconPlay,
+  IconRefresh,
+  IconShare,
+  IconSliders,
+  IconStop,
+  IconTrash,
+} from './icons.tsx';
+import type { SidearStore } from './store.ts';
 
 const NEW_SESSION_VALUE = '__new__';
 
@@ -24,12 +42,20 @@ const TRACK_STATE_LABELS: Record<TrackState, string> = {
   failed: 'Failed',
 };
 
-type BusyAction = 'start' | 'stop' | 'save' | 'test' | 'devices';
+type BusyAction = 'start' | 'stop' | 'finish' | 'release' | 'save' | 'test' | 'devices' | 'pair' | 'clear_auth' | 'invite';
+
+interface ActiveInvite {
+  url: string;
+  sessionId: string;
+  expiresAt: number;
+}
 
 interface DesktopControlsProps {
   bridge: HostBridge;
   client: SidearClient;
+  store: SidearStore;
   telemetry: TelemetrySnapshot | null;
+  openTrigger?: number;
   onTelemetry: (snapshot: TelemetrySnapshot) => void;
   onDialogOpenChange: (open: boolean) => void;
 }
@@ -49,6 +75,7 @@ function normalizeConfigForCompare(cfg: DesktopConfig): DesktopConfig {
     server_url: cfg.server_url.trim().replace(/\/+$/, ''),
     session_id: cfg.session_id.trim() || 'default',
     auth_token: cfg.auth_token?.trim() || null,
+    ...(cfg.has_auth_token !== undefined ? { has_auth_token: Boolean(cfg.has_auth_token) } : {}),
     sys: Boolean(cfg.sys),
     mic: Boolean(cfg.mic),
     sys_device: cfg.sys_device?.trim() || null,
@@ -80,6 +107,13 @@ function configsEqual(a: DesktopConfig, b: DesktopConfig): boolean {
 
 function meterPercent(track: TrackTelemetry): number {
   return Math.round(perceptualMeterLevel(track.rms) * 100);
+}
+
+function formatCountdown(remainingSec: number): string {
+  const clamped = Math.max(0, Math.ceil(remainingSec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
 }
 
 function trackDotClass(track: TrackTelemetry, running: boolean): string {
@@ -152,7 +186,9 @@ function DetailedTrackRow({ label, track, running }: { label: string; track: Tra
 export function DesktopControls({
   bridge,
   client,
+  store,
   telemetry,
+  openTrigger = 0,
   onTelemetry,
   onDialogOpenChange,
 }: DesktopControlsProps) {
@@ -160,7 +196,9 @@ export function DesktopControls({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
+  const pendingNewSessionIdRef = useRef<string | null>(null);
   const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [savedConfig, setSavedConfig] = useState<DesktopConfig>(() => ({ ...DEFAULT_DESKTOP_CONFIG }));
@@ -168,8 +206,16 @@ export function DesktopControls({
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [sessions, setSessions] = useState<string[]>([]);
-  const [sessionMode, setSessionMode] = useState<'existing' | 'new'>('existing');
+  const [serverCaps, setServerCaps] = useState<ServerCapabilitiesInfo>({ pairing: false, diagnostics: false });
+  const [sessionMode, setSessionMode] = useState<'existing' | 'new'>('new');
   const [newSessionId, setNewSessionId] = useState('');
+  const [diagnosticsOptIn, setDiagnosticsOptIn] = useState(false);
+  const [pairCode, setPairCode] = useState('');
+  const [pairStatus, setPairStatus] = useState<string | null>(null);
+  const [activeInvite, setActiveInvite] = useState<ActiveInvite | null>(null);
+  const [inviteNow, setInviteNow] = useState(() => Date.now());
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [pendingFinishSessionId, setPendingFinishSessionId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<BusyAction | null>(null);
   const [checkResult, setCheckResult] = useState<ServerCheckResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -181,7 +227,17 @@ export function DesktopControls({
   const aecEligible = draft.sys && draft.mic;
   const captureUnsupported = hostInfo !== null && !hostInfo.supports_capture;
   const isDirty = !configsEqual(draft, savedConfig);
-  const canSave = !running && !busy && sessionMode === 'existing' && isDirty;
+  const canSave = !running && !busy && isDirty;
+  const needsFinishRetry = !running && (pendingFinishSessionId !== null || store.sessionStatus === 'finishing');
+  const canRelease = !running && store.sessionStatus === 'finished' && !store.isViewer;
+  const canShareInvite = serverCaps.pairing
+    && !store.isViewer
+    && store.transport.kind !== 'auth_required'
+    && store.transport.kind !== 'not_found'
+    && store.sessionStatus !== 'finished'
+    && (running || store.sessionStatus === 'running');
+  const hasStoredAuth = Boolean(savedConfig.has_auth_token || draft.auth_token);
+  const showPairingSection = serverCaps.pairing || store.transport.kind === 'auth_required' || hasStoredAuth;
 
   const openDialog = () => {
     setDialogOpen(true);
@@ -197,6 +253,45 @@ export function DesktopControls({
     setDialogOpen(false);
     onDialogOpenChange(false);
   };
+
+  async function resolveCapabilities(serverUrl: string, authToken: string | null | undefined, check: ServerCheckResult) {
+    if (check.pairing !== undefined || check.diagnostics !== undefined) {
+      if (mountedRef.current) {
+        setServerCaps({
+          pairing: Boolean(check.pairing),
+          diagnostics: Boolean(check.diagnostics),
+        });
+      }
+      return;
+    }
+    try {
+      const caps = await client.checkCapabilities(undefined, { apiBase: serverUrl, authToken: authToken ?? null });
+      if (mountedRef.current) setServerCaps(caps);
+    } catch {
+      if (mountedRef.current) setServerCaps({ pairing: false, diagnostics: false });
+    }
+  }
+
+  useEffect(() => {
+    if (openTrigger > 0 && bridge.isDesktopHost) {
+      openDialog();
+    }
+  }, [openTrigger, bridge]);
+
+  useEffect(() => {
+    if (!activeInvite) return;
+    setInviteNow(Date.now());
+    const id = setInterval(() => {
+      if (mountedRef.current) setInviteNow(Date.now());
+    }, 1000);
+    return () => clearInterval(id);
+  }, [activeInvite]);
+
+  useEffect(() => {
+    if (activeInvite && (activeInvite.sessionId !== store.sessionId || store.sessionStatus === 'finished')) {
+      setActiveInvite(null);
+    }
+  }, [activeInvite, store.sessionId, store.sessionStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -238,6 +333,8 @@ export function DesktopControls({
       };
       setSavedConfig(mergedCfg);
       setDraft(mergedCfg);
+      setSessionMode(loadedStatus?.running ? 'existing' : 'new');
+      setDiagnosticsOptIn(false);
 
       const initialClientCfg = client.getConfig();
       const targetApi = initialClientCfg.apiBase || mergedCfg.server_url;
@@ -251,10 +348,11 @@ export function DesktopControls({
       const norm = normalizeServerUrl(targetApi);
       if (norm.url) {
         void bridge.checkServer(norm.url, mergedCfg.auth_token).then(
-          (res) => {
+          async (res) => {
             if (!mountedRef.current) return;
             setCheckResult(res);
             if (res.ok) setSessions(res.sessions);
+            await resolveCapabilities(norm.url, mergedCfg.auth_token, res);
           },
           () => { /* Non-fatal background check */ },
         );
@@ -264,6 +362,7 @@ export function DesktopControls({
     return () => {
       mountedRef.current = false;
       clearTimeout(saveFeedbackTimerRef.current);
+      clearTimeout(copyFeedbackTimerRef.current);
       unsubTelemetry();
     };
   }, [bridge, client, onTelemetry]);
@@ -303,7 +402,7 @@ export function DesktopControls({
   async function handleTestServer() {
     const norm = normalizeServerUrl(draft.server_url);
     if (norm.error) {
-      setCheckResult({ ok: false, version: null, sessions: [], error: norm.error });
+      setCheckResult({ ok: false, version: null, sessions: [], pairing: false, diagnostics: false, error: norm.error });
       return;
     }
     await runBusy('test', async () => {
@@ -312,10 +411,8 @@ export function DesktopControls({
       setCheckResult(res);
       if (res.ok) {
         setSessions(res.sessions);
-        if (sessionMode === 'existing' && res.sessions.length > 0 && !res.sessions.includes(draft.session_id)) {
-          setDraft((prev) => ({ ...prev, session_id: res.sessions[0] ?? prev.session_id }));
-        }
       }
+      await resolveCapabilities(norm.url, draft.auth_token, res);
     });
   }
 
@@ -332,9 +429,9 @@ export function DesktopControls({
       setActionError(norm.error);
       return;
     }
-    const desiredSession = sessionMode === 'new'
-      ? (newSessionId.trim() || draft.session_id.trim() || 'default')
-      : (draft.session_id.trim() || 'default');
+    const desiredSession = sessionMode === 'existing'
+      ? (draft.session_id.trim() || 'default')
+      : (savedConfig.session_id.trim() || 'default');
     const nextConfig: DesktopConfig = {
       ...normalizeConfigForCompare(draft),
       server_url: norm.url,
@@ -359,6 +456,111 @@ export function DesktopControls({
     }, 2000);
   }
 
+  async function handlePairDesktop() {
+    const norm = normalizeServerUrl(draft.server_url);
+    if (norm.error) {
+      setActionError(norm.error);
+      return;
+    }
+    const trimmedCode = pairCode.trim();
+    if (!trimmedCode) {
+      setActionError('Enter a one-time pairing code from the server.');
+      return;
+    }
+    setPairStatus(null);
+    await runBusy('pair', async () => {
+      const res = await bridge.pairDesktop({ serverUrl: norm.url, code: trimmedCode });
+      if (!mountedRef.current) return;
+      if (!res.paired) {
+        throw new Error('Desktop pairing did not complete.');
+      }
+      setPairCode('');
+      const reloaded = await bridge.loadConfig().catch(() => ({ ...draft, has_auth_token: true, auth_token: null }));
+      if (!mountedRef.current) return;
+      const merged: DesktopConfig = {
+        ...DEFAULT_DESKTOP_CONFIG,
+        ...reloaded,
+        server_url: norm.url,
+        has_auth_token: reloaded.has_auth_token ?? true,
+        auth_token: null,
+      };
+      setSavedConfig(merged);
+      setDraft(merged);
+      setPairStatus(`Paired (${res.role}${res.device_id ? ` · ${res.device_id}` : ''}).`);
+
+      const check = await bridge.checkServer(norm.url, null);
+      if (!mountedRef.current) return;
+      setCheckResult(check);
+      if (check.ok) setSessions(check.sessions);
+      await resolveCapabilities(norm.url, null, check);
+
+      client.reconfigure({
+        apiBase: norm.url,
+        sessionId: res.session_id || merged.session_id,
+        authToken: null,
+      });
+    });
+  }
+
+  async function handleClearAuth() {
+    setPairStatus(null);
+    await runBusy('clear_auth', async () => {
+      await bridge.clearDesktopAuth();
+      if (!mountedRef.current) return;
+      const cleared: DesktopConfig = { ...draft, auth_token: null, has_auth_token: false };
+      setSavedConfig((prev) => ({ ...prev, auth_token: null, has_auth_token: false }));
+      setDraft(cleared);
+      setPairStatus('Stored desktop credential cleared.');
+      const norm = normalizeServerUrl(cleared.server_url);
+      if (norm.url) {
+        const check = await bridge.checkServer(norm.url, null).catch(() => null);
+        if (mountedRef.current && check) {
+          setCheckResult(check);
+          setSessions(check.ok ? check.sessions : []);
+          await resolveCapabilities(norm.url, null, check);
+        }
+        client.reconfigure({ apiBase: norm.url, sessionId: cleared.session_id, authToken: null });
+      }
+    });
+  }
+
+  async function handleGenerateInvite(openPanel = false) {
+    if (openPanel && !dialogOpen) openDialog();
+    const activeSid = (running ? currentTelemetry.session_id : store.sessionId) || client.getConfig().sessionId;
+    const base = (client.getConfig().apiBase || draft.server_url).trim().replace(/\/+$/, '');
+    if (!base) {
+      setActionError('Server URL is required before sharing a mobile link.');
+      return;
+    }
+    await runBusy('invite', async () => {
+      const res = await client.createSessionInvite(activeSid);
+      if (!mountedRef.current) return;
+      setInviteCopied(false);
+      setActiveInvite({
+        url: `${base}/#pair=${encodeURIComponent(res.code)}`,
+        sessionId: activeSid,
+        expiresAt: Date.now() + res.expires_in * 1000,
+      });
+    });
+  }
+
+  function handleCopyInvite() {
+    if (!activeInvite) return;
+    void navigator.clipboard?.writeText(activeInvite.url).then(
+      () => {
+        if (!mountedRef.current) return;
+        setInviteCopied(true);
+        clearTimeout(copyFeedbackTimerRef.current);
+        copyFeedbackTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setInviteCopied(false);
+        }, 2000);
+      },
+      () => {
+        if (mountedRef.current) setActionError('Could not copy link to clipboard. Select and copy it manually.');
+      },
+    );
+  }
+
   async function handleStartCapture(fromTopbar = false) {
     if (busyRef.current || running) return;
     if (captureUnsupported) {
@@ -380,44 +582,36 @@ export function DesktopControls({
 
     const started = await runBusy('start', async () => {
       const token = draft.auth_token?.trim() || null;
-      let resolvedSessionId: string;
-
-      if (sessionMode === 'new') {
-        const desired = newSessionId.trim();
-        try {
-          const created = await client.createSession(desired || undefined, { apiBase: norm.url, authToken: token });
-          resolvedSessionId = created.session_id;
-        } catch (err) {
-          const status = (err as ClientRequestError | undefined)?.status;
-          if (status === 409 && desired) {
-            resolvedSessionId = desired;
-          } else {
-            throw err;
-          }
+      let prepared;
+      try {
+        prepared = await prepareSessionForCapture(client, {
+          mode: sessionMode,
+          sessionId: sessionMode === 'new' ? newSessionId : draft.session_id,
+          pendingNewSessionId: pendingNewSessionIdRef.current,
+          diagnostics: serverCaps.diagnostics && diagnosticsOptIn,
+          override: { apiBase: norm.url, authToken: token },
+        });
+      } catch (err) {
+        const prepErr = err as PrepareSessionError | undefined;
+        pendingNewSessionIdRef.current = prepErr?.retrySessionId ?? null;
+        if (
+          prepErr?.status === 409
+          && prepErr.conflictSessionId
+          && prepErr.conflictSnapshot?.status === 'running'
+          && mountedRef.current
+        ) {
+          const conflictId = prepErr.conflictSessionId;
+          setSessions((prev) => (prev.includes(conflictId) ? prev : [...prev, conflictId]));
         }
-      } else {
-        const desired = draft.session_id.trim() || 'default';
-        if (!sessions.includes(desired)) {
-          try {
-            const created = await client.createSession(desired, { apiBase: norm.url, authToken: token });
-            resolvedSessionId = created.session_id;
-          } catch (err) {
-            const status = (err as ClientRequestError | undefined)?.status;
-            if (status === 409) {
-              resolvedSessionId = desired;
-            } else {
-              throw err;
-            }
-          }
-        } else {
-          resolvedSessionId = desired;
-        }
+        throw err;
       }
+
+      pendingNewSessionIdRef.current = null;
 
       const nextConfig: DesktopConfig = {
         ...normalizeConfigForCompare(draft),
         server_url: norm.url,
-        session_id: resolvedSessionId,
+        session_id: prepared.sessionId,
         auth_token: token,
       };
       const persisted = await bridge.saveConfig(nextConfig);
@@ -427,6 +621,7 @@ export function DesktopControls({
         sessionId: persisted.session_id,
         authToken: persisted.auth_token ?? null,
       });
+      store.applySnapshot(prepared.snapshot);
 
       const snap = await bridge.startCapture(persisted);
       return { persisted, snap };
@@ -441,6 +636,9 @@ export function DesktopControls({
     setDraft(started.persisted);
     setSessionMode('existing');
     setNewSessionId('');
+    setDiagnosticsOptIn(false);
+    setPendingFinishSessionId(null);
+    setActiveInvite(null);
     setSessions((prev) => (prev.includes(started.persisted.session_id) ? prev : [...prev, started.persisted.session_id]));
     onTelemetry(started.snap);
     if (dialogOpen) closeDialog();
@@ -448,8 +646,59 @@ export function DesktopControls({
 
   async function handleStopCapture() {
     if (busyRef.current || !running) return;
-    const snap = await runBusy('stop', () => bridge.stopCapture());
-    if (snap && mountedRef.current) onTelemetry(snap);
+    const activeSid = currentTelemetry.session_id || client.getConfig().sessionId;
+    await runBusy('stop', async () => {
+      // 1. Send EOS on both tracks and close both audio WS connections completely first.
+      const stoppedTelemetry = await bridge.stopCapture();
+      if (mountedRef.current) onTelemetry(stoppedTelemetry);
+      // 2. Finalize session on server and immediately apply the returned final snapshot.
+      try {
+        const finalSnap = await client.finishSession(activeSid);
+        if (!mountedRef.current) return;
+        store.applySnapshot(finalSnap);
+        setPendingFinishSessionId(null);
+        setDiagnosticsOptIn(false);
+        setActiveInvite(null);
+        setSessionMode('new');
+      } catch (err) {
+        if (mountedRef.current) {
+          setPendingFinishSessionId(activeSid);
+        }
+        const detail = err instanceof Error ? err.message : 'Request failed.';
+        throw new Error(`Capture stopped, but finishing session failed (${detail}). Click Retry Finish to finalize captions.`);
+      }
+    });
+  }
+
+  async function handleRetryFinish() {
+    const targetSid = pendingFinishSessionId || store.sessionId;
+    if (!targetSid || busyRef.current || running) return;
+    await runBusy('finish', async () => {
+      const finalSnap = await client.finishSession(targetSid);
+      if (!mountedRef.current) return;
+      store.applySnapshot(finalSnap);
+      setPendingFinishSessionId(null);
+      setDiagnosticsOptIn(false);
+      setActiveInvite(null);
+      setSessionMode('new');
+    });
+  }
+
+  async function handleReleaseSession() {
+    if (busyRef.current || running || store.sessionStatus !== 'finished') return;
+    const targetSid = store.sessionId;
+    await runBusy('release', async () => {
+      await client.deleteSession(targetSid);
+      if (!mountedRef.current) return;
+      client.stop();
+      store.resetSession('default');
+      store.setTransport('connecting', 'Session released — click Start for a new session.');
+      setSessions((prev) => prev.filter((id) => id !== targetSid));
+      setSessionMode('new');
+      setDiagnosticsOptIn(false);
+      setPendingFinishSessionId(null);
+      setActiveInvite(null);
+    });
   }
 
   const loopbackDevices = devices.filter((d) => d.kind === 'loopback');
@@ -457,10 +706,10 @@ export function DesktopControls({
   const hasSavedSysDevice = Boolean(draft.sys_device && !loopbackDevices.some((d) => d.id === draft.sys_device));
   const hasSavedMicDevice = Boolean(draft.mic_device && !micDevices.some((d) => d.id === draft.mic_device));
 
-  const sessionOptions = sessions.includes(draft.session_id)
-    ? sessions
-    : (draft.session_id ? [draft.session_id, ...sessions] : sessions);
-  const selectSessionValue = sessionMode === 'new' ? NEW_SESSION_VALUE : (draft.session_id || 'default');
+  const sessionOptions = sessionMode === 'existing' && draft.session_id && !sessions.includes(draft.session_id)
+    ? [draft.session_id, ...sessions]
+    : sessions;
+  const selectSessionValue = sessionMode === 'new' ? NEW_SESSION_VALUE : (draft.session_id || '');
 
   const topbarSysTrack: TrackTelemetry = running
     ? currentTelemetry.sys
@@ -468,6 +717,9 @@ export function DesktopControls({
   const topbarMicTrack: TrackTelemetry = running
     ? currentTelemetry.mic
     : { ...currentTelemetry.mic, enabled: draft.mic };
+
+  const inviteRemainingSec = activeInvite ? Math.max(0, Math.ceil((activeInvite.expiresAt - inviteNow) / 1000)) : 0;
+  const inviteExpired = Boolean(activeInvite && inviteRemainingSec <= 0);
 
   return (
     <>
@@ -478,11 +730,11 @@ export function DesktopControls({
             class="btn btn-stop desktop-cta"
             disabled={busy}
             aria-label="Stop capture"
-            title="Stop audio capture and flush final captions"
+            title="Stop audio capture and finalize session"
             onClick={() => void handleStopCapture()}
           >
             <IconStop />
-            <span>{busyAction === 'stop' ? 'Stopping…' : 'Stop'}</span>
+            <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop'}</span>
           </button>
         ) : (
           <button
@@ -492,11 +744,53 @@ export function DesktopControls({
             aria-label="Start capture"
             title={captureUnsupported
               ? `Capture is unavailable on ${hostInfo?.platform ?? 'this platform'}`
-              : 'Start capturing audio to the configured Sidear session'}
+              : 'Start a verified capture session'}
             onClick={() => void handleStartCapture(true)}
           >
             <IconPlay />
             <span>{busyAction === 'start' ? 'Starting…' : 'Start'}</span>
+          </button>
+        )}
+
+        {needsFinishRetry && (
+          <button
+            type="button"
+            class="btn btn-stop"
+            disabled={busy}
+            aria-label="Retry finish session"
+            title="Retry finalizing the stopped session to flush final captions"
+            onClick={() => void handleRetryFinish()}
+          >
+            <IconRefresh />
+            <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
+          </button>
+        )}
+
+        {canRelease && (
+          <button
+            type="button"
+            class="btn"
+            disabled={busy}
+            aria-label="Release session"
+            title="Release finished session from server memory (saved archive files stay on disk)"
+            onClick={() => void handleReleaseSession()}
+          >
+            <IconTrash />
+            <span class="btn-label">{busyAction === 'release' ? 'Releasing…' : 'Release session'}</span>
+          </button>
+        )}
+
+        {canShareInvite && (
+          <button
+            type="button"
+            class="btn"
+            disabled={busy}
+            aria-label="Share mobile link"
+            title="Generate a one-time read-only mobile invite link"
+            onClick={() => void handleGenerateInvite(true)}
+          >
+            <IconShare />
+            <span class="btn-label">{busyAction === 'invite' ? 'Sharing…' : 'Share'}</span>
           </button>
         )}
 
@@ -511,7 +805,7 @@ export function DesktopControls({
           aria-haspopup="dialog"
           aria-expanded={dialogOpen}
           aria-label="Capture and device settings"
-          title="Server, session, and audio device settings"
+          title="Server, session, pairing, and audio device settings"
           onClick={openDialog}
         >
           <IconSliders />
@@ -548,6 +842,38 @@ export function DesktopControls({
           )}
           {actionError && <p class="form-error" role="alert">{actionError}</p>}
 
+          {activeInvite && (
+            <div class="share-box" role="region" aria-label="Mobile viewer invite link">
+              <div class="card-head">
+                <strong>Mobile viewer link</strong>
+                <span class={`tabular card-meta${inviteExpired ? ' text-err' : ''}`}>
+                  {inviteExpired ? 'Expired' : `Expires in ${formatCountdown(inviteRemainingSec)}`}
+                </span>
+              </div>
+              <div class="input-action-row">
+                <input
+                  type="text"
+                  readOnly
+                  value={activeInvite.url}
+                  aria-label="Read-only mobile invite URL"
+                  onClick={(e) => e.currentTarget.select()}
+                />
+                {inviteExpired ? (
+                  <button type="button" class="btn" disabled={busy} onClick={() => void handleGenerateInvite(false)}>
+                    <IconRefresh />
+                    <span>New link</span>
+                  </button>
+                ) : (
+                  <button type="button" class="btn btn-primary" onClick={handleCopyInvite}>
+                    {inviteCopied ? <IconCheck /> : <IconCopy />}
+                    <span>{inviteCopied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                )}
+              </div>
+              <p class="card-meta">One-time read-only link for session <code>{activeInvite.sessionId}</code>.</p>
+            </div>
+          )}
+
           <fieldset class="capture-fieldset" disabled={running || busy}>
             <legend>Server &amp; Session</legend>
 
@@ -560,9 +886,12 @@ export function DesktopControls({
                   value={draft.server_url}
                   placeholder="http://127.0.0.1:8765"
                   onInput={(e) => {
+                    pendingNewSessionIdRef.current = null;
                     setDraft((prev) => ({ ...prev, server_url: e.currentTarget.value }));
                     setSessions([]);
                     setCheckResult(null);
+                    setServerCaps({ pairing: false, diagnostics: false });
+                    setDiagnosticsOptIn(false);
                     setSavedFeedback(false);
                   }}
                 />
@@ -582,6 +911,8 @@ export function DesktopControls({
                       <IconCheck class="inline-icon" />
                       <span>
                         Connected{checkResult.version ? ` (v${checkResult.version})` : ''} · {checkResult.sessions.length} session{checkResult.sessions.length === 1 ? '' : 's'}
+                        {serverCaps.pairing ? ' · Pairing ON' : ''}
+                        {serverCaps.diagnostics ? ' · Diagnostics available' : ''}
                       </span>
                     </>
                   ) : (
@@ -597,6 +928,8 @@ export function DesktopControls({
                 value={selectSessionValue}
                 onChange={(e) => {
                   const val = e.currentTarget.value;
+                  pendingNewSessionIdRef.current = null;
+                  setDiagnosticsOptIn(false);
                   if (val === NEW_SESSION_VALUE) {
                     setSessionMode('new');
                   } else {
@@ -606,33 +939,101 @@ export function DesktopControls({
                   setSavedFeedback(false);
                 }}
               >
+                <option value={NEW_SESSION_VALUE}>Start new session (fresh UUID)</option>
                 {sessionOptions.map((sid) => (
-                  <option key={sid} value={sid}>{sid}</option>
+                  <option key={sid} value={sid}>Join existing: {sid}</option>
                 ))}
-                <option value={NEW_SESSION_VALUE}>Create new session…</option>
               </select>
             </label>
 
             {sessionMode === 'new' && (
               <label class="field">
-                New session ID
+                Optional custom session ID
                 <input
                   type="text"
                   value={newSessionId}
                   maxLength={64}
-                  placeholder="Leave blank to auto-generate, or enter ID"
-                  onInput={(e) => setNewSessionId(e.currentTarget.value)}
+                  placeholder="Leave blank for fresh call-<uuid> (recommended)"
+                  onInput={(e) => {
+                    pendingNewSessionIdRef.current = null;
+                    setNewSessionId(e.currentTarget.value);
+                  }}
                 />
               </label>
             )}
 
+            {serverCaps.diagnostics && (
+              <label
+                class={`check-label consent-check${sessionMode !== 'new' ? ' is-dimmed' : ''}`}
+                title={sessionMode === 'new'
+                  ? 'Off by default for every new session; never remembered across calls'
+                  : 'Diagnostics opt-in can only be chosen when creating a new session'}
+              >
+                <input
+                  type="checkbox"
+                  disabled={running || busy || sessionMode !== 'new'}
+                  checked={sessionMode === 'new' && diagnosticsOptIn}
+                  onChange={(e) => {
+                    pendingNewSessionIdRef.current = null;
+                    setDiagnosticsOptIn(e.currentTarget.checked);
+                  }}
+                />
+                <span>Save diagnostic audio samples on anomaly mark — enable only with participant consent</span>
+              </label>
+            )}
+
+            {showPairingSection && (
+              <div class="pair-section">
+                <div class="fieldset-toolbar">
+                  <span class="pair-title">
+                    <IconKey class="inline-icon" />
+                    <strong>Desktop Pairing</strong>
+                  </span>
+                  {hasStoredAuth && (
+                    <button
+                      type="button"
+                      class="chip-btn"
+                      disabled={running || busy}
+                      onClick={() => void handleClearAuth()}
+                    >
+                      {busyAction === 'clear_auth' ? 'Clearing…' : 'Clear auth'}
+                    </button>
+                  )}
+                </div>
+                <div class="input-action-row">
+                  <input
+                    type="password"
+                    autocomplete="off"
+                    value={pairCode}
+                    placeholder="One-time desktop pairing code"
+                    aria-label="Desktop pairing code"
+                    onInput={(e) => setPairCode(e.currentTarget.value)}
+                  />
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={running || busy || !pairCode.trim()}
+                    onClick={() => void handlePairDesktop()}
+                  >
+                    {busyAction === 'pair' ? 'Pairing…' : 'Pair'}
+                  </button>
+                </div>
+                {pairStatus && (
+                  <p class="check-ok" role="status">
+                    <IconCheck class="inline-icon" />
+                    <span>{pairStatus}</span>
+                  </p>
+                )}
+              </div>
+            )}
+
             <label class="field">
-              Auth token
+              Manual bearer token
               <input
                 type="password"
                 autocomplete="off"
                 value={draft.auth_token ?? ''}
-                placeholder="Optional bearer token"
+                placeholder={savedConfig.has_auth_token ? 'Stored securely by host — leave blank to keep' : 'Optional bearer token'}
                 onInput={(e) => {
                   setDraft((prev) => ({ ...prev, auth_token: e.currentTarget.value || null }));
                   setSavedFeedback(false);
@@ -753,7 +1154,9 @@ export function DesktopControls({
               <span class="card-meta">
                 {running
                   ? `Capturing to ${currentTelemetry.session_id}${currentTelemetry.aec_active ? ' · AEC3 active' : ''}`
-                  : 'Capture idle'}
+                  : store.sessionStatus === 'finished'
+                    ? `Session ${store.sessionId} finished`
+                    : 'Capture idle'}
               </span>
               {hostInfo && (
                 <span class="card-meta tabular">{hostInfo.platform} · v{hostInfo.version}</span>
@@ -768,21 +1171,52 @@ export function DesktopControls({
                 <span>Saved</span>
               </span>
             )}
+            {canShareInvite && (
+              <button
+                type="button"
+                class="btn"
+                disabled={busy}
+                onClick={() => void handleGenerateInvite(false)}
+              >
+                <IconShare />
+                <span>{busyAction === 'invite' ? 'Generating…' : 'Share mobile link'}</span>
+              </button>
+            )}
+            {canRelease && (
+              <button
+                type="button"
+                class="btn"
+                disabled={busy}
+                onClick={() => void handleReleaseSession()}
+              >
+                <IconTrash />
+                <span>{busyAction === 'release' ? 'Releasing…' : 'Release session'}</span>
+              </button>
+            )}
             <button
               type="button"
               class="btn"
               disabled={!canSave}
               title={running
                 ? 'Stop capture to save changes'
-                : sessionMode === 'new'
-                  ? 'Click Start capture to create and join this new session'
-                  : !isDirty
-                    ? 'No unsaved changes'
-                    : 'Save settings and reconnect'}
+                : !isDirty
+                  ? 'No unsaved changes'
+                  : 'Save settings'}
               onClick={() => void handleSaveConfig()}
             >
               {busyAction === 'save' ? 'Saving…' : 'Save'}
             </button>
+            {needsFinishRetry && (
+              <button
+                type="button"
+                class="btn btn-stop"
+                disabled={busy}
+                onClick={() => void handleRetryFinish()}
+              >
+                <IconRefresh />
+                <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
+              </button>
+            )}
             {running ? (
               <button
                 type="button"
@@ -791,7 +1225,7 @@ export function DesktopControls({
                 onClick={() => void handleStopCapture()}
               >
                 <IconStop />
-                <span>{busyAction === 'stop' ? 'Stopping…' : 'Stop capture'}</span>
+                <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop & Finish'}</span>
               </button>
             ) : (
               <button

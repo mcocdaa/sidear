@@ -78,6 +78,40 @@ export interface MediaOut {
   ts: number;
 }
 
+export type SessionStatus = 'running' | 'finishing' | 'finished';
+
+export interface QualityTrackMetrics {
+  last_audio_age_sec: number | null;
+  last_final_age_sec: number | null;
+  finals: number;
+  speakers: number;
+  unresolved: number;
+  failures?: number;
+  stalled?: boolean;
+}
+
+export interface QualityMarker {
+  marker_id: string;
+  reason: string;
+  status: string;
+  seg_id?: string | null;
+  error?: string | null;
+}
+
+export interface QualitySnapshot {
+  diagnostics: boolean;
+  tracks: Record<string, QualityTrackMetrics>;
+  markers: QualityMarker[];
+}
+
+export interface QualityAlert {
+  id: string;
+  kind: 'error' | 'warning';
+  title: string;
+  detail: string;
+  source: string;
+}
+
 export interface ServerCapabilities {
   diagnostics: boolean;
   diagnosticsPath?: string;
@@ -86,6 +120,7 @@ export interface ServerCapabilities {
 
 export interface SessionSnapshot {
   session_id: string;
+  status?: SessionStatus;
   asr_mode?: string;
   last_seq: number;
   speakers: Record<string, SpeakerProfile>;
@@ -131,7 +166,15 @@ export interface MediaStopRequest {
   media_id?: string | null;
 }
 
-export type TransportKind = 'connecting' | 'ws' | 'sse' | 'reconnecting' | 'error' | 'not_found';
+export type TransportKind =
+  | 'connecting'
+  | 'ws'
+  | 'sse'
+  | 'reconnecting'
+  | 'error'
+  | 'not_found'
+  | 'auth_required'
+  | 'forbidden';
 export type TransportState = { kind: TransportKind; detail: string };
 
 const SAFE_COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl)a?\([\d.,%\s/]+\)|[a-z]{3,24})$/i;
@@ -173,15 +216,53 @@ function normalizeDiagnosticsPath(raw: unknown): string | undefined {
   return trimmed;
 }
 
+export function parseSessionStatus(raw: unknown): SessionStatus | null {
+  return raw === 'running' || raw === 'finishing' || raw === 'finished' ? raw : null;
+}
+
+export function extractQualityAlerts(quality: QualitySnapshot | null | undefined): QualityAlert[] {
+  if (!quality || !isObj(quality.tracks)) return [];
+  const alerts: QualityAlert[] = [];
+  for (const track of Object.keys(quality.tracks).sort()) {
+    const stats = quality.tracks[track];
+    if (!isObj(stats)) continue;
+    if (stats.stalled === true) {
+      alerts.push({
+        id: `quality-stalled-${track}`,
+        kind: 'error',
+        title: `Track ${track} stalled`,
+        detail: `Track ${track} stalled: speech detected >30s without captions`,
+        source: 'quality',
+      });
+    }
+    const failures = typeof stats.failures === 'number' && Number.isFinite(stats.failures)
+      ? Math.floor(stats.failures)
+      : 0;
+    if (failures > 0) {
+      alerts.push({
+        id: `quality-failures-${track}`,
+        kind: failures >= 3 ? 'error' : 'warning',
+        title: `Track ${track} transcription errors`,
+        detail: `Track ${track} recorded ${failures} ASR failure${failures === 1 ? '' : 's'}.`,
+        source: 'quality',
+      });
+    }
+  }
+  return alerts;
+}
+
 export function parseServerCapabilities(snap: Partial<SessionSnapshot> | null | undefined): ServerCapabilities {
   if (!isObj(snap)) return { diagnostics: false, readOnly: false };
   const caps = isObj(snap.capabilities) ? snap.capabilities : null;
   const perms = isObj(snap.permissions) ? snap.permissions : null;
   const viewerRole = typeof snap.viewer_role === 'string' ? snap.viewer_role.trim().toLowerCase() : '';
+  const isViewer = viewerRole === 'viewer';
 
-  const readOnly = perms?.['edit_speakers'] === false || viewerRole === 'viewer';
-  const diagnostics = caps?.['diagnostics'] === true && perms?.['flag_anomaly'] !== false;
-  const diagnosticsPath = normalizeDiagnosticsPath(caps?.['diagnostics_path'] ?? caps?.['diagnosticsPath']);
+  const readOnly = isViewer || perms?.['edit_speakers'] === false;
+  const diagnostics = !isViewer && caps?.['diagnostics'] === true && perms?.['flag_anomaly'] !== false;
+  const diagnosticsPath = !isViewer
+    ? normalizeDiagnosticsPath(caps?.['diagnostics_path'] ?? caps?.['diagnosticsPath'])
+    : undefined;
 
   return diagnosticsPath ? { diagnostics, diagnosticsPath, readOnly } : { diagnostics, readOnly };
 }
@@ -266,17 +347,39 @@ export class SidearStore {
   activeMedia: MediaOut | null = null;
   mediaQueue: MediaOut[] = [];
   recentMedia: MediaOut[] = [];
+  sessionStatus: SessionStatus | null = null;
+  asrMode: string | null = null;
+  viewerRole: string | null = null;
+  quality: QualitySnapshot | null = null;
   capabilities: ServerCapabilities = { diagnostics: false, readOnly: false };
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
 
   private segs = new Map<string, TranscriptSegment>();
   private sortedSegs: TranscriptSegment[] | null = null;
+  private qualitySig = '';
   private dismissed = new Set<string>();
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private mediaExpiryTimer?: ReturnType<typeof setTimeout>;
   private listeners = new Set<() => void>();
 
   constructor(sessionId: string) { this.sessionId = sessionId; }
+
+  get isViewer(): boolean {
+    return this.viewerRole === 'viewer';
+  }
+
+  get canExport(): boolean {
+    if (this.isViewer) return false;
+    return !this.capabilities.readOnly || this.sessionStatus === 'finished' || this.sessionStatus === 'finishing';
+  }
+
+  setQuality(quality: QualitySnapshot | null): void {
+    const sig = quality ? JSON.stringify(quality) : '';
+    if (sig === this.qualitySig && (quality === null) === (this.quality === null)) return;
+    this.quality = quality;
+    this.qualitySig = sig;
+    this.notify();
+  }
 
   get segments(): TranscriptSegment[] {
     if (!this.sortedSegs) {
@@ -381,6 +484,11 @@ export class SidearStore {
     this.activeMedia = null;
     this.mediaQueue = [];
     this.recentMedia = [];
+    this.sessionStatus = null;
+    this.asrMode = null;
+    this.viewerRole = null;
+    this.quality = null;
+    this.qualitySig = '';
     this.capabilities = { diagnostics: false, readOnly: false };
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
@@ -396,10 +504,17 @@ export class SidearStore {
       this.activeMedia = null;
       this.mediaQueue = [];
       this.recentMedia = [];
+      this.quality = null;
+      this.qualitySig = '';
       this.scheduleMediaExpiry();
     }
     this.sessionId = nextSessionId;
     this.lastSeq = snap.last_seq ?? 0;
+    this.sessionStatus = parseSessionStatus(snap.status);
+    this.asrMode = typeof snap.asr_mode === 'string' && snap.asr_mode.trim() ? snap.asr_mode.trim() : null;
+    this.viewerRole = typeof snap.viewer_role === 'string' && snap.viewer_role.trim()
+      ? snap.viewer_role.trim().toLowerCase()
+      : null;
     this.capabilities = parseServerCapabilities(snap);
     this.speakers = Object.create(null) as Record<string, SpeakerProfile>;
     for (const [id, p] of Object.entries(snap.speakers ?? {})) {
