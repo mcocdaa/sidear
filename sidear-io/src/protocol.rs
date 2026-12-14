@@ -1,10 +1,11 @@
 //! Sidear L0 HTTP/WS wire protocol client over one unified WS reconnect/keepalive loop.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use futures_util::{stream, SinkExt, Stream, StreamExt};
+use futures_util::{stream, Sink, SinkExt, Stream, StreamExt};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -21,6 +22,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const REJECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
 const REJECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const STABLE_CONN_THRESHOLD: Duration = Duration::from_secs(2);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const EOS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const MEDIA_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -129,6 +134,10 @@ impl ServerEndpoint {
 
     pub fn media_stop_url(&self) -> String {
         self.url_for(false, &["media", "stop"], None)
+    }
+
+    pub fn cards_url(&self) -> String {
+        self.url_for(false, &["cards"], None)
     }
 }
 
@@ -326,6 +335,8 @@ pub(crate) enum UploadMsg {
 #[derive(Clone)]
 pub struct AudioUploader {
     tx: mpsc::Sender<UploadMsg>,
+    track: Arc<str>,
+    cancel: CancellationToken,
 }
 
 impl AudioUploader {
@@ -335,31 +346,75 @@ impl AudioUploader {
         role: TrackRole,
         cancel: CancellationToken,
     ) -> (Self, JoinHandle<()>) {
+        let track_name = track.into();
         let (tx, rx) = mpsc::channel(64);
         let mode = WsMode::Audio {
-            track: track.into(),
+            track: track_name.clone(),
             role,
             rx,
             eos_text: eos_control_json(),
         };
         (
-            Self { tx },
+            Self {
+                tx,
+                track: Arc::from(track_name),
+                cancel: cancel.clone(),
+            },
             tokio::spawn(run_ws_loop(endpoint, mode, cancel)),
         )
     }
 
     #[cfg(test)]
     pub(crate) fn test_pair() -> (Self, mpsc::Receiver<UploadMsg>) {
-        let (tx, rx) = mpsc::channel(64);
-        (Self { tx }, rx)
+        Self::test_pair_with(64, CancellationToken::new())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pair_with(
+        capacity: usize,
+        cancel: CancellationToken,
+    ) -> (Self, mpsc::Receiver<UploadMsg>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                track: Arc::from("test"),
+                cancel,
+            },
+            rx,
+        )
     }
 
     pub fn try_send_pcm(&self, pcm: Bytes) -> bool {
         pcm.is_empty() || self.tx.try_send(UploadMsg::Pcm(pcm)).is_ok()
     }
 
+    /// Enqueue a persistent WS `eos` frame with a bounded timeout so a stalled uploader
+    /// can never deadlock `run_mic_router`.
     pub async fn send_eos(&self) {
-        let _ = self.tx.send(UploadMsg::Eos).await;
+        let _ = self.send_eos_with_timeout(EOS_SEND_TIMEOUT).await;
+    }
+
+    async fn send_eos_with_timeout(&self, timeout: Duration) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => false,
+            res = tokio::time::timeout(timeout, self.tx.send(UploadMsg::Eos)) => match res {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => {
+                    debug!(track = %self.track, "audio uploader closed; dropping EOS");
+                    false
+                }
+                Err(_) => {
+                    warn!(
+                        track = %self.track,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "audio uploader channel full/stalled; dropping PTT EOS after timeout"
+                    );
+                    false
+                }
+            },
+        }
     }
 }
 
@@ -446,6 +501,46 @@ async fn wait_backoff(mode: &mut WsMode, delay: Duration, cancel: &CancellationT
     }
 }
 
+type WsConnectResult = Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+    ),
+    String,
+>;
+
+async fn connect_ws_with_timeout(
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+    timeout: Duration,
+) -> WsConnectResult {
+    match tokio::time::timeout(timeout, connect_async(req)).await {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!(
+            "WS connect timed out after {}ms",
+            timeout.as_millis()
+        )),
+    }
+}
+
+async fn send_ws_with_timeout<S, E>(
+    sink: &mut S,
+    frame: Message,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    S: Sink<Message, Error = E> + Unpin,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, sink.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!("WS send timed out after {}ms", timeout.as_millis())),
+    }
+}
+
 /// Unified auto-reconnecting WS loop shared by `AudioUploader` and `EventSubscriber`.
 async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: CancellationToken) {
     let mut backoff = BackoffState::new();
@@ -488,7 +583,7 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
         let conn = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            res = connect_async(req) => res,
+            res = connect_ws_with_timeout(req, WS_CONNECT_TIMEOUT) => res,
         };
         let (ws_stream, resp) = match conn {
             Ok(pair) => pair,
@@ -532,7 +627,7 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = sink.send(Message::Close(None)).await;
+                    let _ = send_ws_with_timeout(&mut sink, Message::Close(None), WS_CLOSE_TIMEOUT).await;
                     return;
                 }
                 _ = ping.tick() => {
@@ -540,19 +635,12 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                         warn!(ws = %label, "WS keepalive pong timed out; reconnecting");
                         break;
                     }
-                    if sink.send(Message::Ping(Bytes::new())).await.is_err() { break; }
+                    if let Err(err) = send_ws_with_timeout(&mut sink, Message::Ping(Bytes::new()), WS_SEND_TIMEOUT).await {
+                        warn!(ws = %label, error = %err, "WS ping send failed; reconnecting");
+                        break;
+                    }
                     awaiting_pong = true;
                 }
-                out = recv_outbound(&mut mode) => match out {
-                    Some(frame) => if let Err(err) = sink.send(frame).await {
-                        warn!(ws = %label, error = %err, "WS send failed; reconnecting");
-                        break;
-                    },
-                    None => {
-                        let _ = sink.send(Message::Close(None)).await;
-                        return;
-                    }
-                },
                 incoming = stream.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         awaiting_pong = false;
@@ -589,7 +677,10 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                     }
                     Some(Ok(Message::Ping(p))) => {
                         awaiting_pong = false;
-                        if sink.send(Message::Pong(p)).await.is_err() { break; }
+                        if let Err(err) = send_ws_with_timeout(&mut sink, Message::Pong(p), WS_SEND_TIMEOUT).await {
+                            warn!(ws = %label, error = %err, "WS pong send failed; reconnecting");
+                            break;
+                        }
                     }
                     Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
                         awaiting_pong = false;
@@ -600,7 +691,17 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                         }
                         break;
                     }
-                }
+                },
+                out = recv_outbound(&mut mode) => match out {
+                    Some(frame) => if let Err(err) = send_ws_with_timeout(&mut sink, frame, WS_SEND_TIMEOUT).await {
+                        warn!(ws = %label, error = %err, "WS send failed; reconnecting");
+                        break;
+                    },
+                    None => {
+                        let _ = send_ws_with_timeout(&mut sink, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                        return;
+                    }
+                },
             }
         }
 
@@ -640,6 +741,17 @@ struct MediaStopBody<'a> {
     channel: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     media_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CardCreateBody<'a> {
+    card_id: &'a str,
+    plugin: &'a str,
+    kind: &'a str,
+    title: &'a str,
+    body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_sec: Option<f64>,
 }
 
 /// HTTP client for progressive `MediaStore` streaming, server-side stop, and snapshot cursor.
@@ -739,6 +851,39 @@ impl MediaClient {
         }
         Ok(())
     }
+
+    /// Best-effort `POST /api/sessions/{session}/cards` (3s timeout) for sidecar fault alerts.
+    /// Pass `ttl_sec: Some(0.0)` with the same `card_id` to clear an active alert card.
+    pub async fn emit_card(
+        &self,
+        card_id: &str,
+        plugin: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        ttl_sec: Option<f64>,
+    ) -> Result<(), String> {
+        let ttl_sec = ttl_sec.filter(|t| t.is_finite());
+        let resp = self
+            .http
+            .post(self.endpoint.cards_url())
+            .timeout(Duration::from_secs(3))
+            .json(&CardCreateBody {
+                card_id,
+                plugin,
+                kind,
+                title,
+                body,
+                ttl_sec,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("POST cards failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("POST cards returned HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -767,6 +912,10 @@ mod tests {
         assert_eq!(
             ep.media_stop_url(),
             "http://127.0.0.1:8765/api/sessions/default/media/stop"
+        );
+        assert_eq!(
+            ep.cards_url(),
+            "http://127.0.0.1:8765/api/sessions/default/cards"
         );
         assert_eq!(eos_control_json(), r#"{"type":"eos"}"#);
         assert!(build_ws_request(&ep.events_ws_url(None))
@@ -876,5 +1025,202 @@ mod tests {
                 tokio_tungstenite::tungstenite::error::UrlError::TlsFeatureNotEnabled
             )
         ));
+    }
+
+    struct PendingSink;
+
+    impl Sink<Message> for PendingSink {
+        type Error = &'static str;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connect_and_send_timeout_fail_promptly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
+        let req = build_ws_request(&ep.audio_ws_url("sys", TrackRole::Ambient)).unwrap();
+        let t0 = Instant::now();
+        let err = connect_ws_with_timeout(req, Duration::from_millis(50))
+            .await
+            .expect_err("stalled WS handshake must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(t0.elapsed() < Duration::from_millis(400));
+        hold.abort();
+
+        let mut sink = PendingSink;
+        let t1 = Instant::now();
+        let send_err = send_ws_with_timeout(
+            &mut sink,
+            Message::Binary(Bytes::from_static(b"pcm")),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled WS sink must time out");
+        assert!(
+            send_err.contains("timed out"),
+            "unexpected error: {send_err}"
+        );
+        assert!(t1.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn bounded_send_eos_times_out_when_full_and_respects_cancel() {
+        let cancel = CancellationToken::new();
+        let (uploader, _rx) = AudioUploader::test_pair_with(1, cancel.clone());
+        assert!(uploader.try_send_pcm(Bytes::from_static(b"full")));
+
+        let t0 = Instant::now();
+        assert!(
+            !uploader
+                .send_eos_with_timeout(Duration::from_millis(40))
+                .await
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+        assert!(t0.elapsed() < Duration::from_millis(300));
+
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_bg.cancel();
+        });
+        let t1 = Instant::now();
+        assert!(!uploader.send_eos_with_timeout(Duration::from_secs(5)).await);
+        assert!(t1.elapsed() < Duration::from_millis(300));
+    }
+
+    async fn read_http_post(sock: &tokio::net::TcpStream) -> (String, serde_json::Value) {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&raw[..hdr_end]).unwrap();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = hdr_end + 4;
+                if raw.len() >= body_start + content_len {
+                    let req_line = head.lines().next().unwrap_or("").to_string();
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&raw[body_start..body_start + content_len]).unwrap();
+                    return (req_line, body);
+                }
+            }
+            sock.readable().await.unwrap();
+            match sock.try_read(&mut tmp) {
+                Ok(0) => panic!("unexpected EOF reading HTTP request"),
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+    }
+
+    async fn write_http_ok(sock: &tokio::net::TcpStream) {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let mut written = 0;
+        while written < resp.len() {
+            sock.writable().await.unwrap();
+            match sock.try_write(&resp[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("write error: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_card_posts_expected_url_and_json_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let req = read_http_post(&sock).await;
+                write_http_ok(&sock).await;
+                captured.push(req);
+            }
+            captured
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "team 1").unwrap();
+        let client = MediaClient::new(ep).unwrap();
+        client
+            .emit_card(
+                "alert-io-sys",
+                "sidear-io",
+                "warning",
+                "Audio capture (sys) reconnecting",
+                "default audio device changed",
+                None,
+            )
+            .await
+            .unwrap();
+        client
+            .emit_card(
+                "alert-io-sys",
+                "sidear-io",
+                "info",
+                "Audio capture (sys) recovered",
+                "",
+                Some(0.0),
+            )
+            .await
+            .unwrap();
+
+        let captured = server.await.unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0]
+                .0
+                .starts_with("POST /api/sessions/team%201/cards HTTP/"),
+            "unexpected request line: {}",
+            captured[0].0
+        );
+        assert_eq!(captured[0].1["card_id"], "alert-io-sys");
+        assert_eq!(captured[0].1["plugin"], "sidear-io");
+        assert_eq!(captured[0].1["kind"], "warning");
+        assert_eq!(captured[0].1["title"], "Audio capture (sys) reconnecting");
+        assert_eq!(captured[0].1["body"], "default audio device changed");
+        assert!(captured[0].1.get("ttl_sec").is_none());
+
+        assert_eq!(captured[1].1["card_id"], "alert-io-sys");
+        assert_eq!(captured[1].1["ttl_sec"], 0.0);
     }
 }

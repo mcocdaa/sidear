@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use sonora::config::{EchoCanceller, HighPassFilter};
+use sonora::config::{EchoCanceller, EchoCanceller3Config, HighPassFilter};
 use sonora::{AudioProcessing, Config as ApmConfig, StreamConfig};
 use tracing::warn;
 
@@ -30,6 +30,12 @@ pub struct AecProcessor {
     render_frames_ahead: usize,
 }
 
+fn default_aec3_config() -> EchoCanceller3Config {
+    let mut cfg = EchoCanceller3Config::default();
+    cfg.echo_removal_control.has_clock_drift = true;
+    cfg
+}
+
 impl AecProcessor {
     pub fn new() -> Self {
         let config = ApmConfig {
@@ -37,9 +43,11 @@ impl AecProcessor {
             echo_canceller: Some(EchoCanceller::default()),
             ..Default::default()
         };
+        let aec3_cfg = default_aec3_config();
         let stream_cfg = StreamConfig::new(CAPTURE_SAMPLE_RATE, 1);
         let apm = AudioProcessing::builder()
             .config(config)
+            .echo_canceller3_config(aec3_cfg)
             .render_config(stream_cfg)
             .capture_config(stream_cfg)
             .build();
@@ -260,6 +268,49 @@ mod tests {
         assert!(
             rms > 3000.0,
             "near-end speech must survive when render is silent, got rms={rms:.1}"
+        );
+    }
+
+    #[test]
+    fn aec3_enables_clock_drift_and_suppresses_drifting_echo() {
+        assert!(
+            default_aec3_config().echo_removal_control.has_clock_drift,
+            "AEC3 must enable has_clock_drift for long-running USB mic / loopback capture"
+        );
+
+        const FRAMES: usize = 600;
+        let far = synth_far_end(FRAMES * AEC_FRAME_SAMPLES);
+        let mut aec = AecProcessor::new();
+        // Simulate ~100 ppm render/capture clock drift (1 sample slip every 10,000 samples).
+        let echo_delay_samples = 4 * AEC_FRAME_SAMPLES;
+        let mut mic = vec![0i16; far.len()];
+        for (i, slot) in mic.iter_mut().enumerate() {
+            let drifted = i + (i / 10_000);
+            if drifted >= echo_delay_samples {
+                let src = drifted - echo_delay_samples;
+                if src < far.len() {
+                    *slot = far[src] / 2;
+                }
+            }
+        }
+
+        let mut clean = Vec::with_capacity(mic.len() * 2);
+        for f in 0..FRAMES {
+            let start = f * AEC_FRAME_SAMPLES;
+            let end = start + AEC_FRAME_SAMPLES;
+            aec.feed_render_pcm(&samples_to_bytes(&far[start..end]));
+            let out = aec.process_capture_pcm(&samples_to_bytes(&mic[start..end]));
+            clean.extend_from_slice(&out);
+        }
+        assert_eq!(clean.len(), mic.len() * 2);
+
+        let tail = 400 * AEC_FRAME_SAMPLES;
+        let raw_rms = pcm_rms(&samples_to_bytes(&mic[tail..]));
+        let clean_rms = pcm_rms(&clean[2 * tail..]);
+        let reduction_db = 20.0 * (raw_rms / clean_rms.max(1.0)).log10();
+        assert!(
+            reduction_db >= 15.0,
+            "drifting echo must still be strongly attenuated, got {reduction_db:.1} dB"
         );
     }
 }
