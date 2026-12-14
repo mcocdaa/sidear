@@ -548,7 +548,7 @@ impl CaptureRuntime {
                         aec_ref_rx = Some(rx);
                         tx
                     });
-                    let (uploader, up_handle) = AudioUploader::spawn_with_sample_rate(
+                    let (uploader, up_handle) = AudioUploader::spawn(
                         endpoint.clone(),
                         "sys",
                         TrackRole::Ambient,
@@ -600,7 +600,7 @@ impl CaptureRuntime {
 
         // 3. Persistent PTT uploader (`ptt`, role=query) + optional continuous ambient mic (`mic`).
         let ptt_uploader = opts.ptt.then(|| {
-            let (up, h) = AudioUploader::spawn_with_sample_rate(
+            let (up, h) = AudioUploader::spawn(
                 endpoint.clone(),
                 "ptt",
                 TrackRole::Query,
@@ -632,7 +632,7 @@ impl CaptureRuntime {
             {
                 Ok(cap_handle) => {
                     mic_initial = (TrackState::Healthy, None);
-                    let (mic_up, up_handle) = AudioUploader::spawn_with_sample_rate(
+                    let (mic_up, up_handle) = AudioUploader::spawn(
                         endpoint.clone(),
                         "mic",
                         TrackRole::Ambient,
