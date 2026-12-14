@@ -1,8 +1,8 @@
 import './styles.css';
 import { render } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { WebAudioPlayer } from './audioPlayer.ts';
-import { SidearClient, extractHashPairCode, resolveSinkConfig } from './client.ts';
+import { SidearClient, extractHashPairCode, redeemBrowserPairCode, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
 import { DesktopControls } from './DesktopControls.tsx';
 import { HelpDialog } from './HelpDialog.tsx';
@@ -112,6 +112,11 @@ export function App() {
   const mutedSkipIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
 
+  const redeemBrowserPair = useCallback(
+    (code: string) => redeemBrowserPairCode(client, code, { isMounted: () => mountedRef.current }),
+    [client],
+  );
+
   useEffect(() => {
     mountedRef.current = true;
     const unsub = store.subscribe(() => setTick(store.version));
@@ -119,23 +124,13 @@ export function App() {
       const hashCode = extractHashPairCode();
       if (hashCode) {
         store.setTransport('connecting', 'Pairing…');
-        void client.pairBrowser(hashCode).then(
-          (paired) => {
-            if (!mountedRef.current) return;
-            if (paired.session_id) {
-              client.reconfigure({ sessionId: paired.session_id });
-            } else {
-              client.start();
-            }
-          },
-          (err: unknown) => {
-            if (!mountedRef.current) return;
-            const detail = err instanceof Error && err.message
-              ? `Pairing required — ${err.message}`
-              : 'Pairing required — scan or enter a fresh invite link.';
-            store.setTransport('auth_required', detail);
-          },
-        );
+        void redeemBrowserPair(hashCode).catch((err: unknown) => {
+          if (!mountedRef.current) return;
+          const detail = err instanceof Error && err.message
+            ? `Pairing required — ${err.message}`
+            : 'Pairing required — scan or enter a fresh invite link.';
+          store.setTransport('auth_required', detail);
+        });
       } else {
         client.start();
       }
@@ -147,7 +142,7 @@ export function App() {
       client.stop();
       store.dispose();
     };
-  }, [bridge, client, player, store]);
+  }, [bridge, client, player, redeemBrowserPair, store]);
 
   useEffect(() => {
     setFlaggedSegs(new Set());
@@ -317,19 +312,15 @@ export function App() {
 
   const submitBrowserPair = (e: Event) => {
     e.preventDefault();
+    if (bridge.isDesktopHost) return;
     const trimmed = browserPairCode.trim();
     if (!trimmed || browserPairing) return;
     setBrowserPairing(true);
     setActionNotice(null);
-    void client.pairBrowser(trimmed).then(
-      (paired) => {
-        if (!mountedRef.current) return;
+    void redeemBrowserPair(trimmed).then(
+      ({ applied }) => {
+        if (!applied || !mountedRef.current) return;
         setBrowserPairCode('');
-        if (paired.session_id) {
-          client.reconfigure({ sessionId: paired.session_id });
-        } else {
-          client.start();
-        }
       },
       (err: unknown) => {
         if (!mountedRef.current) return;

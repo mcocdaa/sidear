@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
 import {
   SidearClient,
+  applyBrowserPairResult,
   extractHashPairCode,
   generateSessionId,
+  persistBrowserSessionInUrl,
   prepareSessionForCapture,
+  redeemBrowserPairCode,
   resolveSinkConfig,
   type ClientRequestError,
+  type HistoryLike,
+  type LocationLike,
   type PrepareSessionError,
 } from './client.ts';
 import {
@@ -2218,4 +2223,313 @@ test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /q
   await flushMicrotasks();
   assert.equal(store.transport.kind, 'forbidden');
   assert.match(store.transport.detail, /Access denied/);
+});
+
+function createMockBrowserNav(initialUrl: string) {
+  const current = new URL(initialUrl, 'https://sidear.example');
+  const historyLog: string[] = [];
+  const loc: LocationLike = {
+    get pathname() { return current.pathname; },
+    get search() { return current.search; },
+    get hash() { return current.hash; },
+  };
+  const hist: HistoryLike = {
+    replaceState: (_data, _unused, url) => {
+      const next = String(url ?? '');
+      historyLog.push(next);
+      const parsed = new URL(next, current.origin);
+      current.pathname = parsed.pathname;
+      current.search = parsed.search;
+      current.hash = parsed.hash;
+    },
+  };
+  return { current, loc, hist, historyLog };
+}
+
+test('persistBrowserSessionInUrl preserves non-sensitive params, strips sensitive params and hash, and survives simulated reload', () => {
+  const nav = createMockBrowserNav(
+    'https://sidear.example/live?api=/sidear&lang=zh&theme=dark&session=default&pair=p1&PAIR=p2&code=c1&Code=c2&token=t1&TOKEN=t2&auth=a1&Auth=a2&access_token=at1&ACCESS_TOKEN=at2#pair=hash_secret',
+  );
+
+  const nextUrl = persistBrowserSessionInUrl('  call-paired-42  ', nav.loc, nav.hist);
+  assert.ok(nextUrl);
+  assert.deepEqual(nav.historyLog, [nextUrl]);
+  assert.equal(nextUrl.includes('#'), false);
+  assert.equal(nav.current.pathname, '/live');
+  assert.equal(nav.current.hash, '');
+
+  const persistedParams = nav.current.searchParams;
+  assert.equal(persistedParams.get('session'), 'call-paired-42');
+  assert.equal(persistedParams.get('api'), '/sidear');
+  assert.equal(persistedParams.get('lang'), 'zh');
+  assert.equal(persistedParams.get('theme'), 'dark');
+  for (const key of persistedParams.keys()) {
+    assert.equal(
+      ['pair', 'code', 'token', 'auth', 'access_token'].includes(key.toLowerCase()),
+      false,
+      `Unexpected sensitive param retained: ${key}`,
+    );
+  }
+  for (const secret of ['p1', 'p2', 'c1', 'c2', 't1', 't2', 'a1', 'a2', 'at1', 'at2', 'hash_secret']) {
+    assert.equal(nav.current.href.includes(secret), false, `Secret "${secret}" leaked into URL`);
+  }
+
+  // Simulated browser refresh reads location.search via resolveSinkConfig -> recovers exact session_id and apiBase
+  const reloadedCfg = resolveSinkConfig(nav.loc.search);
+  assert.deepEqual(reloadedCfg, { apiBase: '/sidear', sessionId: 'call-paired-42' });
+
+  // Empty/blank sessionId and null location are no-ops without mutating history
+  const prevLen = nav.historyLog.length;
+  assert.equal(persistBrowserSessionInUrl('   ', nav.loc, nav.hist), null);
+  assert.equal(persistBrowserSessionInUrl('call-1', null, nav.hist), null);
+  assert.equal(nav.historyLog.length, prevLen);
+
+  // Empty pathname defaults to '/', protocol-relative pathname is normalized
+  const rootNav = createMockBrowserNav('https://sidear.example/');
+  assert.equal(persistBrowserSessionInUrl('call-root', { pathname: '', search: '' }, rootNav.hist), '/?session=call-root');
+  assert.equal(persistBrowserSessionInUrl('call-safe', { pathname: '//evil.example/x', search: '' }, rootNav.hist), '/evil.example/x?session=call-safe');
+
+  // Opaque-origin SecurityError from replaceState returns null without throwing
+  const throwingHist: HistoryLike = {
+    replaceState: () => { throw new Error('SecurityError: opaque origin'); },
+  };
+  assert.equal(persistBrowserSessionInUrl('call-opaque', { pathname: '/', search: '' }, throwingHist), null);
+});
+
+test('Shared redeemBrowserPairCode persists ?session= for both #pair= link and manual pairing, avoids 403 on reload, and skips URL mutation on desktop', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+  });
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  const timeline: string[] = [];
+  let authorizedSession: string | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    timeline.push(`${method} ${url}`);
+
+    if (url.endsWith('/api/pair') && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { code?: string };
+      if (body.code === 'link_invite_abc') {
+        authorizedSession = 'call-link-77';
+        return new Response(
+          JSON.stringify({ role: 'viewer', session_id: 'call-link-77', device_id: 'dev_link', token: 'secret_tok_link' }),
+          { status: 200 },
+        );
+      }
+      if (body.code === 'manual_invite_xyz') {
+        authorizedSession = 'call-manual-88';
+        return new Response(
+          JSON.stringify({ role: 'viewer', session_id: 'call-manual-88', device_id: 'dev_manual', token: 'secret_tok_manual' }),
+          { status: 200 },
+        );
+      }
+      if (body.code === 'host_wide_code') {
+        authorizedSession = 'call-existing';
+        return new Response(
+          JSON.stringify({ role: 'host', session_id: null, device_id: 'dev_host' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ detail: 'Expired pairing code' }), { status: 401 });
+    }
+
+    const snapMatch = /\/api\/sessions\/([^/]+)\/snapshot$/.exec(url);
+    if (snapMatch) {
+      const sid = decodeURIComponent(snapMatch[1] ?? '');
+      if (!authorizedSession) {
+        return new Response(JSON.stringify({ detail: 'Pairing required' }), { status: 401 });
+      }
+      if (sid !== authorizedSession) {
+        return new Response(JSON.stringify({ detail: 'Forbidden session' }), { status: 403 });
+      }
+      const snap: SessionSnapshot = {
+        session_id: sid,
+        status: 'running',
+        asr_mode: 'deepseek-diarized',
+        last_seq: 1,
+        speakers: {},
+        segments: [],
+        states: {},
+        cards: [],
+        viewer_role: 'viewer',
+      };
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ detail: 'Unexpected endpoint' }), { status: 404 });
+  }) as typeof fetch;
+
+  // 1. Link-hash #pair= startup flow: strip #pair= before POST /api/pair, persist ?session= before snapshot fetch, reload stays 200
+  const linkNav = createMockBrowserNav('https://sidear.example/?api=/sidear&lang=zh&token=stale_tok#pair=link_invite_abc');
+  const wrappedLinkHist: HistoryLike = {
+    replaceState: (data, unused, url) => {
+      timeline.push(`replaceState ${String(url ?? '')}`);
+      linkNav.hist.replaceState?.(data, unused, url);
+    },
+  };
+  const linkCfg = resolveSinkConfig(linkNav.loc.search);
+  assert.deepEqual(linkCfg, { apiBase: '/sidear', sessionId: 'default' });
+  const linkStore = new SidearStore(linkCfg.sessionId);
+  const linkClient = new SidearClient(linkCfg, linkStore);
+  t.after(() => { linkClient.stop(); linkStore.dispose(); });
+
+  const hashCode = extractHashPairCode(linkNav.loc, wrappedLinkHist);
+  assert.equal(hashCode, 'link_invite_abc');
+  assert.equal(linkNav.loc.hash, '');
+
+  const linkRes = await redeemBrowserPairCode(linkClient, hashCode, { loc: linkNav.loc, hist: wrappedLinkHist });
+  await flushMicrotasks();
+
+  assert.equal(linkRes.applied, true);
+  assert.equal(linkRes.paired.session_id, 'call-link-77');
+  assert.ok(linkRes.persistedUrl);
+  assert.equal(linkStore.sessionId, 'call-link-77');
+  assert.equal(linkStore.transport.kind, 'ws');
+  assert.equal(linkNav.current.hash, '');
+  assert.equal(linkNav.current.searchParams.get('session'), 'call-link-77');
+  assert.equal(linkNav.current.searchParams.get('api'), '/sidear');
+  assert.equal(linkNav.current.searchParams.get('lang'), 'zh');
+  assert.equal(linkNav.current.searchParams.get('token'), null);
+  assert.equal(linkNav.current.href.includes('link_invite_abc'), false);
+  assert.equal(linkNav.current.href.includes('secret_tok_link'), false);
+
+  // Strict ordering: strip #pair= -> POST /api/pair -> replaceState(?session=call-link-77) -> GET /snapshot
+  const idxStrip = timeline.findIndex((entry) => entry.startsWith('replaceState /?api=/sidear'));
+  const idxPair = timeline.indexOf('POST /sidear/api/pair');
+  const idxPersist = timeline.findIndex((entry) => entry.startsWith('replaceState /?api=%2Fsidear') && entry.includes('session=call-link-77'));
+  const idxSnap = timeline.indexOf('GET /sidear/api/sessions/call-link-77/snapshot');
+  assert.ok(idxStrip >= 0 && idxPair > idxStrip && idxPersist > idxPair && idxSnap > idxPersist, `Unexpected order: ${JSON.stringify(timeline)}`);
+
+  // Simulate full browser reload after link pairing: recovers session=call-link-77 (NOT default -> 403)
+  const linkReloadCfg = resolveSinkConfig(linkNav.loc.search);
+  assert.deepEqual(linkReloadCfg, { apiBase: '/sidear', sessionId: 'call-link-77' });
+  const linkReloadStore = new SidearStore(linkReloadCfg.sessionId);
+  const linkReloadClient = new SidearClient(linkReloadCfg, linkReloadStore);
+  t.after(() => { linkReloadClient.stop(); linkReloadStore.dispose(); });
+  linkReloadClient.start();
+  await flushMicrotasks();
+  assert.equal(linkReloadStore.sessionId, 'call-link-77');
+  assert.equal(linkReloadStore.transport.kind, 'ws');
+
+  // 2. Manual pairing code submission uses the exact same shared helper & persists ?session= for reload
+  authorizedSession = null;
+  const manualNav = createMockBrowserNav('https://sidear.example/watch?theme=dark&CODE=old_code');
+  const manualCfg = resolveSinkConfig(manualNav.loc.search);
+  assert.deepEqual(manualCfg, { apiBase: '', sessionId: 'default' });
+  const manualStore = new SidearStore(manualCfg.sessionId);
+  const manualClient = new SidearClient(manualCfg, manualStore);
+  t.after(() => { manualClient.stop(); manualStore.dispose(); });
+
+  manualClient.start();
+  await flushMicrotasks();
+  assert.equal(manualStore.transport.kind, 'auth_required');
+
+  const manualRes = await redeemBrowserPairCode(manualClient, 'manual_invite_xyz', { loc: manualNav.loc, hist: manualNav.hist });
+  await flushMicrotasks();
+  assert.equal(manualRes.applied, true);
+  assert.equal(manualStore.sessionId, 'call-manual-88');
+  assert.equal(manualStore.transport.kind, 'ws');
+  assert.equal(manualNav.current.pathname, '/watch');
+  assert.equal(manualNav.current.hash, '');
+  assert.equal(manualNav.current.searchParams.get('session'), 'call-manual-88');
+  assert.equal(manualNav.current.searchParams.get('theme'), 'dark');
+  assert.equal(manualNav.current.searchParams.get('CODE'), null);
+  assert.equal(manualNav.current.href.includes('manual_invite_xyz'), false);
+  assert.equal(manualNav.current.href.includes('secret_tok_manual'), false);
+
+  // Simulate full browser reload after manual pairing -> HTTP 200 on call-manual-88, never 403 on default
+  const manualReloadCfg = resolveSinkConfig(manualNav.loc.search);
+  assert.deepEqual(manualReloadCfg, { apiBase: '', sessionId: 'call-manual-88' });
+  const manualReloadStore = new SidearStore(manualReloadCfg.sessionId);
+  const manualReloadClient = new SidearClient(manualReloadCfg, manualReloadStore);
+  t.after(() => { manualReloadClient.stop(); manualReloadStore.dispose(); });
+  manualReloadClient.start();
+  await flushMicrotasks();
+  assert.equal(manualReloadStore.sessionId, 'call-manual-88');
+  assert.equal(manualReloadStore.transport.kind, 'ws');
+
+  // 3. Failed #pair= redemption leaves #pair= stripped and does NOT write ?session=
+  const failNav = createMockBrowserNav('https://sidear.example/?api=/sidear#pair=expired_code_000');
+  const failStore = new SidearStore('default');
+  const failClient = new SidearClient(resolveSinkConfig(failNav.loc.search), failStore);
+  t.after(() => { failClient.stop(); failStore.dispose(); });
+
+  const failCode = extractHashPairCode(failNav.loc, failNav.hist);
+  assert.equal(failCode, 'expired_code_000');
+  assert.equal(failNav.loc.hash, '');
+  await assert.rejects(
+    () => redeemBrowserPairCode(failClient, failCode, { loc: failNav.loc, hist: failNav.hist }),
+    /Expired pairing code/,
+  );
+  assert.deepEqual(failNav.historyLog, ['/?api=/sidear']);
+  assert.equal(failNav.current.hash, '');
+  assert.equal(failNav.current.searchParams.get('session'), null);
+  assert.equal(failNav.current.href.includes('expired_code_000'), false);
+
+  // 4. Unmounted guard skips URL mutation and client reconfigure
+  const unmountedNav = createMockBrowserNav('https://sidear.example/');
+  const unmountedStore = new SidearStore('default');
+  const unmountedClient = new SidearClient({ apiBase: '', sessionId: 'default' }, unmountedStore);
+  t.after(() => { unmountedClient.stop(); unmountedStore.dispose(); });
+  const unmountedRes = await redeemBrowserPairCode(unmountedClient, 'manual_invite_xyz', {
+    loc: unmountedNav.loc,
+    hist: unmountedNav.hist,
+    isMounted: () => false,
+  });
+  assert.equal(unmountedRes.applied, false);
+  assert.equal(unmountedRes.persistedUrl, null);
+  assert.equal(unmountedNav.historyLog.length, 0);
+  assert.equal(unmountedClient.getConfig().sessionId, 'default');
+
+  // 5. Host-wide pairing without session_id reconnects current session without touching URL
+  const hostNav = createMockBrowserNav('https://sidear.example/?session=call-existing');
+  const hostStore = new SidearStore('call-existing');
+  const hostClient = new SidearClient({ apiBase: '', sessionId: 'call-existing' }, hostStore);
+  t.after(() => { hostClient.stop(); hostStore.dispose(); });
+  const hostRes = await redeemBrowserPairCode(hostClient, 'host_wide_code', { loc: hostNav.loc, hist: hostNav.hist });
+  await flushMicrotasks();
+  assert.equal(hostRes.applied, true);
+  assert.equal(hostRes.persistedUrl, null);
+  assert.equal(hostNav.historyLog.length, 0);
+  assert.equal(hostStore.transport.kind, 'ws');
+
+  // 6. Desktop host mode never mutates browser URL even if applyBrowserPairResult is invoked
+  const desktopNav = createMockBrowserNav('https://sidear.example/');
+  const desktopBridge = createHostBridge({
+    core: {
+      invoke: async <T = unknown>(cmd: string): Promise<T> => {
+        if (cmd === 'subscribe_session_events' || cmd === 'unsubscribe_session_events') return undefined as T;
+        throw new Error(`Unexpected desktop cmd: ${cmd}`);
+      },
+    },
+    event: {
+      listen: async () => () => undefined,
+    },
+  });
+  const desktopStore = new SidearStore('default');
+  const desktopClient = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 'default' }, desktopStore, desktopBridge);
+  t.after(() => { desktopClient.stop(); desktopStore.dispose(); });
+  assert.equal(desktopClient.isDesktopHost, true);
+  const desktopUrl = applyBrowserPairResult(
+    desktopClient,
+    { role: 'desktop', session_id: 'call-desk-1', device_id: 'desk-1' },
+    { loc: desktopNav.loc, hist: desktopNav.hist },
+  );
+  assert.equal(desktopUrl, null);
+  assert.equal(desktopNav.historyLog.length, 0);
 });

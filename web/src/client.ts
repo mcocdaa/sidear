@@ -48,6 +48,29 @@ export interface BrowserPairResult {
   device_id?: string | null;
 }
 
+export interface LocationLike {
+  hash?: string;
+  pathname?: string;
+  search?: string;
+}
+
+export interface HistoryLike {
+  replaceState?: (data: unknown, unused: string, url?: string | URL | null) => void;
+}
+
+export interface BrowserPairApplyOptions {
+  loc?: LocationLike | null;
+  hist?: HistoryLike | null;
+  override?: RequestTargetOverride;
+  isMounted?: () => boolean;
+}
+
+export interface RedeemBrowserPairResult {
+  paired: BrowserPairResult;
+  persistedUrl: string | null;
+  applied: boolean;
+}
+
 export interface ClientRequestError extends Error {
   status?: number;
 }
@@ -88,6 +111,7 @@ interface RawHttpResult {
 const badApi = (s: string) => `Invalid ?api= value "${s}" (use /path or http(s):// URL).`;
 const AUTH_REQUIRED_DETAIL = 'Pairing required — scan or enter a fresh invite link.';
 const FORBIDDEN_DETAIL = 'Access denied (read-only).';
+const SENSITIVE_URL_PARAMS = new Set(['pair', 'code', 'token', 'auth', 'access_token']);
 
 function normalizeAuthToken(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -139,8 +163,8 @@ export function generateSessionId(): string {
 }
 
 export function extractHashPairCode(
-  locationLike?: { hash?: string; pathname?: string; search?: string } | null,
-  historyLike?: { replaceState?: (data: unknown, unused: string, url?: string | URL | null) => void } | null,
+  locationLike?: LocationLike | null,
+  historyLike?: HistoryLike | null,
 ): string | null {
   const loc = locationLike === undefined ? globalThis.location : locationLike;
   const hist = historyLike === undefined ? globalThis.history : historyLike;
@@ -159,6 +183,72 @@ export function extractHashPairCode(
     /* Ignore opaque origin replaceState restrictions */
   }
   return code;
+}
+
+export function persistBrowserSessionInUrl(
+  sessionId: string,
+  loc?: LocationLike | null,
+  hist?: HistoryLike | null,
+): string | null {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!trimmed) return null;
+
+  const targetLoc = loc === undefined ? globalThis.location : loc;
+  const targetHist = hist === undefined ? globalThis.history : hist;
+  if (!targetLoc) return null;
+
+  const rawSearch = typeof targetLoc.search === 'string' ? targetLoc.search : '';
+  const params = new URLSearchParams(rawSearch);
+  const keysToDelete = new Set<string>();
+  for (const key of params.keys()) {
+    if (SENSITIVE_URL_PARAMS.has(key.toLowerCase())) {
+      keysToDelete.add(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    params.delete(key);
+  }
+  params.set('session', trimmed);
+
+  const rawPathname = typeof targetLoc.pathname === 'string' && targetLoc.pathname ? targetLoc.pathname : '/';
+  const pathname = rawPathname.replace(/^\/{2,}/, '/');
+  const nextUrl = `${pathname}?${params.toString()}`;
+  try {
+    targetHist?.replaceState?.(null, '', nextUrl);
+  } catch {
+    return null;
+  }
+  return nextUrl;
+}
+
+export function applyBrowserPairResult(
+  client: SidearClient,
+  paired: BrowserPairResult,
+  opts?: Pick<BrowserPairApplyOptions, 'loc' | 'hist'>,
+): string | null {
+  const sessionId = typeof paired.session_id === 'string' ? paired.session_id.trim() : '';
+  if (sessionId) {
+    const persistedUrl = client.isDesktopHost
+      ? null
+      : persistBrowserSessionInUrl(sessionId, opts?.loc, opts?.hist);
+    client.reconfigure({ sessionId });
+    return persistedUrl;
+  }
+  client.start();
+  return null;
+}
+
+export async function redeemBrowserPairCode(
+  client: SidearClient,
+  code: string,
+  opts?: BrowserPairApplyOptions,
+): Promise<RedeemBrowserPairResult> {
+  const paired = await client.pairBrowser(code, opts?.override);
+  if (opts?.isMounted && !opts.isMounted()) {
+    return { paired, persistedUrl: null, applied: false };
+  }
+  const persistedUrl = applyBrowserPairResult(client, paired, opts);
+  return { paired, persistedUrl, applied: true };
 }
 
 export function parseApiBase(raw: string): { apiBase: string; apiError?: string } {
@@ -322,8 +412,12 @@ export class SidearClient {
     this.bridge = bridge;
   }
 
-  private get isDesktop(): boolean {
+  get isDesktopHost(): boolean {
     return Boolean(this.bridge?.isDesktopHost);
+  }
+
+  private get isDesktop(): boolean {
+    return this.isDesktopHost;
   }
 
   getConfig(): Readonly<SinkConfig> {
