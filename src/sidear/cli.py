@@ -1,24 +1,15 @@
-"""CLI entry point for Sidear (`serve`, `replay`, `mcp`, `read`, `wait`, `card`, `speaker`)."""
+"""Parse commands and run the requested Sidear transport or client."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
-import importlib
-import importlib.util
-import inspect
 import json
-import logging
 import os
-import re
-import shutil
 import sys
-from collections.abc import AsyncGenerator, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlparse
 
 from sidear import __version__
 from sidear.client import (
@@ -30,55 +21,26 @@ from sidear.client import (
     format_state,
     format_transcript,
 )
+from sidear.composition import (
+    ServeConfig,
+    _build_runtime,
+    _managed_runtime,
+    build_serve_app,
+)
+from sidear.composition import _mcp_connect_host as _mcp_connect_host
+from sidear.providers import ASR_MODES, _parse_llm_presets, _resolve_asr_mode
 
 if TYPE_CHECKING:
     import uvicorn
     from fastapi import FastAPI
 
-    from sidear.core import SessionContext, SessionManager, SidearRuntime, Source
-    from sidear.processors import AgentDriver, TTSBackend
+    from sidear.core import Source
     from sidear.sources import FileReplaySource
 
     class _SidearUvicornServer(uvicorn.Server):
         def __init__(self, config: uvicorn.Config, app: FastAPI) -> None: ...
         def handle_exit(self, sig: int, frame: Any) -> None: ...
         async def shutdown(self, sockets: list[Any] | None = None) -> None: ...
-
-
-logger = logging.getLogger(__name__)
-_LLM_PRESETS: tuple[str, ...] = ("notes", "qa", "secretary")
-_HOSTED_LLM_DOMAINS: tuple[str, ...] = ("api.deepseek.com", "api.openai.com")
-_HOSTED_TTS_DOMAINS: tuple[str, ...] = ("api.openai.com",)
-_PROMPT_FILE_SUFFIXES: tuple[str, ...] = (".md", ".txt", ".prompt")
-_PLUGIN_COUNTER = 0
-
-
-@dataclass(slots=True)
-class ServeConfig:
-    """Consolidated runtime & server configuration for `sidear serve` / `replay` / `mcp`."""
-
-    session_id: str = "default"
-    asr_mode: str | None = "auto"
-    record_dir: Path | None = None
-    archive_dir: Path | None = None
-    flat_record_dir: bool = False
-    enable_mcp: bool = True
-    enable_cli_sink: bool = False
-    emit_deltas: bool = True
-    host: str = "127.0.0.1"
-    port: int = 8765
-    context_docs: Sequence[str] = ()
-    sources: Sequence[Source] = ()
-    on_sources_done: Callable[[], None] | None = None
-    llm_presets: Sequence[str] = ()
-    tts_mode: str = "none"
-    agent_backend: str | None = None
-    agent_prompt: str | Path | None = None
-    agent_driver: AgentDriver | None = None
-    plugins: Sequence[str] = ()
-    glossary: Path | None = None
-    diagnostics_dir: Path | None = None
-    access_token_file: Path | None = None
 
 
 def _parse_dotenv_value(raw_val: str) -> str:
@@ -135,21 +97,6 @@ def load_dotenv(path: Path | None = None) -> int:
     return loaded
 
 
-def _has_xfyun_credentials() -> bool:
-    return all(
-        bool(os.environ.get(name, "").strip())
-        for name in ("XFYUN_APP_ID", "XFYUN_API_KEY", "XFYUN_API_SECRET")
-    )
-
-
-def _resolve_asr_mode(mode: str | None) -> str:
-    if mode is None or mode == "auto":
-        if _has_xfyun_credentials():
-            return "xfyun"
-        return "deepseek" if os.environ.get("DEEPSEEK_API_KEY", "").strip() else "mock"
-    return mode
-
-
 def _make_replay(
     wav_path: Path, *, track: str = "file", chunk_ms: int = 500, fast: bool = False
 ) -> FileReplaySource:
@@ -160,513 +107,12 @@ def _make_replay(
     return FileReplaySource(wav_path, track=track, chunk_ms=chunk_ms, realtime=not fast)
 
 
-def _parse_llm_presets(raw_values: Sequence[str] | None) -> tuple[str, ...]:
-    """Normalize repeatable and/or comma-separated `--llm` presets, preserving order."""
-    if not raw_values:
-        return ()
-    presets: list[str] = []
-    seen: set[str] = set()
-    allowed = ", ".join(_LLM_PRESETS)
-    for item in raw_values:
-        parts = [part.strip().lower() for part in item.split(",")]
-        if not parts or any(not part for part in parts):
-            raise ValueError(
-                f"Invalid --llm preset specification: {item!r}. Choose from: {allowed}."
-            )
-        for preset in parts:
-            if preset not in _LLM_PRESETS:
-                raise ValueError(f"Unknown --llm preset: {preset!r}. Choose from: {allowed}.")
-            if preset not in seen:
-                seen.add(preset)
-                presets.append(preset)
-    return tuple(presets)
-
-
 def _llm_arg_type(value: str) -> str:
     try:
         _parse_llm_presets((value,))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
-
-
-def _is_hosted_url(url: str, hosted_domains: tuple[str, ...]) -> bool:
-    parsed = urlparse(url if "://" in url else f"https://{url}")
-    host = (parsed.hostname or "").strip().lower()
-    return any(host == domain or host.endswith(f".{domain}") for domain in hosted_domains)
-
-
-def _has_env(*names: str) -> bool:
-    return any(bool(os.environ.get(name, "").strip()) for name in names)
-
-
-def _resolve_tts_backend(tts_mode: str, presets: Sequence[str]) -> TTSBackend | None:
-    from sidear.processors.tts import (
-        DEFAULT_TTS_BASE_URL,
-        MockTTSBackend,
-        OpenAICompatTTSBackend,
-    )
-
-    if tts_mode == "mock":
-        return MockTTSBackend()
-    if tts_mode == "openai":
-        tts_base = (
-            os.environ.get("SIDEAR_TTS_BASE_URL", "").strip()
-            or os.environ.get("OPENAI_BASE_URL", "").strip()
-            or DEFAULT_TTS_BASE_URL
-        )
-        if _is_hosted_url(tts_base, _HOSTED_TTS_DOMAINS) and not _has_env(
-            "SIDEAR_TTS_API_KEY", "OPENAI_API_KEY"
-        ):
-            raise ValueError(
-                "--tts openai requires SIDEAR_TTS_API_KEY or OPENAI_API_KEY when targeting "
-                f"{tts_base} (set a custom SIDEAR_TTS_BASE_URL for keyless local TTS, "
-                "or use --tts mock)."
-            )
-        return OpenAICompatTTSBackend()
-    if tts_mode == "none":
-        if "secretary" not in presets:
-            return None
-        tts_base_env = os.environ.get("SIDEAR_TTS_BASE_URL", "").strip()
-        has_custom_tts_url = bool(tts_base_env) and not _is_hosted_url(
-            tts_base_env, _HOSTED_TTS_DOMAINS
-        )
-        if _has_env("SIDEAR_TTS_API_KEY", "OPENAI_API_KEY") or has_custom_tts_url:
-            return OpenAICompatTTSBackend()
-        raise ValueError(
-            "The 'secretary' --llm preset requires a TTS backend. "
-            "Set SIDEAR_TTS_API_KEY, OPENAI_API_KEY, or a custom SIDEAR_TTS_BASE_URL, "
-            "or pass --tts mock (or --tts openai)."
-        )
-    raise ValueError(f"Unsupported --tts mode: {tts_mode!r}. Choose 'none', 'openai', or 'mock'.")
-
-
-def _validate_llm_credentials(presets: Sequence[str]) -> None:
-    if not presets:
-        return
-    from sidear.processors.llm import DEFAULT_LLM_BASE_URL
-
-    llm_base = (
-        os.environ.get("SIDEAR_LLM_BASE_URL", "").strip()
-        or os.environ.get("DEEPSEEK_BASE_URL", "").strip()
-        or DEFAULT_LLM_BASE_URL
-    )
-    if _is_hosted_url(llm_base, _HOSTED_LLM_DOMAINS) and not _has_env(
-        "SIDEAR_LLM_API_KEY", "DEEPSEEK_API_KEY"
-    ):
-        joined = ",".join(presets)
-        raise ValueError(
-            f"--llm {joined} requires SIDEAR_LLM_API_KEY or DEEPSEEK_API_KEY when targeting "
-            f"{llm_base} (or set a custom SIDEAR_LLM_BASE_URL for a keyless local endpoint)."
-        )
-
-
-def _mcp_connect_host(bind_host: str) -> str:
-    """Map wildcard server bind hosts to local loopback for in-host MCP clients."""
-    cleaned = bind_host.strip()
-    if cleaned in ("", "0.0.0.0", "::", "[::]"):
-        return "127.0.0.1"
-    if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
-        return f"[{cleaned}]"
-    return cleaned
-
-
-def _looks_like_path(value: str) -> bool:
-    s = value.strip()
-    if not s or "\n" in s or "\r" in s:
-        return False
-    if s.startswith(("./", "../", "~/", "/", ".\\", "..\\", "~\\", "\\")):
-        return True
-    if len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"):
-        return True
-    if s.lower().endswith(_PROMPT_FILE_SUFFIXES):
-        return True
-    return ("/" in s or "\\" in s) and not any(ch.isspace() for ch in s)
-
-
-def _resolve_agent_prompt(prompt_arg: str | Path | None) -> str:
-    from sidear.processors.agent import DEFAULT_AGENT_SYSTEM_PROMPT
-
-    if prompt_arg is None:
-        return DEFAULT_AGENT_SYSTEM_PROMPT
-    if isinstance(prompt_arg, Path):
-        p = prompt_arg.expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Agent prompt file not found: {p}")
-        return p.read_text(encoding="utf-8")
-    if not prompt_arg.strip():
-        return DEFAULT_AGENT_SYSTEM_PROMPT
-    if prompt_arg.startswith("@"):
-        raw_path = prompt_arg[1:].strip()
-        if not raw_path:
-            raise ValueError("Invalid --agent-prompt '@': missing file path.")
-        p = Path(raw_path).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Agent prompt file not found: {p}")
-        return p.read_text(encoding="utf-8")
-    try:
-        candidate = Path(prompt_arg).expanduser()
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        pass
-    if _looks_like_path(prompt_arg):
-        raise FileNotFoundError(
-            f"Agent prompt file not found: {prompt_arg!r} "
-            "(prefix with @path/to/file for explicit files, or pass literal prompt text)."
-        )
-    return prompt_arg
-
-
-def _make_agent_driver(backend: str, *, driver: AgentDriver | None = None) -> AgentDriver:
-    from sidear.processors.agent import CodexAppServerDriver
-
-    if backend != "codex":
-        raise ValueError(f"Unsupported --agent backend: {backend!r}. Choose 'codex'.")
-    if driver is not None:
-        return driver
-    if shutil.which("codex") is None:
-        raise FileNotFoundError(
-            "Agent binary 'codex' was not found on PATH. Install Codex CLI or omit --agent."
-        )
-    return CodexAppServerDriver()
-
-
-def _load_plugin_hook(spec: str) -> Callable[[SidearRuntime, SessionContext], Any]:
-    global _PLUGIN_COUNTER
-    raw = spec.strip()
-    target, sep, attr_path = raw.rpartition(":")
-    target = target.strip()
-    attr_path = attr_path.strip()
-    if not sep or not target or not attr_path or "/" in attr_path or "\\" in attr_path:
-        raise ValueError(
-            f"Invalid --plugin spec {spec!r}: expected 'path/to/file.py:setup' or 'pkg.mod:setup'."
-        )
-
-    is_file_spec = (
-        target.endswith(".py") or "/" in target or "\\" in target or target.startswith((".", "~"))
-    )
-    if is_file_spec:
-        plugin_path = Path(target).expanduser()
-        if not plugin_path.is_file():
-            raise FileNotFoundError(f"Plugin file not found: {plugin_path}")
-        _PLUGIN_COUNTER += 1
-        safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", plugin_path.stem) or "plugin"
-        mod_name = f"_sidear_plugin_{_PLUGIN_COUNTER}_{safe_stem}"
-        mod_spec = importlib.util.spec_from_file_location(mod_name, plugin_path)
-        if mod_spec is None or mod_spec.loader is None:
-            raise ValueError(f"Could not load Python module from {plugin_path}")
-        module = importlib.util.module_from_spec(mod_spec)
-        sys.modules[mod_name] = module
-        try:
-            mod_spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop(mod_name, None)
-            raise
-    else:
-        try:
-            module = importlib.import_module(target)
-        except ImportError as exc:
-            raise ValueError(f"Failed to import plugin module {target!r}: {exc}") from exc
-
-    obj: Any = module
-    for part in attr_path.split("."):
-        if not part or not hasattr(obj, part):
-            raise ValueError(f"Plugin attribute {attr_path!r} not found in {target!r}")
-        obj = getattr(obj, part)
-    if not callable(obj):
-        raise ValueError(f"Plugin target {spec!r} is not callable")
-    if inspect.iscoroutinefunction(obj):
-        raise ValueError(f"Plugin hook {spec!r} must be synchronous: def setup(runtime, ctx)")
-    return obj
-
-
-def _apply_plugins(
-    runtime: SidearRuntime,
-    ctx: SessionContext,
-    specs: Sequence[str],
-) -> None:
-    for spec in specs:
-        hook = _load_plugin_hook(spec)
-        res = hook(runtime, ctx)
-        if inspect.isawaitable(res):
-            if inspect.iscoroutine(res):
-                res.close()
-            raise ValueError(f"Plugin hook {spec!r} must be synchronous: def setup(runtime, ctx)")
-
-
-def _load_context_docs(ctx: SessionContext, context_docs: Sequence[str]) -> None:
-    for item in context_docs:
-        name, raw_path = item.split("=", 1) if "=" in item else ("", item)
-        doc_path = Path(raw_path.strip())
-        key = name.strip() if "=" in item else doc_path.stem
-        if not key:
-            raise ValueError(f"Invalid --context specification: {item!r}")
-        if not doc_path.is_file():
-            raise FileNotFoundError(f"Context document not found: {doc_path}")
-        ctx.context_docs[key] = doc_path.read_text(encoding="utf-8")
-
-
-def _attach_asr(runtime: SidearRuntime, asr_mode: str | None, *, emit_deltas: bool) -> None:
-    from sidear.processors.deepseek_asr import DeepSeekASRProcessor
-    from sidear.processors.mock_asr import MockASRProcessor
-    from sidear.processors.xfyun_asr import XfyunASRProcessor
-
-    resolved = _resolve_asr_mode(asr_mode)
-    if resolved == "mock":
-        runtime.add_processor(MockASRProcessor(emit_deltas=emit_deltas))
-    elif resolved == "xfyun":
-        if not _has_xfyun_credentials():
-            raise RuntimeError(
-                "XFYUN_APP_ID, XFYUN_API_KEY, and XFYUN_API_SECRET are required for --asr xfyun. "
-                "Set them in .env / environment or use --asr deepseek / --asr mock."
-            )
-        runtime.add_processor(XfyunASRProcessor(emit_deltas=emit_deltas))
-    elif resolved in ("deepseek", "deepseek-diarized"):
-        if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-            raise RuntimeError(
-                "DEEPSEEK_API_KEY is not set. Set it in .env / environment or use --asr mock."
-            )
-        split = None
-        if resolved == "deepseek-diarized":
-            from sidear.processors.speaker_turns import LocalSpeakerTurns
-
-            model_dir = Path(
-                os.environ.get("SIDEAR_SPEAKER_MODELS") or "~/.local/share/sidear/models"
-            ).expanduser()
-            split = LocalSpeakerTurns(
-                embedding_model=str(model_dir / "embedding.onnx"),
-                segmentation_model=str(model_dir / "segmentation.onnx"),
-            ).split
-        runtime.add_processor(DeepSeekASRProcessor(emit_deltas=emit_deltas, turn_splitter=split))
-    elif resolved != "none":
-        raise ValueError(f"Unsupported ASR mode: {resolved!r}")
-
-
-def _wire_transcription(runtime: SidearRuntime, cfg: ServeConfig) -> None:
-    """Each session has its own recognizer, speaker profiles and archive."""
-    from sidear.sinks import CliSubtitleSink, JsonlArchiveSink
-
-    _attach_asr(runtime, cfg.asr_mode, emit_deltas=cfg.emit_deltas)
-    if cfg.glossary is not None:
-        from sidear.processors.glossary import GlossaryProcessor
-
-        runtime.add_processor(GlossaryProcessor(cfg.glossary))
-    if cfg.enable_cli_sink:
-        runtime.add_sink(CliSubtitleSink(show_deltas=cfg.emit_deltas))
-    if cfg.archive_dir is not None:
-        runtime.add_sink(JsonlArchiveSink(cfg.archive_dir))
-
-
-def _build_runtime(
-    config: ServeConfig | None = None,
-    *,
-    mcp_url: str | None = None,
-    **kwargs: Any,
-) -> tuple[SessionManager, SidearRuntime]:
-    from sidear.core import SessionManager, SidearRuntime
-    from sidear.processors.agent import AgentProcessor
-    from sidear.processors.llm import (
-        make_notes_processor,
-        make_qa_processor,
-        make_secretary_processor,
-    )
-    from sidear.processors.tts import TTSProcessor
-
-    cfg = config if config is not None else ServeConfig(**kwargs)
-    if cfg.agent_prompt is not None and cfg.agent_backend is None:
-        raise ValueError("--agent-prompt requires --agent to be set.")
-
-    presets = _parse_llm_presets(cfg.llm_presets)
-    tts_backend = _resolve_tts_backend(cfg.tts_mode, presets)
-    _validate_llm_credentials(presets)
-
-    agent_processor: AgentProcessor | None = None
-    if cfg.agent_backend is not None:
-        resolved_mcp_url = (mcp_url or "").strip()
-        if not resolved_mcp_url:
-            raise ValueError("mcp_url is required when agent_backend is set.")
-        agent_processor = AgentProcessor(
-            _make_agent_driver(cfg.agent_backend, driver=cfg.agent_driver),
-            mcp_url=resolved_mcp_url,
-            system_prompt=_resolve_agent_prompt(cfg.agent_prompt),
-            lazy_start=True,
-        )
-
-    sessions = SessionManager(record_dir=None if cfg.flat_record_dir else cfg.record_dir)
-    ctx = sessions.create(
-        cfg.session_id, record_dir=cfg.record_dir if cfg.flat_record_dir else None
-    )
-    _load_context_docs(ctx, cfg.context_docs)
-
-    runtime = SidearRuntime(ctx)
-    sessions.attach_runtime(ctx.session_id, runtime)
-    for source in cfg.sources:
-        runtime.add_source(source)
-
-    _wire_transcription(runtime, cfg)
-
-    # Attach TTSProcessor before LLM presets so reversed shutdown stops LLMs before closing backend.
-    if tts_backend is not None:
-        runtime.add_processor(TTSProcessor(tts_backend))
-    for preset in presets:
-        if preset == "notes":
-            runtime.add_processor(make_notes_processor())
-        elif preset == "qa":
-            runtime.add_processor(make_qa_processor(tts_backend=tts_backend))
-        elif preset == "secretary":
-            assert tts_backend is not None
-            runtime.add_processor(make_secretary_processor(tts_backend))
-    if agent_processor is not None:
-        runtime.add_processor(agent_processor)
-
-    _apply_plugins(runtime, ctx, cfg.plugins)
-    return sessions, runtime
-
-
-@contextlib.asynccontextmanager
-async def _managed_runtime(
-    sessions: SessionManager,
-    runtime: SidearRuntime,
-    *,
-    watch_sources: bool = False,
-    on_sources_done: Callable[[], None] | None = None,
-) -> AsyncGenerator[None, None]:
-    """Start runtime, optionally flush replay sources in background, and cleanly tear down."""
-    watcher: asyncio.Task[None] | None = None
-    from sidear.quality import SessionQuality
-
-    try:
-        sessions.attach_runtime(runtime.ctx.session_id, runtime)
-        if not any(isinstance(s, SessionQuality) for s in runtime.sinks):
-            runtime.add_sink(SessionQuality(runtime))
-        await runtime.start()
-        if watch_sources:
-
-            async def _watch() -> None:
-                try:
-                    await runtime.wait_sources_and_flush(drain_timeout=30.0)
-                except Exception:
-                    logger.exception("Replay source task failed")
-                if on_sources_done is not None:
-                    on_sources_done()
-
-            watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
-        yield
-    finally:
-        if watcher is not None and not watcher.done():
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
-        await sessions.close_all()
-
-
-def build_serve_app(
-    config: ServeConfig | None = None,
-    *,
-    session_id: str = "default",
-    asr_mode: str | None = "auto",
-    record_dir: Path | None = None,
-    archive_dir: Path | None = None,
-    enable_mcp: bool = True,
-    enable_cli_sink: bool = False,
-    emit_deltas: bool = True,
-    host: str = "127.0.0.1",
-    port: int = 8765,
-    context_docs: Sequence[str] | None = None,
-    sources: Sequence[Source] = (),
-    on_sources_done: Callable[[], None] | None = None,
-    llm_presets: Sequence[str] | None = None,
-    tts_mode: str = "none",
-    agent_backend: str | None = None,
-    agent_prompt: str | Path | None = None,
-    agent_driver: AgentDriver | None = None,
-    plugins: Sequence[str] | None = None,
-    glossary: Path | None = None,
-    diagnostics_dir: Path | None = None,
-    access_token_file: Path | None = None,
-) -> tuple[FastAPI, SidearRuntime]:
-    """Build a wired FastAPI + SidearRuntime (+ optional `/mcp`, L2 plugins & replay) app."""
-    cfg = (
-        config
-        if config is not None
-        else ServeConfig(
-            session_id=session_id,
-            asr_mode=asr_mode,
-            record_dir=record_dir,
-            archive_dir=archive_dir,
-            enable_mcp=enable_mcp,
-            enable_cli_sink=enable_cli_sink,
-            emit_deltas=emit_deltas,
-            host=host,
-            port=port,
-            context_docs=tuple(context_docs or ()),
-            sources=tuple(sources),
-            on_sources_done=on_sources_done,
-            llm_presets=tuple(llm_presets or ()),
-            tts_mode=tts_mode,
-            agent_backend=agent_backend,
-            agent_prompt=agent_prompt,
-            agent_driver=agent_driver,
-            plugins=tuple(plugins or ()),
-            glossary=glossary,
-            diagnostics_dir=diagnostics_dir,
-            access_token_file=access_token_file,
-        )
-    )
-    if cfg.agent_prompt is not None and cfg.agent_backend is None:
-        raise ValueError("--agent-prompt requires --agent to be set.")
-    if cfg.agent_backend is not None and not cfg.enable_mcp:
-        raise ValueError(
-            "--agent requires Streamable HTTP /mcp (cannot be combined with --no-mcp)."
-        )
-    if cfg.agent_backend is not None and cfg.port == 0:
-        raise ValueError("--agent requires a non-zero --port so MCP URL is reachable.")
-    mcp_url = f"http://{_mcp_connect_host(cfg.host)}:{cfg.port}/mcp"
-    sessions, runtime = _build_runtime(cfg, mcp_url=mcp_url)
-    from sidear.server import create_app
-
-    app = create_app(
-        sessions,
-        configure_session=lambda child: _wire_transcription(child, cfg),
-        diagnostics_dir=cfg.diagnostics_dir,
-        access_token_file=cfg.access_token_file,
-    )
-    if cfg.enable_mcp:
-        from sidear.mcp_bridge import McpBridge
-
-        McpBridge(sessions, default_session_id=cfg.session_id).mount_on(
-            app, path="/mcp", host=cfg.host
-        )
-    orig_lifespan = app.router.lifespan_context
-
-    @contextlib.asynccontextmanager
-    async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None, None]:
-        async with (
-            orig_lifespan(target_app),
-            _managed_runtime(
-                sessions,
-                runtime,
-                watch_sources=bool(cfg.sources),
-                on_sources_done=cfg.on_sources_done,
-            ),
-        ):
-            cleanup = None
-            if cfg.diagnostics_dir:
-                from sidear.diagnostics import cleanup_loop
-
-                cleanup = asyncio.create_task(cleanup_loop(cfg.diagnostics_dir))
-            try:
-                yield
-            finally:
-                if cleanup:
-                    cleanup.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await cleanup
-
-    app.router.lifespan_context = _lifespan
-    app.state.runtime = runtime
-    return app, runtime
 
 
 def _get_uvicorn_server_cls() -> type[_SidearUvicornServer]:
@@ -1138,7 +584,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument(
         "--asr",
-        choices=["auto", "xfyun", "deepseek", "deepseek-diarized", "mock", "none"],
+        choices=("auto", *ASR_MODES, "none"),
         default="auto",
         help=f"{asr_help} Set none to disable transcription (default auto).",
     )
@@ -1223,9 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_replay.add_argument("wav", type=Path, help="Path to local WAV file.")
-    p_replay.add_argument(
-        "--asr", choices=["xfyun", "deepseek", "deepseek-diarized", "mock"], help=asr_help
-    )
+    p_replay.add_argument("--asr", choices=ASR_MODES, help=asr_help)
     pacing = p_replay.add_mutually_exclusive_group()
     pacing.add_argument("--fast", action="store_true", help="Replay without 1x pacing.")
     pacing.add_argument("--realtime", action="store_true", help="1x real-time pacing (default).")
@@ -1248,7 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay in bg.")
     p_mcp.add_argument(
         "--asr",
-        choices=["xfyun", "deepseek", "deepseek-diarized", "mock"],
+        choices=ASR_MODES,
         help=f"Applies with --replay. {asr_help}",
     )
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")

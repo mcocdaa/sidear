@@ -35,7 +35,7 @@ services:
           create_host_path: false
     command:
       - --asr
-      - "${SIDEAR_ASR:-mock}"
+      - "${SIDEAR_ASR:-deepseek-diarized}"
       - --access-token-file
       - /run/secrets/owner
       - --diagnostics-dir

@@ -25,11 +25,10 @@ from typing import Any, cast
 
 import websockets
 
-from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH
+from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_rms
 from sidear.core.base import Processor
 from sidear.core.models import AudioRef, Event, EventType, GatePolicy, TrackRole
 from sidear.core.session import SessionContext
-from sidear.processors.deepseek_asr import pcm16_rms
 
 logger = logging.getLogger(__name__)
 

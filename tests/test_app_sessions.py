@@ -14,7 +14,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from sidear.cli import build_serve_app
 from sidear.core import SessionContext, SidearRuntime
-from sidear.diagnostics import IncidentRecorder, expire_clips
+from sidear.diagnostics import RETENTION_SECONDS, IncidentRecorder
+from sidear.incident_store import LocalIncidentStore
 from sidear.processors.deepseek_asr import DeepSeekASRProcessor
 from sidear.quality import SessionQuality
 from sidear.server import create_app
@@ -152,7 +153,7 @@ async def test_diagnostic_opt_in_dual_pcm_silence_tail_and_private_boundary(tmp_
     other = tmp_path / "unrelated"
     other.mkdir()
     os.utime(other, (old, old))
-    expire_clips(tmp_path)
+    await LocalIncidentStore(tmp_path).expire(time.time() - RETENTION_SECONDS)
     assert not folder.exists() and other.exists()
 
 
@@ -160,7 +161,7 @@ async def test_expired_final_cannot_save_unrelated_recent_audio(tmp_path):
     ctx = SessionContext(audio_max_seconds=1)
     await ctx.push_audio("sys", bytes(16000 * 6))
     await ctx.emit_transcript(track="sys", text="old", seg_id="gone", t_start=0, t_end=1)
-    recorder = IncidentRecorder(tmp_path)
+    recorder = IncidentRecorder(LocalIncidentStore(tmp_path))
     with pytest.raises(IndexError):
         recorder.mark(ctx, {"sys": time.time()}, seg_id="gone")
     assert not recorder.markers
@@ -220,7 +221,7 @@ async def test_delayed_asr_failure_keeps_the_failed_audio_not_later_speech(tmp_p
         )
         rt = SidearRuntime().add_processor(asr)
         ctx = rt.ctx
-        monitor = SessionQuality(rt, tmp_path)
+        monitor = SessionQuality(rt, LocalIncidentStore(tmp_path))
         rt.add_sink(monitor)
         await rt.start()
         try:
@@ -262,7 +263,7 @@ async def test_preview_and_private_request_failures_are_not_missing_captions(tmp
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(replies))) as client:
         asr = DeepSeekASRProcessor(api_key="offline", http_client=client, emit_deltas=True)
         rt = SidearRuntime().add_processor(asr)
-        monitor = SessionQuality(rt, tmp_path)
+        monitor = SessionQuality(rt, LocalIncidentStore(tmp_path))
         rt.add_sink(monitor)
         ctx = rt.ctx
         await rt.start()
@@ -294,7 +295,7 @@ async def test_preview_and_private_request_failures_are_not_missing_captions(tmp
 async def test_automatic_diagnostics_are_bounded(tmp_path, kind):
     rt = SidearRuntime()
     ctx = rt.ctx
-    monitor = SessionQuality(rt, tmp_path)
+    monitor = SessionQuality(rt, LocalIncidentStore(tmp_path))
     await monitor.start(ctx)
     try:
         for track in ("mic", "sys"):

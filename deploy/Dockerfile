@@ -26,4 +26,4 @@ EXPOSE 8765
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s \
   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health',timeout=2).close()"]
 ENTRYPOINT ["sidear", "serve", "--host", "0.0.0.0", "--no-cli-sink", "--no-mcp"]
-CMD ["--asr", "mock"]
+CMD ["--asr", "deepseek-diarized"]

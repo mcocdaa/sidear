@@ -1,6 +1,6 @@
 # Sidear 服务端
 
-一个容器运行 Python 服务和现有网页。桌面端采音，服务器不需要声卡。首次联调用 mock 转写，不调用付费接口。以下命令在仓库根目录运行。
+一个容器运行 Python 服务和网页。桌面端采音，服务器不需要声卡。镜像和 Compose 默认使用 `deepseek-diarized`，缺少密钥或模型会启动失败。下面首次联调显式使用 `mock`，不会调用付费接口。以下命令在仓库根目录运行。
 
 ## 本机部署
 
@@ -16,13 +16,19 @@ if not path.exists():
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write(secrets.token_urlsafe(32))
 PY
-docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
+SIDEAR_ASR=mock docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
 uv run --frozen sidear read --what sessions --token-file "$SIDEAR_HOME/owner.token"
 ```
 
 默认只发布 `127.0.0.1:8765`。若面试脚本在用这个端口，请先设置 `export SIDEAR_PORT=8766`，并在客户端命令追加 `--server http://127.0.0.1:8766`。部署命令使用当前 shell 的变量。不要向镜像复制私人配置、录音或密钥。
 
-真实分人需要按 [README](../README_CN.md) 准备 `models/segmentation.onnx` 和 `models/embedding.onnx`。通过部署环境提供 `DEEPSEEK_API_KEY`，设置 `export SIDEAR_ASR=deepseek-diarized` 后再次执行上面的启动命令。分人在容器内运行，分段音频会送到 DeepSeek 转写。诊断样本不额外上传。Compose 默认未启用完整录音、文字归档、MCP 或 AI 助手。
+真实分人需要按 [README](../README_CN.md) 准备 `models/segmentation.onnx` 和 `models/embedding.onnx`。通过部署环境提供 `DEEPSEEK_API_KEY`，再执行下方命令。分人在容器内运行，分段音频会送到 DeepSeek 转写。诊断样本不额外上传。Compose 默认未启用完整录音、文字归档、MCP 或 AI 助手。
+
+```bash
+SIDEAR_ASR=deepseek-diarized docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
+```
+
+切换会重建容器，需重新配对。开始采音前确认本场快照的 `status=running` 且 `asr_mode=deepseek-diarized`。
 
 ## 接入与退出
 

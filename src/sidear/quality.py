@@ -7,15 +7,15 @@ import contextlib
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
+from sidear.core.audio_buffer import pcm16_rms
 from sidear.core.base import SidearRuntime, Sink
 from sidear.core.models import Event, EventType, TrackRole
 from sidear.core.session import SessionContext
 from sidear.diagnostics import TRACKS, AudioPosition, IncidentRecorder
 from sidear.health import watch_asr_health
-from sidear.processors.deepseek_asr import pcm16_rms
+from sidear.incident_store import IncidentStore
 
 
 @dataclass
@@ -36,9 +36,21 @@ class SessionQuality(Sink):
     id = "quality"
     subscribes = (EventType.AUDIO_CHUNK, EventType.TRANSCRIPT_FINAL, EventType.CARD_EMIT)
 
-    def __init__(self, runtime: SidearRuntime, directory: Path | None = None):
+    @classmethod
+    def find(cls, runtime: SidearRuntime) -> SessionQuality | None:
+        return next((s for s in runtime.sinks if isinstance(s, cls)), None)
+
+    @classmethod
+    def attach(cls, runtime: SidearRuntime, store: IncidentStore | None = None) -> None:
+        monitor = cls.find(runtime)
+        if monitor is None:
+            runtime.add_sink(cls(runtime, store))
+        elif monitor.diagnostics_enabled != (store is not None):
+            raise ValueError("Quality monitor conflicts with session recording consent")
+
+    def __init__(self, runtime: SidearRuntime, store: IncidentStore | None = None):
         self.runtime: SidearRuntime | None = runtime
-        self.recorder = IncidentRecorder(directory, self._metrics) if directory else None
+        self.recorder = IncidentRecorder(store, self._metrics) if store is not None else None
         self.tracks: dict[str, TrackStats] = {}
         self.last_audio: dict[str, float] = {}
         self.watcher: asyncio.Task[None] | None = None
@@ -68,9 +80,18 @@ class SessionQuality(Sink):
             for name, stats in self.tracks.items()
         }
 
+    @property
+    def diagnostics_enabled(self) -> bool:
+        return self.recorder is not None
+
+    def mark(self, ctx: SessionContext, seg_id: str | None) -> dict[str, Any]:
+        if self.recorder is None:
+            raise ValueError("Incident recording is off for this session")
+        return self.recorder.mark(ctx, self.last_audio, seg_id=seg_id).public()
+
     def snapshot(self) -> dict[str, Any]:
         return {
-            "diagnostics": self.recorder is not None,
+            "diagnostics": self.diagnostics_enabled,
             "tracks": self._metrics(),
             "markers": [m.public() for m in self.recorder.markers] if self.recorder else [],
         }

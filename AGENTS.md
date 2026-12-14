@@ -4,6 +4,8 @@ Sidear (an ear sidecar) is a local-first, remote-capable **real-time audio-seman
 
 ## Core Invariants (Single-Path Kernel)
 
+Follow [the server extension boundaries](design/server-boundaries.md). Keep provider selection in composition, access decisions in policy, and persistence behind replaceable stores. For structural or public contract changes, write the design first and commit the implementation, documentation and contract tests together. Test doubles stay in tests. Use explicit offline mode for demos.
+
 Read [design/architecture.md](design/architecture.md) for the single-path kernel contract, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, non-negotiable invariants (Single Playback Authority, `ambient`/`query` boundary, `MediaStore` preemption, read-only agent sandbox), and verified platform constraints, and [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) for v0.3.1 capture recovery, ASR hardening, unified fault alerting, and frontend sync contracts before modifying architecture or adding capabilities.
 
 - **Honest layering, zero dual paths, no fake inheritance**:
@@ -32,6 +34,11 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
 
 ## Layout
 
+- `design/server-boundaries.md` and `design/app-api.md` — service extension rules and the desktop/mobile contract
+- `src/sidear/composition.py` and `providers.py` — application wiring, configuration, provider selection and shared transcription factory
+- `src/sidear/app_sessions.py` and `access.py` — app session orchestration and request, stream and snapshot access policy
+- `src/sidear/pairing.py` and `incident_store.py` — revocable pairing and incident storage contracts with the default in-memory and local implementations
+- `src/sidear/quality.py` and `diagnostics.py` — per-track health, per-session consent, incident selection and retention
 - `design/architecture.md` — root single-path design, diagrams, and event contract
 - `design/v1-foundation.md` — v1 foundation blueprint: 8×7 building-block matrix, L0→L3 roadmap, invariants, verified platform constraints & day-1 checks
 - `design/v0.2-audio-quality-and-diarization.md` — v0.2 field-driven upgrade spec: pure-Rust AEC3, iFlytek RTASR LLM streaming diarization, onset `t_session` timeline, single-segment speaker reassignment, `sidear wait` & lazy CLI

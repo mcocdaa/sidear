@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import array
 import contextlib
 import io
+import math
 import re
+import sys
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +25,18 @@ _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 def _safe_filename(name: str, *, default: str = "track") -> str:
     cleaned = _SAFE_NAME_RE.sub("_", name).strip("._")
     return cleaned or default
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute RMS amplitude of little-endian PCM16 samples (0..32768)."""
+    aligned_len = len(pcm) & ~1
+    if aligned_len < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[:aligned_len])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
 def pcm16_to_wav_bytes(

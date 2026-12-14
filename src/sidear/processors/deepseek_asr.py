@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import array
 import asyncio
 import contextlib
 import logging
-import math
 import os
 import random
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
 
-from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_to_wav_bytes
+from sidear.core.audio_buffer import SAMPLE_RATE, SAMPLE_WIDTH, pcm16_rms, pcm16_to_wav_bytes
 from sidear.core.base import Processor
 from sidear.core.models import AudioRef, Event, EventType, GatePolicy, TrackRole
 from sidear.core.session import SessionContext
@@ -28,18 +25,6 @@ MAX_API_DURATION_MS = 115_000  # API limit is 120s (3.68 MiB PCM < 8 MiB limit).
 
 SpeakerResolver = Callable[[bytes, str], str]
 TurnSplitter = Callable[[bytes, str, int], list[tuple[int, int, str]]]
-
-
-def pcm16_rms(pcm: bytes) -> float:
-    """Compute RMS amplitude of little-endian PCM16 samples (0..32768)."""
-    aligned_len = len(pcm) & ~1
-    if aligned_len < 2:
-        return 0.0
-    samples = array.array("h")
-    samples.frombytes(pcm[:aligned_len])
-    if sys.byteorder != "little":
-        samples.byteswap()
-    return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
 @dataclass

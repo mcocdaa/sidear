@@ -54,6 +54,34 @@ def _extract_python_env_reads(py_file: Path) -> set[str]:
     return found
 
 
+def test_dependency_direction_for_core_and_application_boundaries() -> None:
+    source = REPO_ROOT / "src" / "sidear"
+    boundaries = (
+        "cli",
+        "server",
+        "app_sessions",
+        "quality",
+        "access",
+        "diagnostics",
+        "incident_store",
+        "pairing",
+    )
+    files = [*source.joinpath("core").glob("*.py"), *(source / f"{name}.py" for name in boundaries)]
+    for path in files:
+        imports = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imports.update(f"{node.module}.{name.name}" for name in node.names)
+            if isinstance(node, ast.Import):
+                imports.update(name.name for name in node.names)
+        for module in imports:
+            if path.parent.name == "core" and module.startswith("sidear."):
+                assert module.startswith("sidear.core."), (path.name, module)
+            assert not module.startswith("sidear.processors."), (path.name, module)
+            if path.stem in {"app_sessions", "pairing", "incident_store", "diagnostics"}:
+                assert not module.startswith(("fastapi", "starlette")), (path.name, module)
+
+
 def test_serve_cli_flags_documented_in_readmes() -> None:
     parser = build_parser()
     subparsers = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))

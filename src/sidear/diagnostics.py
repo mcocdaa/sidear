@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import re
-import shutil
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from sidear.core.models import AudioRef, TrackRole
 from sidear.core.session import SessionContext
+from sidear.incident_store import IncidentStore
 
 logger = logging.getLogger(__name__)
 TRACKS = ("mic", "sys")
@@ -26,21 +23,11 @@ MAX_CLIPS = 20
 RETENTION_SECONDS = 7 * 86400
 
 
-def expire_clips(directory: Path) -> None:
-    """Touch only directories created by this recorder, including interrupted writes."""
-    cutoff = time.time() - RETENTION_SECONDS
-    for path in directory.glob("sidear-clip-*"):
-        if not re.fullmatch(r"sidear-clip-[a-f0-9]{32}", path.name) or path.is_symlink():
-            continue
-        if path.is_dir() and path.stat().st_mtime < cutoff:
-            shutil.rmtree(path)
-
-
-async def cleanup_loop(directory: Path) -> None:
+async def cleanup_loop(store: IncidentStore) -> None:
     while True:
         try:
-            await asyncio.to_thread(expire_clips, directory)
-        except OSError:
+            await store.expire(time.time() - RETENTION_SECONDS)
+        except Exception:
             logger.exception("Unable to expire diagnostic samples")
         await asyncio.sleep(3600)
 
@@ -73,25 +60,11 @@ class Marker:
         }
 
 
-def _write(directory: Path, marker: Marker, audio: dict[str, bytes], meta: dict[str, Any]) -> None:
-    folder = directory / f"sidear-clip-{marker.marker_id}"
-    folder.mkdir(parents=True, mode=0o700)
-    try:
-        for track, wav in audio.items():
-            (folder / f"{track}.wav").write_bytes(wav)
-        (folder / "incident.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-
-
 class IncidentRecorder:
     def __init__(
-        self, directory: Path, metrics: Callable[[], dict[str, Any]] | None = None
+        self, store: IncidentStore, metrics: Callable[[], dict[str, Any]] | None = None
     ) -> None:
-        self.directory = directory
+        self.store = store
         self.metrics = metrics
         self.markers: list[Marker] = []
         self._jobs: set[asyncio.Task[None]] = set()
@@ -212,7 +185,7 @@ class IncidentRecorder:
                 "metrics": self.metrics() if self.metrics else {},
                 "saved_at": time.time(),
             }
-            await asyncio.to_thread(_write, self.directory, marker, audio, meta)
+            await self.store.save(marker.marker_id, audio, meta)
             marker.status = "saved"
         except Exception:
             marker.status = "failed"

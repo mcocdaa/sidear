@@ -1,5 +1,7 @@
 # Sidear — 根架构设计稿（单路径 · 插件化）
 
+服务装配、权限、配对和诊断的扩展约定见[服务端的扩展边界](server-boundaries.md)。对外协议见[会话接口](app-api.md)。
+
 桌面 App、手机网页与 Linux Docker 服务如何协作，见 [多端架构提案](client-server.md)。
 
 > **一句话定位**：**Sidear（耳朵的 Sidecar）** 是一个本地优先、可平滑切换远端的**实时音频-语义流内核**。
