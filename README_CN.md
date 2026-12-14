@@ -154,7 +154,9 @@ sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（b
 | `sidear pair ACTION [ID]` | 生成桌面或只读手机配对码、列出设备、撤销授权 | `desktop\|viewer SESSION_ID\|list\|revoke DEVICE_ID`，附加 `--token-file FILE [--server URL] [--json]` |
 | `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|pair\|help]` |
 
-**App 服务端**
+**桌面端与手机端**
+
+在[桌面应用](desktop/README.md)里选好服务地址和音频设备。点 **Start** 新建本场，点 **Share** 邀请手机只读观看，点 **Stop** 等待双轨关闭并取回末句。关窗口后仍会在托盘继续采音。Windows 和 Linux 支持原生采音，macOS 当前只能看字幕。
 
 用 `sidear help pair` 查看如何生成桌面或手机一次性配对码、列出已配对设备和撤销授权。
 

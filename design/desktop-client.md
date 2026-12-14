@@ -42,6 +42,12 @@ flowchart TB
 
 ---
 
+### 桌面构建与验收
+
+Tauri CLI 在前端工程根目录 `desktop/` 执行开发和构建命令，两者都通过 `../web` 使用共享前端。Tauri 按配置所在的 `desktop/src-tauri/` 解析 `frontendDist`，将 `../../web/dist` 嵌入安装包。任一命令失败即停止，不使用旧产物兜底。契约测试从两个基准目录解析并核对目标。
+
+Windows x64 在独立的 GitHub Actions 作业中从锁文件构建 NSIS，执行原生测试，仅将一个安装包和对应的 SHA-256 文件作为本次构建的产物。构建无发布权限。安装、WebView2、托盘、真实设备切换、回声和插话由 Windows 真机另行验收。
+
 ## 2. 模块设计
 
 ### 2.1 `sidear-io/`：Rust 采音库提取与平台抽象
@@ -148,4 +154,6 @@ desktop/
 
 1. **CLI 零回归**：`sidear-io` 全部原有命令行参数、环境变量、单测（含 Windows MSVC `cargo check` / `cargo clippy`）与面试启动脚本行为 100% 保持不变。
 2. **三端工程可编译**：`desktop/src-tauri` 在 Linux 下通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`，并交叉通过 Windows `x86_64-pc-windows-msvc` 的 `cargo check` 与 `cargo clippy`。
-3. **共享前端与契约全绿**：`web/` 通过 `npm run lint`（严格零 emoji / 合规 SVG）、`npm run typecheck`、`npm test`（连续两轮）与 `npm run build`；Python `tests/test_contracts.py` 与 `git merge-tree` 对 `codex/asr-stability` 及 `codex/sidear-server` 保持零冲突。
+3. **共享前端与打包**。在 `web/` 运行 `npm run lint`、`npm run typecheck`、`npm test` 与 `npm run build`。运行 `tests/test_contracts.py` 检查桌面构建路径和各端版本。在 `desktop/` 通过 Tauri CLI 分别启动开发与打包流程，确认两者使用同一个前端。
+4. **联调**。让原生桌面连接启用配对的 Docker 服务。用独立虚拟设备分别输入系统声和麦克风声，核对两个源都在采集、AEC3 启用、每次开始生成新会话、默认不保存诊断音频。停止后检查 `status=finished`，按轨核对质量统计和最终快照条数。手机分别用链接和手输码配对，刷新后能继续接收本场字幕，且只能读取获授权内容。
+5. **验收边界**。离线模拟转写仅用于检查传输和收尾。真实回声、插话、长时转写和分人需要单独测量。Linux 可选播报的取消延时需要分别在空闲和采音中的设备上测量，空闲 PulseAudio 虚拟输出曾复现超过 50 ms 的取消延时。面试默认关闭播报。

@@ -4,29 +4,31 @@ Thin desktop host wrapping `web/` and the native `sidear-io` Rust capture engine
 
 ## Prerequisites
 
-- Rust stable (`rustup`), Node.js (`cd web && npm ci`), and Tauri CLI (`cargo install tauri-cli --version ^2`).
+- Rust stable (`rustup`) and Node.js 22 with npm. The commands below use the same Tauri CLI version as CI.
 - **Windows**: MSVC Build Tools + WebView2 (preinstalled on Windows 10/11).
 - **Linux**: `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, and PulseAudio / PipeWire-Pulse (`pactl`). Cross-checking `x86_64-pc-windows-msvc` from Linux also requires `llvm-rc` (`llvm` package).
 - **macOS**: Xcode Command Line Tools (native capture is a Phase-3 stub; live captions work today).
 
 ## Development & Bundles
 
+Start a [Sidear server](../deploy/README.md) or run `uv run --frozen --extra speakers sidear serve` from the repository root with your ASR configured. For a paired server, generate a desktop code with `sidear pair desktop --token-file FILE`. Enter the server URL and code in the app. Each start creates a new session. Saving diagnostic audio requires explicit consent for that session.
+
+Run these commands from the repository root. Choose either development or packaging after installing dependencies.
+
 ```bash
-# Start backend (or point the app at a remote Sidear server)
-uv run --frozen sidear serve
+npm ci --prefix web
+cd desktop
 
-# Dev mode (starts Vite in ../../web automatically)
-cd desktop/src-tauri && cargo tauri dev
+# Start Vite and the native host
+npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri dev
 
-# Production installer / bundle (Windows NSIS/MSI, Linux deb/AppImage, macOS .app/.dmg)
-cd desktop/src-tauri && cargo tauri build
-
-# Offline verification (build ../../web/dist first via: cd web && npm run build)
-cd desktop/src-tauri
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
-cargo check --target x86_64-pc-windows-msvc
-cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+# Windows x64 NSIS installer
+npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles nsis -- --locked
 ```
+
+The [Windows installer workflow](../.github/workflows/desktop-windows.yml) builds the shared UI, runs native tests, and uploads the unsigned installer and its SHA-256 checksum for 14 days. Download the artifact for the intended commit. Compare the output of `Get-FileHash -Algorithm SHA256 .\<installer>.exe` with the checksum before testing. This workflow has read-only repository access and cannot publish a release.
+
+For local host checks, run `npm run build --prefix web` at the repository root. Then run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` in `desktop/src-tauri`.
 
 ## Config Path
 

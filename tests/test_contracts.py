@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
+import shlex
+import tomllib
 from pathlib import Path
 
 from sidear.cli import build_parser
@@ -52,6 +55,22 @@ def _extract_python_env_reads(py_file: Path) -> set[str]:
         ):
             found.add(node.slice.value)
     return found
+
+
+def test_tauri_builds_and_embeds_the_shared_web_app() -> None:
+    desktop = REPO_ROOT / "desktop"
+    native = desktop / "src-tauri"
+    web = REPO_ROOT / "web"
+    config = json.loads((native / "tauri.conf.json").read_text(encoding="utf-8"))
+    scripts = json.loads((web / "package.json").read_text(encoding="utf-8"))["scripts"]
+    # Tauri runs hooks from the frontend directory but resolves assets from src-tauri.
+    build = config["build"]
+    for hook, script in (("beforeDevCommand", "dev"), ("beforeBuildCommand", "build")):
+        npm, prefix, directory, run, target = shlex.split(build[hook])
+        assert (npm, prefix, run, target) == ("npm", "--prefix", "run", script)
+        assert (desktop / directory).resolve(strict=True) == web
+        assert script in scripts
+    assert (native / build["frontendDist"]).resolve() == web / "dist"
 
 
 def test_dependency_direction_for_core_and_application_boundaries() -> None:
@@ -126,8 +145,6 @@ def test_no_legacy_agy_or_deepseek_chat_in_src() -> None:
 
 
 def test_rust_builds_share_one_parallelism_limit() -> None:
-    import tomllib
-
     config = REPO_ROOT / ".cargo" / "config.toml"
     assert tomllib.loads(config.read_text(encoding="utf-8"))["build"]["jobs"] == 2
     for directory in ("sidear-io", "desktop", "desktop/src-tauri"):
@@ -139,8 +156,6 @@ def test_rust_builds_share_one_parallelism_limit() -> None:
 
 
 def test_version_single_source_of_truth() -> None:
-    import tomllib
-
     from packaging.version import Version
 
     from sidear import __version__
@@ -148,10 +163,10 @@ def test_version_single_source_of_truth() -> None:
     py_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
         "version"
     ]
-    cargo_ver = tomllib.loads((REPO_ROOT / "sidear-io" / "Cargo.toml").read_text(encoding="utf-8"))[
-        "package"
-    ]["version"]
-    assert __version__ == py_ver == str(Version(cargo_ver)), (
-        f"Version drift detected: __init__={__version__!r}, pyproject={py_ver!r}, "
-        f"Cargo.toml={cargo_ver!r}"
-    )
+    assert __version__ == py_ver
+    native = REPO_ROOT / "desktop" / "src-tauri"
+    desktop_ver = json.loads((native / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
+    for manifest in (REPO_ROOT / "sidear-io" / "Cargo.toml", native / "Cargo.toml"):
+        cargo_ver = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+        assert cargo_ver == desktop_ver, manifest
+        assert str(Version(cargo_ver)) == py_ver, manifest

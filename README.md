@@ -154,7 +154,9 @@ sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (b
 | `sidear pair ACTION [ID]` | Invite a desktop or viewer, list devices or revoke access | `desktop\|viewer SESSION_ID\|list\|revoke DEVICE_ID` with `--token-file FILE [--server URL] [--json]` |
 | `sidear help [COMMAND]` | Print command overview or detailed subcommand help & startup examples | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|pair\|help]` |
 
-**App server**
+**Desktop and mobile**
+
+Use the [desktop app](desktop/README.md) to select the server and audio sources. **Start** creates a new session, **Share** invites a read-only phone viewer, and **Stop** waits for both tracks to close before fetching the final captions. Closing the window keeps capture running in the tray. Native capture is available on Windows and Linux. The macOS host only supports viewing captions.
 
 Use `sidear help pair` to issue one-use desktop and viewer codes, list paired devices or revoke access.
 

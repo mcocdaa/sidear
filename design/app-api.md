@@ -27,7 +27,7 @@ DeepSeek 定稿请求最终失败时，桌面会收到 `alert-asr-gap-{track}` �
 本机未配置配对时仍可直接使用。启用配对后，桌面原生进程在 HTTP 和 WebSocket 握手中携带 `Authorization: Bearer <token>`。实时事件也要通过已授权的连接订阅，再由原生进程传给页面。不要将凭据写入 URL、前端日志或永久网页存储。
 
 1. 管理端通过 `POST /api/invites` 生成桌面配对码。已授权桌面通过 `POST /api/sessions/{id}/invites` 生成只读手机配对码。返回 `code`、`expires_in`，两分钟内一次有效。
-2. 手机链接把码放在 URL 片段 `#pair=...`，页面读取后立即清除片段。同源 `POST /api/pair` 传 `{"code":"..."}`，返回 `role`、`session_id`、`token`、`device_id`。桌面将 token 放系统凭据库。手机使用服务设的 HttpOnly Cookie。
+2. 手机链接把码放在 URL 片段 `#pair=...`，页面读取后立即清除片段。同源 `POST /api/pair` 传 `{"code":"..."}`，返回 `role`、`session_id`、`token`、`device_id`。桌面只在原生层保存绑定服务来源的凭据，当前使用[本机配置文件](../desktop/README.md#config-path)。手机使用服务设的 HttpOnly Cookie，链接配对和手输配对成功后都将会话 ID 写入 `?session=`，刷新时恢复本场。
 3. 手机只读本场的 snapshot、transcript 和 events。不得请求列表、音频、提问、卡片、导出或写接口。401 重新配对，403 提示无权访问。管理端用 `GET /api/devices` 查看已配对设备的 `device_id`、`role` 和 `session_id`，用 `DELETE /api/devices/{device_id}` 撤销授权。命令行用法见 `sidear help pair`。
 
 浏览器通过链接或手动输入配对成功后，使用兑换响应中的 `session_id` 更新当前地址的 `session` 查询参数。只保留非敏感参数并清除配对片段。刷新时按该 ID 获取快照，授权仍由 Cookie 决定。访问其他会话包括 `default` 会返回 403。验收时分别测试两种入口，刷新一次后应继续收到本场的下一句字幕。

@@ -1,0 +1,59 @@
+name: Windows desktop installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - 'desktop/**'
+      - 'sidear-io/**'
+      - 'web/**'
+      - '.cargo/config.toml'
+      - '.github/workflows/desktop-windows.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - name: Install shared Web dependencies
+        run: npm ci --prefix web
+      - name: Build the Windows x64 installer with the shared Web UI
+        working-directory: desktop
+        run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles nsis -- --locked
+      - name: Test the native host with embedded assets
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --release --features tauri/custom-protocol
+      - name: Verify the installer and write its checksum
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' -File)
+          if ($files.Count -ne 1 -or $files[0].Length -eq 0) { throw 'Expected one nonempty NSIS installer' }
+          $file = $files[0]
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+          "$hash  $($file.Name)" | Set-Content -Encoding ascii -LiteralPath "$($file.FullName).sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidear-desktop-windows-x64-${{ github.sha }}
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+            desktop/src-tauri/target/release/bundle/nsis/*-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
