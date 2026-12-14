@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!src/sidear/**/*.py
+!web/package*.json
+!web/index.html
+!web/node-test.d.ts
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src/**
+!examples/math-glossary.json

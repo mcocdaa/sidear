@@ -15,6 +15,16 @@ permissions:
   contents: read
 
 jobs:
+  server-image:
+    name: Linux server image and offline session smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet
+      - run: docker build -f deploy/Dockerfile -t sidear:ci .
+      - run: docker run --rm -i --network none --read-only --tmpfs /tmp --entrypoint python sidear:ci - < deploy/smoke.py
+
   python:
     name: Python (ruff + ty + pytest)
     runs-on: ubuntu-latest

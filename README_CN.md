@@ -149,6 +149,10 @@ sidear card "追问建议" "深挖 FSDP 通信重叠" # 向 Web UI 发卡片（b
 | `sidear speaker <id>` | 重命名、设置角色/颜色、合并/解并说话人，或单段改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 | `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|help]` |
 
+**App 服务端**
+
+桌面端和手机端共用[会话接口](design/app-api.md)。服务端可使用 `--access-token-file FILE` 开启配对，用 `--diagnostics-dir DIR` 允许新建会话逐场开启异常片段保存。两项默认关闭。参见 [Docker 部署与隐私设置](deploy/README.md)。
+
 **本场术语提示（可选）**
 
 ```bash

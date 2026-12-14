@@ -149,6 +149,10 @@ sidear card "Follow-up" "Ask about FSDP"   # emit/upsert a card to the Web UI (b
 | `sidear speaker <id>` | Rename, set role/color, merge/unmerge a speaker, or reassign individual segment(s) | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
 | `sidear help [COMMAND]` | Print command overview or detailed subcommand help & startup examples | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|help]` |
 
+**App server**
+
+Desktop and mobile clients share the [session API](design/app-api.md). The server supports `--access-token-file FILE` for pairing and `--diagnostics-dir DIR` to permit per-session incident recording. Both are off by default. See [Docker setup and privacy settings](deploy/README.md).
+
 **Optional session glossary**
 
 ```bash

@@ -1,0 +1,42 @@
+services:
+  sidear:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: sidear:local-app
+    user: "${SIDEAR_UID:-1000}:${SIDEAR_GID:-1000}"
+    ports:
+      - "127.0.0.1:${SIDEAR_PORT:-8765}:8765"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 75s
+    environment:
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+    volumes:
+      - type: bind
+        source: "${SIDEAR_HOME:-${HOME}/.local/share/sidear}/models"
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SIDEAR_HOME:-${HOME}/.local/share/sidear}/data"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SIDEAR_HOME:-${HOME}/.local/share/sidear}/owner.token"
+        target: /run/secrets/owner
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - --asr
+      - "${SIDEAR_ASR:-mock}"
+      - --access-token-file
+      - /run/secrets/owner
+      - --diagnostics-dir
+      - /data/incidents

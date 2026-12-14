@@ -1,0 +1,61 @@
+# Sidear 服务端
+
+一个容器运行 Python 服务和现有网页。桌面端采音，服务器不需要声卡。首次联调用 mock 转写，不调用付费接口。以下命令在仓库根目录运行。
+
+## 本机部署
+
+```bash
+export SIDEAR_HOME="$HOME/.local/share/sidear"
+export SIDEAR_UID="$(id -u)" SIDEAR_GID="$(id -g)"
+mkdir -p "$SIDEAR_HOME/models" "$SIDEAR_HOME/data"
+python3 - <<'PY'
+import os, secrets
+from pathlib import Path
+path = Path(os.environ["SIDEAR_HOME"]) / "owner.token"
+if not path.exists():
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(secrets.token_urlsafe(32))
+PY
+docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
+uv run --frozen sidear read --what sessions --token-file "$SIDEAR_HOME/owner.token"
+```
+
+默认只发布 `127.0.0.1:8765`。若面试脚本在用这个端口，请先设置 `export SIDEAR_PORT=8766`，并在客户端命令追加 `--server http://127.0.0.1:8766`。部署命令使用当前 shell 的变量。不要向镜像复制私人配置、录音或密钥。
+
+真实分人需要按 [README](../README_CN.md) 准备 `models/segmentation.onnx` 和 `models/embedding.onnx`。通过部署环境提供 `DEEPSEEK_API_KEY`，设置 `export SIDEAR_ASR=deepseek-diarized` 后再次执行上面的启动命令。分人在容器内运行，分段音频会送到 DeepSeek 转写。诊断样本不额外上传。Compose 默认未启用完整录音、文字归档、MCP 或 AI 助手。
+
+## 接入与退出
+
+管理凭据保留在服务主机。以下命令输出一个有效期两分钟的桌面配对码。只交给要授权的设备。
+
+```bash
+python3 - <<'PY'
+import json, os, urllib.request
+from pathlib import Path
+token = (Path(os.environ['SIDEAR_HOME']) / 'owner.token').read_text().strip()
+port = os.getenv('SIDEAR_PORT', '8765')
+request = urllib.request.Request(f'http://127.0.0.1:{port}/api/invites', method='POST',
+                                 headers={'Authorization': 'Bearer ' + token})
+with urllib.request.urlopen(request, timeout=5) as reply:
+    print(json.load(reply)['code'])
+PY
+```
+
+桌面与手机客户端按[接口说明](../design/app-api.md)兑换配对码。桌面凭据有主机操作权限，手机只读本场字幕。现有旧版网页和采音 CLI 尚未接入配对界面。远程使用须在同源 HTTPS / WSS 代理后部署，配置代理转发 WebSocket、信任的代理地址与协议头。不要把未启用访问控制的实例开放到公网。
+
+结束时等待 `POST /api/sessions/{id}/finish` 返回最终快照，再按需导出并释放会话。服务重启会清空内存会话和配对，管理凭据与已保存的样本保留。停止容器用 `docker compose --env-file /dev/null -f deploy/compose.yaml down`。
+
+## 诊断片段
+
+只有服务配置了 `--diagnostics-dir` 且创建该场时明确传入 `"diagnostics": true` 才会保存。初始 default 会话不保存。先取得参与者同意，并说明保存位置是运行服务的主机。按键私有提问不参加诊断。
+
+手动标记围绕所选定稿的起点或最近采样点保存前 15 秒、后 10 秒。两轨按各自采样率保存，跨轨时间按服务器接收时间估计。开场、结束或断流时只存实际可用区间。每个样本目录包含可用的 `mic.wav`、`sys.wav` 及 `incident.json`，其中包含会话 ID、触发原因、时段、已定稿原文和轨道统计。目录在 `$SIDEAR_HOME/data/incidents`。服务启动及运行中每小时清理超过 7 天的样本，停机期间不执行清理。
+
+以下条件触发自动标记，供人工复核。每场最多 20 个样本，自动标记每分钟最多一次且最多 15 个。
+
+- 同轨 60 秒内出现四个新编号。
+- 两轨至少六个文字或数字相同，忽略大小写、空白和标点，起点相差不超过三秒。
+- 同轨持续检出声音 30 秒仍无定稿。能量门限会受噪声影响。
+- DeepSeek 单次请求最终失败或超时。短暂重试成功不计入。
+
+独立运行时使用 `sidear serve --access-token-file FILE --diagnostics-dir DIR`。不传诊断目录时，新会话即使请求录音也会被拒绝。单独的完整录音开关 `--record` 只作用于启动时的会话，后续 App 新建的会话不会继承它。
