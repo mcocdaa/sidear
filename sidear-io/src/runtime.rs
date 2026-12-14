@@ -548,10 +548,11 @@ impl CaptureRuntime {
                         aec_ref_rx = Some(rx);
                         tx
                     });
-                    let (uploader, up_handle) = AudioUploader::spawn(
+                    let (uploader, up_handle) = AudioUploader::spawn_with_sample_rate(
                         endpoint.clone(),
                         "sys",
                         TrackRole::Ambient,
+                        CAPTURE_SAMPLE_RATE,
                         root_cancel.clone(),
                     );
                     active_ambient_uploaders.push(uploader.clone());
@@ -599,10 +600,11 @@ impl CaptureRuntime {
 
         // 3. Persistent PTT uploader (`ptt`, role=query) + optional continuous ambient mic (`mic`).
         let ptt_uploader = opts.ptt.then(|| {
-            let (up, h) = AudioUploader::spawn(
+            let (up, h) = AudioUploader::spawn_with_sample_rate(
                 endpoint.clone(),
                 "ptt",
                 TrackRole::Query,
+                CAPTURE_SAMPLE_RATE,
                 root_cancel.clone(),
             );
             upload_tasks.push(h);
@@ -630,10 +632,11 @@ impl CaptureRuntime {
             {
                 Ok(cap_handle) => {
                     mic_initial = (TrackState::Healthy, None);
-                    let (mic_up, up_handle) = AudioUploader::spawn(
+                    let (mic_up, up_handle) = AudioUploader::spawn_with_sample_rate(
                         endpoint.clone(),
                         "mic",
                         TrackRole::Ambient,
+                        CAPTURE_SAMPLE_RATE,
                         root_cancel.clone(),
                     );
                     active_ambient_uploaders.push(mic_up.clone());
@@ -1406,11 +1409,13 @@ mod tests {
                 let (sock, _) = listener.accept().await.unwrap();
                 let handle = tokio::spawn(async move {
                     let mut path = String::new();
+                    let mut query = String::new();
                     let mut auth = None;
                     let mut ws = tokio_tungstenite::accept_hdr_async(
                         sock,
                         |req: &Request, resp: Response| {
                             path = req.uri().path().to_string();
+                            query = req.uri().query().unwrap_or("").to_string();
                             auth = req
                                 .headers()
                                 .get("authorization")
@@ -1428,12 +1433,12 @@ mod tests {
                             Ok(Message::Text(t)) => frames.push(("txt", t.len(), t.to_string())),
                             Ok(Message::Close(_)) => {
                                 frames.push(("close", 0, String::new()));
-                                break;
                             }
                             _ => {}
                         }
                     }
-                    (path, auth, frames)
+                    frames.push(("eof", 0, String::new()));
+                    (path, query, auth, frames)
                 });
                 conns.push(handle);
             }
@@ -1578,11 +1583,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(results.len(), 2);
-        for (path, auth, frames) in results {
+        for (path, query, auth, frames) in results {
             assert!(
                 path == "/ws/sessions/test-sess/audio/sys"
                     || path == "/ws/sessions/test-sess/audio/mic",
                 "unexpected WS path: {path}"
+            );
+            assert_eq!(
+                query, "role=ambient&sample_rate=16000",
+                "audio WS must carry role and explicit sample_rate=16000 on {path}"
             );
             assert_eq!(auth.as_deref(), Some("Bearer tok-123"));
             let eos_pos = frames
@@ -1593,9 +1602,13 @@ mod tests {
                 .iter()
                 .position(|(kind, _, _)| *kind == "close")
                 .unwrap_or_else(|| panic!("missing Close frame on {path}: {frames:?}"));
+            let eof_pos = frames
+                .iter()
+                .position(|(kind, _, _)| *kind == "eof")
+                .unwrap_or_else(|| panic!("missing socket EOF after Close on {path}: {frames:?}"));
             assert!(
-                eos_pos < close_pos,
-                "EOS must arrive before WS Close on {path}: {frames:?}"
+                eos_pos < close_pos && close_pos < eof_pos,
+                "EOS must arrive before WS Close and socket EOF on {path}: {frames:?}"
             );
             assert!(
                 frames[..eos_pos]

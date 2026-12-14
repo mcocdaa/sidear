@@ -22,6 +22,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::backend::CAPTURE_SAMPLE_RATE;
+
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const REJECT_MIN_BACKOFF: Duration = Duration::from_millis(500);
@@ -33,6 +35,9 @@ const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const EOS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const MEDIA_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_RAW_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_FINISH_TIMEOUT: Duration = Duration::from_secs(15);
+const SNAPSHOT_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Current Unix epoch time in seconds.
 pub fn now_epoch_secs() -> f64 {
@@ -143,7 +148,7 @@ impl ServerEndpoint {
         url.into()
     }
 
-    fn url_for(&self, ws: bool, tail: &[&str], query: Option<(&str, &str)>) -> String {
+    fn url_for(&self, ws: bool, tail: &[&str], query: &[(&str, &str)]) -> String {
         let mut url = self.base.clone();
         if ws {
             let _ = url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" });
@@ -153,8 +158,11 @@ impl ServerEndpoint {
             p.extend([if ws { "ws" } else { "api" }, "sessions", &self.session]);
             p.extend(tail);
         }
-        if let Some((k, v)) = query {
-            url.query_pairs_mut().append_pair(k, v);
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for &(k, v) in query {
+                pairs.append_pair(k, v);
+            }
         }
         url.into()
     }
@@ -163,41 +171,126 @@ impl ServerEndpoint {
         self.api_url(&["health"])
     }
 
+    pub fn capabilities_url(&self) -> String {
+        self.api_url(&["capabilities"])
+    }
+
     pub fn sessions_url(&self) -> String {
         self.api_url(&["sessions"])
     }
 
     pub fn session_url(&self) -> String {
-        self.url_for(false, &[], None)
+        self.url_for(false, &[], &[])
+    }
+
+    fn finish_session_url_parsed(&self) -> Url {
+        let mut url = self.base.clone();
+        if let Ok(mut p) = url.path_segments_mut() {
+            p.pop_if_empty();
+            p.extend(["api", "sessions", &self.session, "finish"]);
+        }
+        url
+    }
+
+    pub fn finish_session_url(&self) -> String {
+        self.finish_session_url_parsed().into()
+    }
+
+    /// Validate a server-relative API path (`/...`) and resolve it safely against `self.base`,
+    /// preserving any base path prefix while rejecting scheme/host/CRLF/traversal smuggling.
+    pub fn resolve_path_url(&self, path: &str) -> Result<Url, String> {
+        if path.is_empty() || !path.starts_with('/') {
+            return Err(format!("invalid API path {path:?}: must start with '/'"));
+        }
+        if path.starts_with("//") {
+            return Err(format!(
+                "invalid API path {path:?}: must not start with '//'"
+            ));
+        }
+        if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("invalid API path: control characters are not allowed".to_string());
+        }
+        if path.contains("://") || path.contains('@') || path.contains('\\') || path.contains('#') {
+            return Err(format!(
+                "invalid API path {path:?}: scheme, host, or fragment smuggling is not allowed"
+            ));
+        }
+        let (raw_path, raw_query) = match path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path, None),
+        };
+        for seg in raw_path.split('/') {
+            let lower = seg.to_ascii_lowercase();
+            if seg == ".." || lower == ".%2e" || lower == "%2e." || lower.contains("%2e%2e") {
+                return Err(format!(
+                    "invalid API path {path:?}: path traversal segment is not allowed"
+                ));
+            }
+        }
+        let base_prefix = self.base.path().trim_end_matches('/');
+        let combined_path = format!("{base_prefix}{raw_path}");
+        let mut url = self.base.clone();
+        url.set_path(&combined_path);
+        url.set_query(raw_query);
+        url.set_fragment(None);
+        if url.scheme() != self.base.scheme()
+            || url.host() != self.base.host()
+            || url.port() != self.base.port()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(format!(
+                "invalid API path {path:?}: resolved URL escaped server origin"
+            ));
+        }
+        if !base_prefix.is_empty()
+            && url.path() != base_prefix
+            && !url.path().starts_with(&format!("{base_prefix}/"))
+        {
+            return Err(format!(
+                "invalid API path {path:?}: resolved URL escaped server base path"
+            ));
+        }
+        Ok(url)
     }
 
     pub fn audio_ws_url(&self, track: &str, role: TrackRole) -> String {
+        self.audio_ws_url_with_rate(track, role, CAPTURE_SAMPLE_RATE)
+    }
+
+    pub fn audio_ws_url_with_rate(&self, track: &str, role: TrackRole, sample_rate: u32) -> String {
+        let sr = sample_rate.to_string();
         self.url_for(
             true,
             &["audio", track.trim()],
-            Some(("role", role.as_str())),
+            &[("role", role.as_str()), ("sample_rate", &sr)],
         )
     }
 
     pub fn events_ws_url(&self, since_seq: Option<u64>) -> String {
-        let s = since_seq.filter(|&n| n > 0).map(|n| n.to_string());
-        self.url_for(true, &["events"], s.as_deref().map(|v| ("since_seq", v)))
+        match since_seq {
+            Some(n) => {
+                let s = n.to_string();
+                self.url_for(true, &["events"], &[("since_seq", &s)])
+            }
+            None => self.url_for(true, &["events"], &[]),
+        }
     }
 
     pub fn snapshot_url(&self) -> String {
-        self.url_for(false, &["snapshot"], None)
+        self.url_for(false, &["snapshot"], &[])
     }
 
     pub fn media_url(&self, media_id: &str) -> String {
-        self.url_for(false, &["media", media_id.trim()], None)
+        self.url_for(false, &["media", media_id.trim()], &[])
     }
 
     pub fn media_stop_url(&self) -> String {
-        self.url_for(false, &["media", "stop"], None)
+        self.url_for(false, &["media", "stop"], &[])
     }
 
     pub fn cards_url(&self) -> String {
-        self.url_for(false, &["cards"], None)
+        self.url_for(false, &["cards"], &[])
     }
 }
 
@@ -416,11 +509,22 @@ impl AudioUploader {
         role: TrackRole,
         cancel: CancellationToken,
     ) -> (Self, JoinHandle<()>) {
+        Self::spawn_with_sample_rate(endpoint, track, role, CAPTURE_SAMPLE_RATE, cancel)
+    }
+
+    pub fn spawn_with_sample_rate(
+        endpoint: ServerEndpoint,
+        track: impl Into<String>,
+        role: TrackRole,
+        sample_rate: u32,
+        cancel: CancellationToken,
+    ) -> (Self, JoinHandle<()>) {
         let track_name = track.into();
         let (tx, rx) = mpsc::channel(64);
         let mode = WsMode::Audio {
             track: track_name.clone(),
             role,
+            sample_rate,
             rx,
             eos_text: eos_control_json(),
         };
@@ -510,10 +614,40 @@ impl EventSubscriber {
     }
 }
 
+/// Native Bearer-authenticated session messages emitted by `RawEventSubscriber`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RawEventMsg {
+    Snapshot { snapshot: serde_json::Value },
+    Event { event: serde_json::Value },
+    Transport { status: String, detail: String },
+}
+
+/// Auto-reconnecting, Bearer-authenticated raw session subscriber (`snapshot -> events WS`).
+pub struct RawEventSubscriber;
+
+impl RawEventSubscriber {
+    pub fn spawn(
+        endpoint: ServerEndpoint,
+        client: MediaClient,
+        tx: mpsc::Sender<RawEventMsg>,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let mode = WsMode::RawEvents {
+            client,
+            tx,
+            last_seq: 0,
+            attempt: 0,
+        };
+        tokio::spawn(run_ws_loop(endpoint, mode, cancel))
+    }
+}
+
 enum WsMode {
     Audio {
         track: String,
         role: TrackRole,
+        sample_rate: u32,
         rx: mpsc::Receiver<UploadMsg>,
         eos_text: String,
     },
@@ -525,6 +659,12 @@ enum WsMode {
         clock_offset: f64,
         has_http_date: bool,
     },
+    RawEvents {
+        client: MediaClient,
+        tx: mpsc::Sender<RawEventMsg>,
+        last_seq: u64,
+        attempt: u64,
+    },
 }
 
 fn reconcile_seq(last_seq: u64, seeded: bool, server_seq: Option<u64>) -> (u64, bool) {
@@ -532,6 +672,56 @@ fn reconcile_seq(last_seq: u64, seeded: bool, server_seq: Option<u64>) -> (u64, 
         Some(s) if !seeded || s < last_seq => (s, true),
         _ => (last_seq, seeded),
     }
+}
+
+async fn send_raw_event(
+    tx: &mpsc::Sender<RawEventMsg>,
+    msg: RawEventMsg,
+    cancel: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        res = tx.send(msg) => res.is_ok(),
+    }
+}
+
+async fn send_raw_transport(
+    tx: &mpsc::Sender<RawEventMsg>,
+    status: &str,
+    detail: impl Into<String>,
+    cancel: &CancellationToken,
+) -> bool {
+    send_raw_event(
+        tx,
+        RawEventMsg::Transport {
+            status: status.to_string(),
+            detail: detail.into(),
+        },
+        cancel,
+    )
+    .await
+}
+
+fn terminal_transport_for_code(code: u16) -> Option<(&'static str, &'static str)> {
+    match code {
+        401 => Some(("auth_required", "Authentication required (HTTP 401)")),
+        403 => Some(("forbidden", "Access denied (HTTP 403)")),
+        404 => Some(("not_found", "Session not found (HTTP 404)")),
+        4401 => Some(("auth_required", "Authentication required (WS 4401)")),
+        4403 => Some(("forbidden", "Access denied (WS 4403)")),
+        4404 => Some(("not_found", "Session not found (WS 4404)")),
+        _ => None,
+    }
+}
+
+async fn close_ws_sink<S, E>(sink: &mut S)
+where
+    S: Sink<Message, Error = E> + Unpin,
+    E: std::fmt::Display,
+{
+    let _ = send_ws_with_timeout(sink, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
 }
 
 async fn recv_outbound(mode: &mut WsMode) -> Option<Message> {
@@ -549,7 +739,7 @@ async fn recv_outbound(mode: &mut WsMode) -> Option<Message> {
             }
             None => None,
         },
-        WsMode::Events { .. } => std::future::pending().await,
+        WsMode::Events { .. } | WsMode::RawEvents { .. } => std::future::pending().await,
     }
 }
 
@@ -565,10 +755,19 @@ async fn wait_backoff(mode: &mut WsMode, delay: Duration, cancel: &CancellationT
                 match mode {
                     WsMode::Audio { rx, .. } => rx.recv().await.is_some(),
                     WsMode::Events { .. } => std::future::pending::<bool>().await,
+                    WsMode::RawEvents { tx, .. } => {
+                        tx.closed().await;
+                        false
+                    }
                 }
             } => if !open { return false; },
         }
     }
+}
+
+struct WsConnectError {
+    message: String,
+    http_status: Option<u16>,
 }
 
 type WsConnectResult = Result<
@@ -578,7 +777,7 @@ type WsConnectResult = Result<
         >,
         tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
     ),
-    String,
+    WsConnectError,
 >;
 
 async fn connect_ws_with_timeout(
@@ -587,11 +786,20 @@ async fn connect_ws_with_timeout(
 ) -> WsConnectResult {
     match tokio::time::timeout(timeout, connect_async(req)).await {
         Ok(Ok(pair)) => Ok(pair),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err(format!(
-            "WS connect timed out after {}ms",
-            timeout.as_millis()
-        )),
+        Ok(Err(err)) => {
+            let http_status = match &err {
+                tokio_tungstenite::tungstenite::Error::Http(resp) => Some(resp.status().as_u16()),
+                _ => None,
+            };
+            Err(WsConnectError {
+                message: err.to_string(),
+                http_status,
+            })
+        }
+        Err(_) => Err(WsConnectError {
+            message: format!("WS connect timed out after {}ms", timeout.as_millis()),
+            http_status: None,
+        }),
     }
 }
 
@@ -611,7 +819,7 @@ where
     }
 }
 
-/// Unified auto-reconnecting WS loop shared by `AudioUploader` and `EventSubscriber`.
+/// Unified auto-reconnecting WS loop shared by `AudioUploader`, `EventSubscriber`, and `RawEventSubscriber`.
 async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: CancellationToken) {
     let mut backoff = BackoffState::new();
 
@@ -622,9 +830,15 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
             }
         }
         let (label, url) = match &mut mode {
-            WsMode::Audio { track, role, .. } => {
-                (track.clone(), endpoint.audio_ws_url(track, *role))
-            }
+            WsMode::Audio {
+                track,
+                role,
+                sample_rate,
+                ..
+            } => (
+                track.clone(),
+                endpoint.audio_ws_url_with_rate(track, *role, *sample_rate),
+            ),
             WsMode::Events {
                 client,
                 last_seq,
@@ -650,12 +864,103 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                     endpoint.events_ws_url((*last_seq > 0).then_some(*last_seq)),
                 )
             }
+            WsMode::RawEvents {
+                client,
+                tx,
+                last_seq,
+                attempt,
+            } => {
+                let (status, detail) = if *attempt == 0 {
+                    ("connecting", "Connecting to Sidear session...")
+                } else {
+                    ("reconnecting", "Reconnecting to Sidear session...")
+                };
+                *attempt = attempt.saturating_add(1);
+                if !send_raw_transport(tx, status, detail, &cancel).await {
+                    return;
+                }
+                let snap_url = endpoint.snapshot_url();
+                let fetched = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    res = client.fetch_snapshot_at(&snap_url) => res,
+                };
+                match fetched {
+                    SnapshotFetch::Unauthorized => {
+                        let _ = send_raw_transport(
+                            tx,
+                            "auth_required",
+                            "Authentication required (HTTP 401)",
+                            &cancel,
+                        )
+                        .await;
+                        return;
+                    }
+                    SnapshotFetch::Forbidden => {
+                        let _ = send_raw_transport(
+                            tx,
+                            "forbidden",
+                            "Access denied (HTTP 403)",
+                            &cancel,
+                        )
+                        .await;
+                        return;
+                    }
+                    SnapshotFetch::NotFound => {
+                        let _ = send_raw_transport(
+                            tx,
+                            "not_found",
+                            "Session not found (HTTP 404)",
+                            &cancel,
+                        )
+                        .await;
+                        return;
+                    }
+                    SnapshotFetch::Error(err) => {
+                        if !send_raw_transport(tx, "error", err.clone(), &cancel).await {
+                            return;
+                        }
+                        let wait = backoff.on_connect_err();
+                        warn!(
+                            ws = "raw-events",
+                            error = %err,
+                            retry_ms = wait.as_millis() as u64,
+                            "snapshot fetch failed"
+                        );
+                        if !wait_backoff(&mut mode, wait, &cancel).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    SnapshotFetch::Ok(snap) => {
+                        *last_seq = snap
+                            .get("last_seq")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let is_finished = snap.get("status").and_then(serde_json::Value::as_str)
+                            == Some("finished");
+                        if !send_raw_event(tx, RawEventMsg::Snapshot { snapshot: snap }, &cancel)
+                            .await
+                        {
+                            return;
+                        }
+                        if is_finished {
+                            let _ = send_raw_transport(tx, "ws", "Session finished", &cancel).await;
+                            return;
+                        }
+                        ("raw-events".into(), endpoint.events_ws_url(Some(*last_seq)))
+                    }
+                }
+            }
         };
 
         let req = match build_ws_request(&endpoint, &url) {
             Ok(req) => req,
             Err(err) => {
                 warn!(ws = %label, error = %err, "failed to construct WS request");
+                if let WsMode::RawEvents { tx, .. } = &mode {
+                    let _ = send_raw_transport(tx, "error", err, &cancel).await;
+                }
                 return;
             }
         };
@@ -667,36 +972,57 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
         let (ws_stream, resp) = match conn {
             Ok(pair) => pair,
             Err(err) => {
+                if let WsMode::RawEvents { tx, .. } = &mode {
+                    if let Some((status, detail)) =
+                        err.http_status.and_then(terminal_transport_for_code)
+                    {
+                        let _ = send_raw_transport(tx, status, detail, &cancel).await;
+                        return;
+                    }
+                    if !send_raw_transport(tx, "error", err.message.clone(), &cancel).await {
+                        return;
+                    }
+                }
                 let wait = backoff.on_connect_err();
-                warn!(ws = %label, error = %err, retry_ms = wait.as_millis() as u64, "WS connect failed");
+                warn!(ws = %label, error = %err.message, retry_ms = wait.as_millis() as u64, "WS connect failed");
                 if !wait_backoff(&mut mode, wait, &cancel).await {
                     return;
                 }
                 continue;
             }
         };
-        if let WsMode::Events {
-            clock_offset,
-            has_http_date,
-            last_seq,
-            ..
-        } = &mut mode
-        {
-            if let Some(off) = resp
-                .headers()
-                .get("date")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|d| estimate_clock_offset(d, now_epoch_secs()))
-            {
-                (*clock_offset, *has_http_date) = (off, true);
-            }
-            info!(ws = %label, since_seq = *last_seq, clock_offset = *clock_offset, "WS connected");
-        } else {
-            info!(ws = %label, "WS connected");
-        }
 
         let connected_at = Instant::now();
         let (mut sink, mut stream) = ws_stream.split();
+        match &mut mode {
+            WsMode::Events {
+                clock_offset,
+                has_http_date,
+                last_seq,
+                ..
+            } => {
+                if let Some(off) = resp
+                    .headers()
+                    .get("date")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|d| estimate_clock_offset(d, now_epoch_secs()))
+                {
+                    (*clock_offset, *has_http_date) = (off, true);
+                }
+                info!(ws = %label, since_seq = *last_seq, clock_offset = *clock_offset, "WS connected");
+            }
+            WsMode::RawEvents { tx, last_seq, .. } => {
+                info!(ws = %label, since_seq = *last_seq, "WS connected");
+                if !send_raw_transport(tx, "ws", "Live via native WebSocket", &cancel).await {
+                    close_ws_sink(&mut sink).await;
+                    return;
+                }
+            }
+            WsMode::Audio { .. } => {
+                info!(ws = %label, "WS connected");
+            }
+        }
+
         let mut ping = tokio::time::interval(WS_PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping.tick().await;
@@ -706,7 +1032,7 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = send_ws_with_timeout(&mut sink, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                    close_ws_sink(&mut sink).await;
                     return;
                 }
                 _ = ping.tick() => {
@@ -723,35 +1049,59 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                 incoming = stream.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         awaiting_pong = false;
-                        if let WsMode::Events {
-                            media_tx, last_seq, seeded, clock_offset, has_http_date, ..
-                        } = &mut mode
-                        {
-                            saw_data = true;
-                            *seeded = true;
-                            let now = now_epoch_secs();
-                            match parse_event_frame(text.as_str(), now, *clock_offset) {
-                                Ok((seq, env_ts, mut media)) => {
-                                    if !*has_http_date && connected_at.elapsed() >= STABLE_CONN_THRESHOLD {
-                                        if let Some(srv_ts) = env_ts {
-                                            let diff = srv_ts - now;
-                                            if (diff - *clock_offset).abs() > 2.0 {
-                                                let delta = diff - *clock_offset;
-                                                *clock_offset = diff;
-                                                if let Some(m) = media.as_mut() { m.ts -= delta; }
+                        match &mut mode {
+                            WsMode::Events {
+                                media_tx, last_seq, seeded, clock_offset, has_http_date, ..
+                            } => {
+                                saw_data = true;
+                                *seeded = true;
+                                let now = now_epoch_secs();
+                                match parse_event_frame(text.as_str(), now, *clock_offset) {
+                                    Ok((seq, env_ts, mut media)) => {
+                                        if !*has_http_date && connected_at.elapsed() >= STABLE_CONN_THRESHOLD {
+                                            if let Some(srv_ts) = env_ts {
+                                                let diff = srv_ts - now;
+                                                if (diff - *clock_offset).abs() > 2.0 {
+                                                    let delta = diff - *clock_offset;
+                                                    *clock_offset = diff;
+                                                    if let Some(m) = media.as_mut() { m.ts -= delta; }
+                                                }
+                                            }
+                                        }
+                                        if seq > 0 {
+                                            if seq <= *last_seq { continue; }
+                                            *last_seq = seq;
+                                        }
+                                        if let Some(m) = media {
+                                            if media_tx.send(m).await.is_err() {
+                                                close_ws_sink(&mut sink).await;
+                                                return;
                                             }
                                         }
                                     }
-                                    if seq > 0 {
-                                        if seq <= *last_seq { continue; }
-                                        *last_seq = seq;
-                                    }
-                                    if let Some(m) = media {
-                                        if media_tx.send(m).await.is_err() { return; }
-                                    }
+                                    Err(err) => debug!(error = %err, "ignoring malformed event JSON"),
                                 }
-                                Err(err) => debug!(error = %err, "ignoring malformed event JSON"),
                             }
+                            WsMode::RawEvents { tx, last_seq, .. } => {
+                                saw_data = true;
+                                match serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                                    Ok(event) => {
+                                        if let Some(seq) =
+                                            event.get("seq").and_then(serde_json::Value::as_u64)
+                                        {
+                                            if seq > *last_seq {
+                                                *last_seq = seq;
+                                            }
+                                        }
+                                        if !send_raw_event(tx, RawEventMsg::Event { event }, &cancel).await {
+                                            close_ws_sink(&mut sink).await;
+                                            return;
+                                        }
+                                    }
+                                    Err(err) => debug!(error = %err, "ignoring malformed raw event JSON"),
+                                }
+                            }
+                            WsMode::Audio { .. } => {}
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
@@ -777,10 +1127,18 @@ async fn run_ws_loop(endpoint: ServerEndpoint, mut mode: WsMode, cancel: Cancell
                         break;
                     },
                     None => {
-                        let _ = send_ws_with_timeout(&mut sink, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                        close_ws_sink(&mut sink).await;
                         return;
                     }
                 },
+            }
+        }
+
+        if let WsMode::RawEvents { tx, .. } = &mode {
+            if let Some((status, detail)) = close_code.and_then(terminal_transport_for_code) {
+                warn!(ws = %label, code = ?close_code, status, "terminal WS close; stopping");
+                let _ = send_raw_transport(tx, status, detail, &cancel).await;
+                return;
             }
         }
 
@@ -842,17 +1200,46 @@ struct HealthResponse {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct CapabilitiesResponse {
+    pairing: bool,
+    diagnostics: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct SessionsResponse {
     sessions: Vec<String>,
 }
 
-/// Result of probing a Sidear server (`GET /api/health` + `GET /api/sessions`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of probing a Sidear server (`GET /api/health`, `GET /api/capabilities`, `GET /api/sessions`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCheckResult {
     pub ok: bool,
     pub version: Option<String>,
     pub sessions: Vec<String>,
+    #[serde(default)]
+    pub pairing: bool,
+    #[serde(default)]
+    pub diagnostics: bool,
     pub error: Option<String>,
+}
+
+/// Authenticated REST proxy response returned by `MediaClient::request_raw` and `finish_session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerHttpResponse {
+    pub status: u16,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    pub text: String,
+}
+
+enum SnapshotFetch {
+    Ok(serde_json::Value),
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Error(String),
 }
 
 /// HTTP client for progressive `MediaStore` streaming, server-side stop, health probes, and snapshot cursor.
@@ -903,8 +1290,137 @@ impl MediaClient {
         }
     }
 
-    /// Probe `GET /api/health` + `GET /api/sessions` (3s timeout each) for desktop connectivity checks.
+    async fn fetch_capabilities(&self) -> (bool, bool) {
+        let resp = match self
+            .apply_auth(self.http.get(self.endpoint.capabilities_url()))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => return (false, false),
+        };
+        match resp.json::<CapabilitiesResponse>().await {
+            Ok(cap) => (cap.pairing, cap.diagnostics),
+            Err(_) => (false, false),
+        }
+    }
+
+    async fn fetch_snapshot_at(&self, url: &str) -> SnapshotFetch {
+        let resp = match self
+            .apply_auth(self.http.get(url))
+            .timeout(SNAPSHOT_FETCH_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => return SnapshotFetch::Error(format!("GET snapshot failed: {err}")),
+        };
+        match resp.status() {
+            StatusCode::UNAUTHORIZED => SnapshotFetch::Unauthorized,
+            StatusCode::FORBIDDEN => SnapshotFetch::Forbidden,
+            StatusCode::NOT_FOUND => SnapshotFetch::NotFound,
+            status if status.is_success() => match resp.json::<serde_json::Value>().await {
+                Ok(val) => SnapshotFetch::Ok(val),
+                Err(err) => SnapshotFetch::Error(format!("invalid snapshot JSON: {err}")),
+            },
+            status => SnapshotFetch::Error(format!("GET snapshot returned HTTP {status}")),
+        }
+    }
+
+    async fn request_url(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        display_path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<ServerHttpResponse, String> {
+        let method_label = method.as_str().to_string();
+        let mut req = self
+            .apply_auth(self.http.request(method, url))
+            .timeout(timeout);
+        if let Some(json_body) = body {
+            req = req.json(&json_body);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{method_label} {display_path} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let ok = (200..300).contains(&status);
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("{method_label} {display_path} body read failed: {e}"))?;
+        let parsed_body = if text.trim().is_empty() {
+            None
+        } else {
+            serde_json::from_str::<serde_json::Value>(&text).ok()
+        };
+        Ok(ServerHttpResponse {
+            status,
+            ok,
+            body: parsed_body,
+            text,
+        })
+    }
+
+    /// Execute an authenticated REST request against a validated server-relative `path`.
+    pub async fn request_raw(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<ServerHttpResponse, String> {
+        let method_upper = method.trim().to_ascii_uppercase();
+        let http_method = match method_upper.as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
+            "DELETE" => reqwest::Method::DELETE,
+            "HEAD" => reqwest::Method::HEAD,
+            "OPTIONS" => reqwest::Method::OPTIONS,
+            _ => return Err(format!("unsupported HTTP method {method:?}")),
+        };
+        let url = self.endpoint.resolve_path_url(path)?;
+        let timeout = if url.path().ends_with("/finish") {
+            HTTP_FINISH_TIMEOUT
+        } else {
+            HTTP_RAW_DEFAULT_TIMEOUT
+        };
+        self.request_url(http_method, url, path, body, timeout)
+            .await
+    }
+
+    /// Call `POST /api/sessions/{session}/finish` (15s timeout) and return the server response.
+    pub async fn finish_session(&self) -> Result<ServerHttpResponse, String> {
+        let url = self.endpoint.finish_session_url_parsed();
+        self.request_url(
+            reqwest::Method::POST,
+            url,
+            "/api/sessions/{session}/finish",
+            None,
+            HTTP_FINISH_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Probe `GET /api/health`, `GET /api/capabilities`, and `GET /api/sessions` (3s timeout each)
+    /// for desktop connectivity checks. Missing or non-JSON `/api/capabilities` falls back cleanly.
     pub async fn check_server(&self) -> ServerCheckResult {
+        let fail = |version: Option<String>, pairing: bool, diagnostics: bool, error: String| {
+            ServerCheckResult {
+                ok: false,
+                version,
+                sessions: Vec::new(),
+                pairing,
+                diagnostics,
+                error: Some(error),
+            }
+        };
+
         let health_resp = match self
             .apply_auth(self.http.get(self.endpoint.health_url()))
             .timeout(Duration::from_secs(3))
@@ -912,35 +1428,25 @@ impl MediaClient {
             .await
         {
             Ok(resp) => resp,
-            Err(err) => {
-                return ServerCheckResult {
-                    ok: false,
-                    version: None,
-                    sessions: Vec::new(),
-                    error: Some(format!("GET /api/health failed: {err}")),
-                };
-            }
+            Err(err) => return fail(None, false, false, format!("GET /api/health failed: {err}")),
         };
         if !health_resp.status().is_success() {
-            return ServerCheckResult {
-                ok: false,
-                version: None,
-                sessions: Vec::new(),
-                error: Some(format!(
-                    "GET /api/health returned HTTP {}",
-                    health_resp.status()
-                )),
-            };
+            return fail(
+                None,
+                false,
+                false,
+                format!("GET /api/health returned HTTP {}", health_resp.status()),
+            );
         }
         let health = match health_resp.json::<HealthResponse>().await {
             Ok(parsed) => parsed,
             Err(err) => {
-                return ServerCheckResult {
-                    ok: false,
-                    version: None,
-                    sessions: Vec::new(),
-                    error: Some(format!("invalid /api/health JSON: {err}")),
-                };
+                return fail(
+                    None,
+                    false,
+                    false,
+                    format!("invalid /api/health JSON: {err}"),
+                )
             }
         };
         if let Some(status) = health
@@ -949,13 +1455,15 @@ impl MediaClient {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ok"))
         {
-            return ServerCheckResult {
-                ok: false,
-                version: health.version,
-                sessions: Vec::new(),
-                error: Some(format!("server health status is {status:?}")),
-            };
+            return fail(
+                health.version,
+                false,
+                false,
+                format!("server health status is {status:?}"),
+            );
         }
+
+        let (pairing, diagnostics) = self.fetch_capabilities().await;
 
         let sessions_resp = match self
             .apply_auth(self.http.get(self.endpoint.sessions_url()))
@@ -965,34 +1473,31 @@ impl MediaClient {
         {
             Ok(resp) => resp,
             Err(err) => {
-                return ServerCheckResult {
-                    ok: false,
-                    version: health.version,
-                    sessions: Vec::new(),
-                    error: Some(format!("GET /api/sessions failed: {err}")),
-                };
+                return fail(
+                    health.version,
+                    pairing,
+                    diagnostics,
+                    format!("GET /api/sessions failed: {err}"),
+                )
             }
         };
         if !sessions_resp.status().is_success() {
-            return ServerCheckResult {
-                ok: false,
-                version: health.version,
-                sessions: Vec::new(),
-                error: Some(format!(
-                    "GET /api/sessions returned HTTP {}",
-                    sessions_resp.status()
-                )),
-            };
+            return fail(
+                health.version,
+                pairing,
+                diagnostics,
+                format!("GET /api/sessions returned HTTP {}", sessions_resp.status()),
+            );
         }
         let sessions = match sessions_resp.json::<SessionsResponse>().await {
             Ok(parsed) => parsed.sessions,
             Err(err) => {
-                return ServerCheckResult {
-                    ok: false,
-                    version: health.version,
-                    sessions: Vec::new(),
-                    error: Some(format!("invalid /api/sessions JSON: {err}")),
-                };
+                return fail(
+                    health.version,
+                    pairing,
+                    diagnostics,
+                    format!("invalid /api/sessions JSON: {err}"),
+                )
             }
         };
 
@@ -1000,6 +1505,8 @@ impl MediaClient {
             ok: true,
             version: health.version,
             sessions,
+            pairing,
+            diagnostics,
             error: None,
         }
     }
@@ -1118,13 +1625,23 @@ mod tests {
     #[test]
     fn endpoint_urls_validation_and_native_ws_request() {
         let ep = ServerEndpoint::new("http://127.0.0.1:8765/", "default").unwrap();
-        let expected_sys = "ws://127.0.0.1:8765/ws/sessions/default/audio/sys?role=ambient";
-        let expected_ptt = "ws://127.0.0.1:8765/ws/sessions/default/audio/ptt?role=query";
+        let expected_sys =
+            "ws://127.0.0.1:8765/ws/sessions/default/audio/sys?role=ambient&sample_rate=16000";
+        let expected_ptt =
+            "ws://127.0.0.1:8765/ws/sessions/default/audio/ptt?role=query&sample_rate=16000";
         assert_eq!(ep.audio_ws_url("sys", TrackRole::Ambient), expected_sys);
         assert_eq!(ep.audio_ws_url("ptt", TrackRole::Query), expected_ptt);
         assert_eq!(
+            ep.audio_ws_url_with_rate("mic", TrackRole::Ambient, 48_000),
+            "ws://127.0.0.1:8765/ws/sessions/default/audio/mic?role=ambient&sample_rate=48000"
+        );
+        assert_eq!(
             ep.events_ws_url(None),
             "ws://127.0.0.1:8765/ws/sessions/default/events"
+        );
+        assert_eq!(
+            ep.events_ws_url(Some(0)),
+            "ws://127.0.0.1:8765/ws/sessions/default/events?since_seq=0"
         );
         assert_eq!(
             ep.events_ws_url(Some(42)),
@@ -1143,10 +1660,18 @@ mod tests {
             "http://127.0.0.1:8765/api/sessions/default/cards"
         );
         assert_eq!(ep.health_url(), "http://127.0.0.1:8765/api/health");
+        assert_eq!(
+            ep.capabilities_url(),
+            "http://127.0.0.1:8765/api/capabilities"
+        );
         assert_eq!(ep.sessions_url(), "http://127.0.0.1:8765/api/sessions");
         assert_eq!(
             ep.session_url(),
             "http://127.0.0.1:8765/api/sessions/default"
+        );
+        assert_eq!(
+            ep.finish_session_url(),
+            "http://127.0.0.1:8765/api/sessions/default/finish"
         );
         assert_eq!(ep.server_url(), "http://127.0.0.1:8765");
         assert_eq!(ep.session_id(), "default");
@@ -1157,9 +1682,14 @@ mod tests {
         assert!(ws_req.headers().get(WS_AUTHORIZATION).is_none());
 
         let ep2 = ServerEndpoint::new("https://a.example:8443/pfx/", "team 1").unwrap();
-        let expected_pfx = "wss://a.example:8443/pfx/ws/sessions/team%201/audio/ptt?role=query";
+        let expected_pfx =
+            "wss://a.example:8443/pfx/ws/sessions/team%201/audio/ptt?role=query&sample_rate=16000";
         assert_eq!(ep2.audio_ws_url("ptt", TrackRole::Query), expected_pfx);
         assert_eq!(ep2.health_url(), "https://a.example:8443/pfx/api/health");
+        assert_eq!(
+            ep2.capabilities_url(),
+            "https://a.example:8443/pfx/api/capabilities"
+        );
         assert_eq!(
             ep2.sessions_url(),
             "https://a.example:8443/pfx/api/sessions"
@@ -1167,6 +1697,16 @@ mod tests {
         assert_eq!(
             ep2.session_url(),
             "https://a.example:8443/pfx/api/sessions/team%201"
+        );
+        assert_eq!(
+            ep2.finish_session_url(),
+            "https://a.example:8443/pfx/api/sessions/team%201/finish"
+        );
+        assert_eq!(
+            ep2.resolve_path_url("/api/sessions/team%201/export?format=md&include_cards=false")
+                .unwrap()
+                .as_str(),
+            "https://a.example:8443/pfx/api/sessions/team%201/export?format=md&include_cards=false"
         );
         assert_eq!(ep2.server_url(), "https://a.example:8443/pfx");
         let ipv6 = ServerEndpoint::new("ws://[::1]:8765", "s1").unwrap();
@@ -1315,7 +1855,11 @@ mod tests {
         let err = connect_ws_with_timeout(req, Duration::from_millis(50))
             .await
             .expect_err("stalled WS handshake must time out");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            err.message.contains("timed out"),
+            "unexpected error: {}",
+            err.message
+        );
         assert!(t0.elapsed() < Duration::from_millis(400));
         hold.abort();
 
@@ -1539,7 +2083,7 @@ mod tests {
         let http_err = MediaClient::new(bad_ep).err().unwrap();
         assert!(!http_err.contains("secret"));
 
-        // Verify check_server sends Bearer auth to both /api/health and /api/sessions.
+        // Verify check_server sends Bearer auth to /api/health, /api/capabilities, and /api/sessions.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1548,6 +2092,10 @@ mod tests {
                 (
                     "GET /api/health HTTP/",
                     r#"{"status":"ok","version":"0.3.1rc1"}"#,
+                ),
+                (
+                    "GET /api/capabilities HTTP/",
+                    r#"{"pairing":true,"diagnostics":true}"#,
                 ),
                 (
                     "GET /api/sessions HTTP/",
@@ -1577,11 +2125,14 @@ mod tests {
                 ok: true,
                 version: Some("0.3.1rc1".into()),
                 sessions: vec!["default".into(), "interview-1".into()],
+                pairing: true,
+                diagnostics: true,
                 error: None,
             }
         );
 
         let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 3);
         for head in heads {
             assert!(
                 head.lines()
@@ -1591,8 +2142,63 @@ mod tests {
         }
     }
 
+    async fn write_http_response(
+        sock: &tokio::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let bytes = resp.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            sock.writable().await.unwrap();
+            match sock.try_write(&bytes[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("write error: {e}"),
+            }
+        }
+    }
+
+    async fn read_http_request(sock: &tokio::net::TcpStream) -> (String, String) {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&raw[..hdr_end]).unwrap().to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = hdr_end + 4;
+                if raw.len() >= body_start + content_len {
+                    let body = std::str::from_utf8(&raw[body_start..body_start + content_len])
+                        .unwrap()
+                        .to_string();
+                    return (head, body);
+                }
+            }
+            sock.readable().await.unwrap();
+            match sock.try_read(&mut tmp) {
+                Ok(0) => panic!("unexpected EOF reading HTTP request"),
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn check_server_reports_http_errors_cleanly() {
+    async fn check_server_reports_http_errors_and_preserves_capabilities() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -1601,8 +2207,14 @@ mod tests {
             write_http_json(&sock1, "200 OK", r#"{"status":"ok","version":"0.3.1rc1"}"#).await;
 
             let (sock2, _) = listener.accept().await.unwrap();
-            let _ = read_http_head(&sock2).await;
-            write_http_json(&sock2, "401 Unauthorized", r#"{"detail":"missing token"}"#).await;
+            let head2 = read_http_head(&sock2).await;
+            assert!(head2.starts_with("GET /api/capabilities HTTP/"));
+            write_http_json(&sock2, "200 OK", r#"{"pairing":true,"diagnostics":false}"#).await;
+
+            let (sock3, _) = listener.accept().await.unwrap();
+            let head3 = read_http_head(&sock3).await;
+            assert!(head3.starts_with("GET /api/sessions HTTP/"));
+            write_http_json(&sock3, "401 Unauthorized", r#"{"detail":"missing token"}"#).await;
         });
 
         let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
@@ -1613,6 +2225,530 @@ mod tests {
         assert!(!res.ok);
         assert_eq!(res.version.as_deref(), Some("0.3.1rc1"));
         assert!(res.sessions.is_empty());
+        assert!(res.pairing);
+        assert!(!res.diagnostics);
         assert!(res.error.as_deref().unwrap_or("").contains("401"));
+    }
+
+    #[tokio::test]
+    async fn check_server_falls_back_cleanly_when_capabilities_404_or_non_json() {
+        for (cap_status, cap_ct, cap_body) in [
+            (
+                "404 Not Found",
+                "application/json",
+                r#"{"detail":"Not Found"}"#,
+            ),
+            (
+                "200 OK",
+                "text/html",
+                "<html><body>legacy SPA</body></html>",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let _ = read_http_head(&s1).await;
+                write_http_json(&s1, "200 OK", r#"{"status":"ok","version":"0.3.0"}"#).await;
+
+                let (s2, _) = listener.accept().await.unwrap();
+                let head2 = read_http_head(&s2).await;
+                assert!(head2.starts_with("GET /api/capabilities HTTP/"));
+                write_http_response(&s2, cap_status, cap_ct, cap_body).await;
+
+                let (s3, _) = listener.accept().await.unwrap();
+                let head3 = read_http_head(&s3).await;
+                assert!(head3.starts_with("GET /api/sessions HTTP/"));
+                write_http_json(&s3, "200 OK", r#"{"sessions":["default"]}"#).await;
+            });
+
+            let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "default").unwrap();
+            let client = MediaClient::new(ep).unwrap();
+            let res = client.check_server().await;
+            server.await.unwrap();
+
+            assert_eq!(
+                res,
+                ServerCheckResult {
+                    ok: true,
+                    version: Some("0.3.0".into()),
+                    sessions: vec!["default".into()],
+                    pairing: false,
+                    diagnostics: false,
+                    error: None,
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn request_raw_rejects_smuggling_and_proxies_auth_json_text_and_finish() {
+        let dead_ep = ServerEndpoint::new("http://127.0.0.1:9/pfx", "team 1")
+            .unwrap()
+            .with_auth_token(Some("proxy-secret-99".into()));
+        let dead_client = MediaClient::new(dead_ep).unwrap();
+
+        for bad_path in [
+            "",
+            "api/health",
+            "//evil.example/api",
+            "///evil.example/api",
+            "http://evil.example/api",
+            "/http://evil.example/api",
+            "/api/health?next=https://evil.example",
+            "/api@evil.example/health",
+            "/\\evil.example/api",
+            "/api/health\r\nX-Injected: 1",
+            "/api/health\nX-Injected: 1",
+            "/api/health\0",
+            "/api/health#frag",
+            "/../admin",
+            "/api/sessions/../../admin",
+            "/api/sessions/%2e%2e/admin",
+        ] {
+            let err = dead_client
+                .request_raw("GET", bad_path, None)
+                .await
+                .expect_err(&format!(
+                    "expected path smuggling rejection for {bad_path:?}"
+                ));
+            assert!(
+                !err.contains("proxy-secret-99"),
+                "error must not leak auth token: {err}"
+            );
+        }
+        assert!(dead_client
+            .request_raw("TRACE", "/api/health", None)
+            .await
+            .is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let responses = [
+                (
+                    "201 Created",
+                    "application/json",
+                    r#"{"session_id":"call-1"}"#,
+                ),
+                (
+                    "200 OK",
+                    "text/markdown; charset=utf-8",
+                    "# Transcript\nhello",
+                ),
+                (
+                    "409 Conflict",
+                    "application/json",
+                    r#"{"detail":"diagnostics disabled"}"#,
+                ),
+                (
+                    "200 OK",
+                    "application/json",
+                    r#"{"session_id":"team 1","status":"finished","last_seq":7}"#,
+                ),
+            ];
+            for (status, ct, body) in responses {
+                let (sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&sock).await;
+                write_http_response(&sock, status, ct, body).await;
+                captured.push(req);
+            }
+            captured
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}/pfx/"), "team 1")
+            .unwrap()
+            .with_auth_token(Some("proxy-secret-99".into()));
+        let client = MediaClient::new(ep).unwrap();
+
+        let created = client
+            .request_raw(
+                "post",
+                "/api/sessions",
+                Some(serde_json::json!({"session_id": "call-1", "diagnostics": false})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status, 201);
+        assert!(created.ok);
+        assert_eq!(
+            created.body,
+            Some(serde_json::json!({"session_id": "call-1"}))
+        );
+        assert_eq!(created.text, r#"{"session_id":"call-1"}"#);
+
+        let exported = client
+            .request_raw(
+                "GET",
+                "/api/sessions/call-1/export?format=md&include_cards=false",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.status, 200);
+        assert!(exported.ok);
+        assert_eq!(exported.body, None);
+        assert_eq!(exported.text, "# Transcript\nhello");
+
+        let conflict = client
+            .request_raw(
+                "POST",
+                "/api/sessions/call-1/markers",
+                Some(serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict.status, 409);
+        assert!(!conflict.ok);
+        assert_eq!(
+            conflict.body,
+            Some(serde_json::json!({"detail": "diagnostics disabled"}))
+        );
+
+        let finished = client.finish_session().await.unwrap();
+        assert_eq!(finished.status, 200);
+        assert!(finished.ok);
+        assert_eq!(
+            finished.body.as_ref().and_then(|v| v.get("status")),
+            Some(&serde_json::json!("finished"))
+        );
+
+        let captured = server.await.unwrap();
+        assert_eq!(captured.len(), 4);
+        assert!(captured[0].0.starts_with("POST /pfx/api/sessions HTTP/"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&captured[0].1).unwrap(),
+            serde_json::json!({"session_id": "call-1", "diagnostics": false})
+        );
+        assert!(captured[1].0.starts_with(
+            "GET /pfx/api/sessions/call-1/export?format=md&include_cards=false HTTP/"
+        ));
+        assert!(captured[2]
+            .0
+            .starts_with("POST /pfx/api/sessions/call-1/markers HTTP/"));
+        assert!(captured[3]
+            .0
+            .starts_with("POST /pfx/api/sessions/team%201/finish HTTP/"));
+        for (head, _) in &captured {
+            assert!(
+                head.lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: Bearer proxy-secret-99")),
+                "missing Bearer header in proxied HTTP request:\n{head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_event_subscriber_auth_snapshot_events_reconnect_and_finish() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            // 1. Initial HTTP snapshot (running, last_seq=5)
+            let (sock1, _) = listener.accept().await.unwrap();
+            let head1 = read_http_head(&sock1).await;
+            assert!(head1.starts_with("GET /api/sessions/call-1/snapshot HTTP/"));
+            assert!(head1
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer live-tok-1")));
+            write_http_json(
+                &sock1,
+                "200 OK",
+                r#"{"session_id":"call-1","status":"running","last_seq":5,"segments":[]}"#,
+            )
+            .await;
+
+            // 2. First WS events connection (?since_seq=5)
+            let (sock2, _) = listener.accept().await.unwrap();
+            let mut ws1_uri = String::new();
+            let mut ws1_auth = None;
+            let mut ws1_origin = None;
+            let mut ws1 =
+                tokio_tungstenite::accept_hdr_async(sock2, |req: &Request, resp: Response| {
+                    ws1_uri = req.uri().to_string();
+                    ws1_auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    ws1_origin = req.headers().get("origin").cloned();
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+            assert_eq!(ws1_uri, "/ws/sessions/call-1/events?since_seq=5");
+            assert_eq!(ws1_auth.as_deref(), Some("Bearer live-tok-1"));
+            assert!(ws1_origin.is_none());
+            ws1.send(Message::Text(
+                r#"{"seq":0,"type":"transcript.delta","payload":{"seg_id":"sys_1","text":"hel"}}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(
+                r#"{"seq":6,"type":"transcript.final","payload":{"seg_id":"sys_1","text":"hello"}}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::Close(None)).await.unwrap();
+            let _ = ws1.close(None).await;
+            drop(ws1);
+
+            // 3. Reconnect MUST fetch a fresh snapshot BEFORE opening the second WS (last_seq=8)
+            let (sock3, _) = listener.accept().await.unwrap();
+            let head3 = read_http_head(&sock3).await;
+            assert!(head3.starts_with("GET /api/sessions/call-1/snapshot HTTP/"));
+            assert!(head3
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer live-tok-1")));
+            write_http_json(
+                &sock3,
+                "200 OK",
+                r#"{"session_id":"call-1","status":"running","last_seq":8,"segments":[{"seg_id":"sys_1","text":"hello"}]}"#,
+            )
+            .await;
+
+            // 4. Second WS events connection (?since_seq=8 from fresh snapshot)
+            let (sock4, _) = listener.accept().await.unwrap();
+            let mut ws2_uri = String::new();
+            let mut ws2_auth = None;
+            let mut ws2 =
+                tokio_tungstenite::accept_hdr_async(sock4, |req: &Request, resp: Response| {
+                    ws2_uri = req.uri().to_string();
+                    ws2_auth = req
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+            assert_eq!(ws2_uri, "/ws/sessions/call-1/events?since_seq=8");
+            assert_eq!(ws2_auth.as_deref(), Some("Bearer live-tok-1"));
+            ws2.send(Message::Text(
+                r#"{"seq":9,"type":"transcript.final","payload":{"seg_id":"sys_2","text":"bye"}}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws2.send(Message::Close(None)).await.unwrap();
+            let _ = ws2.close(None).await;
+            drop(ws2);
+
+            // 5. Reconnect snapshot reports status=="finished" -> subscriber exits cleanly without WS
+            let (sock5, _) = listener.accept().await.unwrap();
+            let head5 = read_http_head(&sock5).await;
+            assert!(head5.starts_with("GET /api/sessions/call-1/snapshot HTTP/"));
+            assert!(head5
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Bearer live-tok-1")));
+            write_http_json(
+                &sock5,
+                "200 OK",
+                r#"{"session_id":"call-1","status":"finished","last_seq":9,"segments":[]}"#,
+            )
+            .await;
+        });
+
+        let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "call-1")
+            .unwrap()
+            .with_auth_token(Some("live-tok-1".into()));
+        let client = MediaClient::new(ep.clone()).unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let cancel = CancellationToken::new();
+        let handle = RawEventSubscriber::spawn(ep, client, tx, cancel);
+
+        let mut msgs = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = rx.recv().await {
+                msgs.push(msg);
+            }
+        })
+        .await
+        .expect("raw event subscriber must finish cleanly once snapshot reports finished");
+        handle.await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(msgs.len(), 12, "unexpected message sequence: {msgs:?}");
+        assert!(matches!(
+            &msgs[0],
+            RawEventMsg::Transport { status, .. } if status == "connecting"
+        ));
+        assert!(matches!(
+            &msgs[1],
+            RawEventMsg::Snapshot { snapshot } if snapshot["last_seq"] == 5
+        ));
+        assert!(matches!(
+            &msgs[2],
+            RawEventMsg::Transport { status, .. } if status == "ws"
+        ));
+        assert!(matches!(
+            &msgs[3],
+            RawEventMsg::Event { event } if event["seq"] == 0 && event["type"] == "transcript.delta"
+        ));
+        assert!(matches!(
+            &msgs[4],
+            RawEventMsg::Event { event } if event["seq"] == 6 && event["type"] == "transcript.final"
+        ));
+        assert!(matches!(
+            &msgs[5],
+            RawEventMsg::Transport { status, .. } if status == "reconnecting"
+        ));
+        assert!(matches!(
+            &msgs[6],
+            RawEventMsg::Snapshot { snapshot } if snapshot["last_seq"] == 8
+        ));
+        assert!(matches!(
+            &msgs[7],
+            RawEventMsg::Transport { status, .. } if status == "ws"
+        ));
+        assert!(matches!(
+            &msgs[8],
+            RawEventMsg::Event { event } if event["seq"] == 9 && event["type"] == "transcript.final"
+        ));
+        assert!(matches!(
+            &msgs[9],
+            RawEventMsg::Transport { status, .. } if status == "reconnecting"
+        ));
+        assert!(matches!(
+            &msgs[10],
+            RawEventMsg::Snapshot { snapshot } if snapshot["status"] == "finished"
+        ));
+        assert!(matches!(
+            &msgs[11],
+            RawEventMsg::Transport { status, detail } if status == "ws" && detail == "Session finished"
+        ));
+
+        // Verify tagged serde schema matches desktop IPC expectations.
+        let serialized = serde_json::to_value(&msgs[11]).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "kind": "transport",
+                "status": "ws",
+                "detail": "Session finished"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_event_subscriber_stops_cleanly_on_401_403_404_http_and_ws_close_codes() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        // 1. Terminal HTTP status codes on snapshot stop immediately without retrying.
+        for (http_status, expected_status) in [
+            ("401 Unauthorized", "auth_required"),
+            ("403 Forbidden", "forbidden"),
+            ("404 Not Found", "not_found"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_head(&sock).await;
+                write_http_json(&sock, http_status, r#"{"detail":"terminal"}"#).await;
+            });
+
+            let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "s1").unwrap();
+            let client = MediaClient::new(ep.clone()).unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let handle = RawEventSubscriber::spawn(ep, client, tx, CancellationToken::new());
+
+            let mut msgs = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(m) = rx.recv().await {
+                    msgs.push(m);
+                }
+            })
+            .await
+            .expect("subscriber must stop promptly on terminal HTTP status");
+            handle.await.unwrap();
+            server.await.unwrap();
+
+            assert_eq!(
+                msgs.len(),
+                2,
+                "unexpected messages for {http_status}: {msgs:?}"
+            );
+            assert!(matches!(
+                &msgs[0],
+                RawEventMsg::Transport { status, .. } if status == "connecting"
+            ));
+            assert!(matches!(
+                &msgs[1],
+                RawEventMsg::Transport { status, .. } if status == expected_status
+            ));
+        }
+
+        // 2. Terminal WS close codes (4401, 4403, 4404) stop immediately without reconnecting.
+        for (close_code, expected_status) in [
+            (4401u16, "auth_required"),
+            (4403u16, "forbidden"),
+            (4404u16, "not_found"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (sock1, _) = listener.accept().await.unwrap();
+                let _ = read_http_head(&sock1).await;
+                write_http_json(
+                    &sock1,
+                    "200 OK",
+                    r#"{"session_id":"s1","status":"running","last_seq":1}"#,
+                )
+                .await;
+
+                let (sock2, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock2).await.unwrap();
+                ws.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Library(close_code),
+                    reason: "terminal".into(),
+                })))
+                .await
+                .unwrap();
+                let _ = ws.close(None).await;
+            });
+
+            let ep = ServerEndpoint::new(&format!("http://127.0.0.1:{port}"), "s1").unwrap();
+            let client = MediaClient::new(ep.clone()).unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let handle = RawEventSubscriber::spawn(ep, client, tx, CancellationToken::new());
+
+            let mut msgs = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(m) = rx.recv().await {
+                    msgs.push(m);
+                }
+            })
+            .await
+            .expect("subscriber must stop promptly on terminal WS close code");
+            handle.await.unwrap();
+            server.await.unwrap();
+
+            assert_eq!(
+                msgs.len(),
+                4,
+                "unexpected messages for WS {close_code}: {msgs:?}"
+            );
+            assert!(matches!(
+                &msgs[0],
+                RawEventMsg::Transport { status, .. } if status == "connecting"
+            ));
+            assert!(matches!(&msgs[1], RawEventMsg::Snapshot { .. }));
+            assert!(matches!(
+                &msgs[2],
+                RawEventMsg::Transport { status, .. } if status == "ws"
+            ));
+            assert!(matches!(
+                &msgs[3],
+                RawEventMsg::Transport { status, .. } if status == expected_status
+            ));
+        }
     }
 }
