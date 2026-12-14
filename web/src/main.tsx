@@ -1,7 +1,8 @@
 import './styles.css';
 import { render } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { WebAudioPlayer } from './audioPlayer.ts';
+import { CaptionScroll } from './captionScroll.ts';
 import { SidearClient, extractHashPairCode, redeemBrowserPairCode, resolveSinkConfig } from './client.ts';
 import { CompanionRail } from './CompanionRail.tsx';
 import { DesktopControls } from './DesktopControls.tsx';
@@ -109,6 +110,7 @@ export function App() {
   const [audioNotice, setAudioNotice] = useState<AudioNotice | null>(null);
   const [audioRetry, setAudioRetry] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const captionScroll = useMemo(() => new CaptionScroll(), []);
   const mutedSkipIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
 
@@ -248,7 +250,7 @@ export function App() {
   };
   const jumpLive = () => {
     setPausedScroll(false);
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (scrollRef.current) captionScroll.resume(scrollRef.current);
   };
 
   const refreshQualityNow = () => {
@@ -392,9 +394,10 @@ export function App() {
     return () => clearTimeout(timer);
   }, [activeMediaId, shouldPlayWebAudio, mediaQueueLen, store]);
 
-  useEffect(() => {
-    if (!pausedScroll && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [store.version, focusMode, fontIdx]);
+  useLayoutEffect(jumpLive, [store.sessionId]);
+  useLayoutEffect(() => {
+    if (scrollRef.current) captionScroll.follow(scrollRef.current);
+  }, [store.version, focusMode, fontIdx, railOpen]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -814,7 +817,7 @@ export function App() {
           <div
             ref={scrollRef}
             class="scroll-area"
-            onScroll={(e) => setPausedScroll(e.currentTarget.scrollHeight - e.currentTarget.scrollTop - e.currentTarget.clientHeight > 48)}
+            onScroll={(e) => setPausedScroll(captionScroll.onScroll(e.currentTarget))}
           >
             {segments.length === 0 ? (
               <div class="empty-box">

@@ -1,4 +1,4 @@
-import type { HostBridge } from './hostBridge.ts';
+import { DEFAULT_DESKTOP_CONFIG, type DesktopConfig, type HostBridge } from './hostBridge.ts';
 import {
   LIVE_EVENT_TYPES,
   type MediaStopRequest,
@@ -666,6 +666,28 @@ export class SidearClient {
     const res = await this.requestRaw('DELETE', `/api/sessions/${encodeURIComponent(id)}`, { override });
     if (!res.ok) throw this.toRequestError(res, 'delete session');
     return res.body as { ok: boolean; session_id: string };
+  }
+
+  async releaseDesktopSession(): Promise<DesktopConfig> {
+    const { sessionId, apiBase } = this.config;
+    const idleId = DEFAULT_DESKTOP_CONFIG.session_id;
+    if (!this.bridge?.isDesktopHost || sessionId === idleId
+      || this.store.sessionId !== sessionId || this.store.sessionStatus !== 'finished') {
+      throw new Error('Only a finished desktop call can be released.');
+    }
+    const saved = await this.bridge.loadConfig();
+    if (saved.session_id !== sessionId || parseApiBase(saved.server_url).apiBase !== apiBase) {
+      throw new Error('Desktop session changed. Reload before releasing.');
+    }
+    try {
+      await this.deleteSession(sessionId, { apiBase });
+    } catch (err) {
+      // Retrying after a lost response or a failed preferences write.
+      if ((err as ClientRequestError | undefined)?.status !== 404) throw err;
+    }
+    const idle = await this.bridge.saveConfig({ ...saved, session_id: idleId });
+    this.reconfigure({ apiBase: idle.server_url, sessionId: idle.session_id });
+    return idle;
   }
 
   async fetchQuality(signal?: AbortSignal, override?: RequestTargetOverride): Promise<QualitySnapshot> {

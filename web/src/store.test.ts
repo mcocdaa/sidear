@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
+import { CaptionScroll } from './captionScroll.ts';
 import {
   SidearClient,
   applyBrowserPairResult,
@@ -70,6 +71,86 @@ function runningSnapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnaps
 function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
+
+test('live captions follow delayed scroll events and preserve manual reading until resumed', () => {
+  const scroll = new CaptionScroll();
+  const view = { scrollTop: 0, scrollHeight: 320, clientHeight: 400 };
+  for (let i = 0; i < 200; i += 1) {
+    scroll.follow(view);
+    assert.equal(view.scrollTop, Math.max(0, view.scrollHeight - view.clientHeight));
+    view.scrollHeight += 110;
+    assert.equal(scroll.onScroll(view), false);
+  }
+  view.scrollTop -= 200;
+  const reading = view.scrollTop;
+  assert.equal(scroll.onScroll(view), true);
+  view.scrollHeight += 150;
+  scroll.follow(view);
+  assert.equal(view.scrollTop, reading);
+  view.scrollTop += 50;
+  assert.equal(scroll.onScroll(view), true);
+  view.scrollTop = view.scrollHeight - view.clientHeight - 10;
+  assert.equal(scroll.onScroll(view), false);
+  scroll.follow(view);
+  assert.equal(view.scrollTop, view.scrollHeight - view.clientHeight);
+  view.scrollTop = 0;
+  assert.equal(scroll.onScroll(view), true);
+  scroll.resume(view);
+  assert.equal(view.scrollTop, view.scrollHeight - view.clientHeight);
+});
+
+test('desktop release resets the saved call, live client and next subscription together', async (t) => {
+  const initial = { ...DEFAULT_DESKTOP_CONFIG, session_id: 'call-done', mic_device: 'USB', has_auth_token: true };
+  let saved: DesktopConfig = { ...initial };
+  const requests: string[] = [];
+  let status = 403;
+  let diskFailure = false;
+  const bridge = {
+    ...createHostBridge(),
+    isDesktopHost: true,
+    loadConfig: async () => saved,
+    saveConfig: async (cfg: DesktopConfig) => {
+      if (diskFailure) throw new Error('disk full');
+      saved = cfg;
+      return cfg;
+    },
+    serverRequest: async ({ method, path }: { method: string; path: string }) => {
+      requests.push(method + ' ' + path);
+      return { status, ok: status === 200, text: '' };
+    },
+    subscribeSessionEvents: async ({ sessionId }: { sessionId: string }) => {
+      requests.push('subscribe ' + sessionId);
+    },
+  };
+  const store = new SidearStore(initial.session_id);
+  const client = new SidearClient({ apiBase: initial.server_url, sessionId: initial.session_id }, store, bridge);
+  t.after(() => { client.stop(); store.dispose(); });
+  store.applySnapshot(runningSnapshot({ session_id: initial.session_id }));
+  await assert.rejects(client.releaseDesktopSession(), /finished desktop call/);
+  store.applySnapshot(runningSnapshot({ session_id: initial.session_id, status: 'finished' }));
+  saved = { ...initial, server_url: 'https://other.example' };
+  await assert.rejects(client.releaseDesktopSession(), /session changed/);
+  assert.equal(requests.length, 0);
+  saved = { ...initial };
+  await assert.rejects(client.releaseDesktopSession(), /403/);
+  assert.deepEqual(saved, initial);
+  status = 200;
+  diskFailure = true;
+  await assert.rejects(client.releaseDesktopSession(), /disk full/);
+  assert.equal(client.getConfig().sessionId, initial.session_id);
+  assert.equal(store.sessionStatus, 'finished');
+  status = 404;
+  diskFailure = false;
+  await client.releaseDesktopSession();
+  await flushMicrotasks();
+  assert.deepEqual(saved, { ...initial, session_id: 'default' });
+  assert.equal(client.getConfig().sessionId, 'default');
+  assert.equal(store.sessionId, 'default');
+  assert.equal(store.sessionStatus, null);
+  store.applySnapshot(runningSnapshot({ session_id: 'default', status: 'finished' }));
+  await assert.rejects(client.releaseDesktopSession(), /finished desktop call/);
+  assert.deepEqual(requests, [...Array(3).fill('DELETE /api/sessions/call-done'), 'subscribe default']);
+});
 
 test('SPEAKER_PALETTE matches Python session.py 8-color palette exactly', () => {
   assert.deepEqual([...SPEAKER_PALETTE], [

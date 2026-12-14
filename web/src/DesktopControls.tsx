@@ -224,7 +224,8 @@ export function DesktopControls({
   const isDirty = !configsEqual(draft, savedConfig);
   const canSave = !running && !busy && isDirty;
   const needsFinishRetry = !running && (pendingFinishSessionId !== null || store.sessionStatus === 'finishing');
-  const canRelease = !running && store.sessionStatus === 'finished' && !store.isViewer;
+  const canRelease = !running && store.sessionStatus === 'finished' && !store.isViewer
+    && store.sessionId !== DEFAULT_DESKTOP_CONFIG.session_id;
   const canShareInvite = serverCaps.pairing
     && !store.isViewer
     && store.transport.kind !== 'auth_required'
@@ -662,18 +663,18 @@ export function DesktopControls({
   }
 
   async function handleReleaseSession() {
-    if (busyRef.current || running || store.sessionStatus !== 'finished') return;
-    const targetSid = store.sessionId;
-    await runBusy('release', async () => {
-      await client.deleteSession(targetSid);
-      if (!mountedRef.current) return;
-      client.stop();
-      store.resetSession('default');
-      store.setTransport('connecting', 'Session released — click Start for a new session.');
-      setDiagnosticsOptIn(false);
-      setPendingFinishSessionId(null);
-      setActiveInvite(null);
-    });
+    if (busyRef.current || !canRelease) return;
+    const idle = await runBusy('release', () => client.releaseDesktopSession());
+    if (!mountedRef.current) return;
+    if (!idle) {
+      openDialog();
+      return;
+    }
+    setSavedConfig(idle);
+    setDraft((prev) => ({ ...prev, session_id: idle.session_id }));
+    setDiagnosticsOptIn(false);
+    setPendingFinishSessionId(null);
+    setActiveInvite(null);
   }
 
   const loopbackDevices = devices.filter((d) => d.kind === 'loopback');
