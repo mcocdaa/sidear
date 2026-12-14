@@ -8,11 +8,25 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
 /// Default capture sample rate (16 kHz mono PCM16LE, matching Sidear Core `AudioRingBuffer`).
 pub const CAPTURE_SAMPLE_RATE: u32 = 16_000;
 /// Safe upper bounds for PCM playback/capture (prevents integer overflow / OOM).
 pub const MAX_PCM_SAMPLE_RATE: u32 = 192_000;
 pub const MAX_PCM_CHANNELS: u16 = 2;
+/// Bounded exponential backoff bounds for capture stream reopen loops.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub const CAPTURE_REOPEN_INITIAL: Duration = Duration::from_millis(200);
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub const CAPTURE_REOPEN_MAX: Duration = Duration::from_secs(2);
 /// Post-playback tail suppression window for Linux half-duplex default-monitor loopback.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub const PLAYBACK_TAIL_GUARD: Duration = Duration::from_millis(150);
@@ -66,7 +80,54 @@ pub enum CaptureKind {
         mute_gate: Option<Arc<AtomicBool>>,
     },
     /// Microphone capture.
-    Mic { device: Option<String> },
+    Mic {
+        device: Option<String>,
+        /// Request raw un-processed capture (Windows `AUDCLNT_STREAMOPTIONS_RAW`) when Sidear AEC3 is active.
+        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+        raw_mode: bool,
+    },
+}
+
+/// Lifecycle status transitions emitted by platform audio capture threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureStatus {
+    /// Capture stream is open and actively reading.
+    Healthy { track: &'static str },
+    /// Capture stream encountered a recoverable error or device switch and is reopening.
+    Reopening { track: &'static str, reason: String },
+    /// Capture stream failed permanently or could not be opened.
+    Failed { track: &'static str, reason: String },
+}
+
+/// Best-effort non-blocking status notification helper for OS capture threads.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub fn notify_capture_status(tx: Option<&mpsc::Sender<CaptureStatus>>, status: CaptureStatus) {
+    if let Some(tx) = tx {
+        let _ = tx.try_send(status);
+    }
+}
+
+/// Sleep on an OS worker thread in <=50ms chunks so shutdown cancels promptly.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub fn sleep_thread_cancellable(delay: Duration, cancel: &CancellationToken) -> bool {
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50)),
+        );
+    }
+    !cancel.is_cancelled()
 }
 
 /// Configuration for a mono PCM16LE capture stream.
@@ -116,6 +177,7 @@ mod imp {
     pub async fn spawn_capture(
         _: CaptureConfig,
         _: mpsc::Sender<Bytes>,
+        _: Option<mpsc::Sender<CaptureStatus>>,
         _: CancellationToken,
     ) -> Result<JoinHandle<()>, String> {
         Err("audio capture is not implemented on this platform".into())
@@ -150,7 +212,10 @@ mod tests {
     #[test]
     fn chunk_bytes_format_and_half_duplex_gate() {
         let mic = CaptureConfig {
-            kind: CaptureKind::Mic { device: None },
+            kind: CaptureKind::Mic {
+                device: None,
+                raw_mode: false,
+            },
             sample_rate: CAPTURE_SAMPLE_RATE,
             chunk_ms: 20,
         };

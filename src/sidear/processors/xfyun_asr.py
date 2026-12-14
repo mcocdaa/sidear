@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import random
 import socket
@@ -20,7 +21,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 import websockets
 
@@ -36,10 +37,65 @@ DEFAULT_XFYUN_ASR_URL = "wss://office-api-ast-dx.iflyaisol.com/ast/communicate/v
 DEFAULT_XFYUN_LANG = "autodialect"
 DEFAULT_XFYUN_ROLE_TYPE = "2"
 DEFAULT_XFYUN_IDLE_TIMEOUT_SEC = 300.0
+DEFAULT_XFYUN_VAD_RMS = 220.0
 XFYUN_FRAME_MS = 40
 XFYUN_FRAME_BYTES = (SAMPLE_RATE * SAMPLE_WIDTH * XFYUN_FRAME_MS) // 1000  # 1280 bytes
 _SILENCE_FRAME = b"\x00" * XFYUN_FRAME_BYTES
 _BJ_TZ = timezone(timedelta(hours=8))
+_STOP_SENTINEL: Any = object()
+
+
+class _XfyunSendTimeoutError(TimeoutError):
+    """Raised when sending a frame to iFlytek exceeds ``send_timeout_sec``."""
+
+
+class _XfyunLivenessTimeoutError(TimeoutError):
+    """Raised when active speech receives no server message for ``liveness_timeout_sec``."""
+
+
+def _nonzero_error_code(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    return val if val not in ("", "0") else None
+
+
+def _extract_xfyun_error(msg: dict[str, Any]) -> str | None:
+    """Return an error summary if ``msg`` represents a top-level, nested, or code error."""
+    msg_type = str(msg.get("msg_type") or "").strip().lower()
+    action = str(msg.get("action") or "").strip().lower()
+    data = msg.get("data")
+    if isinstance(data, str):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(data)
+            if isinstance(parsed, dict):
+                data = parsed
+    nested_action = str(data.get("action") or "").strip().lower() if isinstance(data, dict) else ""
+    code_str = _nonzero_error_code(msg.get("code"))
+    if code_str is None and isinstance(data, dict):
+        code_str = _nonzero_error_code(data.get("code"))
+
+    if msg_type == "error" or action == "error" or nested_action == "error" or code_str is not None:
+        desc = (
+            msg.get("desc")
+            or msg.get("message")
+            or msg.get("msg")
+            or (
+                data.get("desc") or data.get("message") or data.get("msg")
+                if isinstance(data, dict)
+                else None
+            )
+        )
+        parts: list[str] = []
+        if code_str is not None:
+            parts.append(f"code={code_str}")
+        if desc:
+            parts.append(str(desc).strip())
+        if not parts:
+            parts.append(json.dumps(msg, ensure_ascii=False)[:200])
+        return " ".join(parts)
+    return None
+
 
 WsConnector = Callable[..., Any]
 
@@ -204,7 +260,7 @@ def parse_xfyun_result(
     runs: list[XfyunTextRun] = []
     buf: list[str] = []
     run_bg_ms = bg_ms
-    run_ed_ms = ed_ms
+    run_ed_ms = bg_ms
 
     for rt_item in st.get("rt") or ():
         if not isinstance(rt_item, dict):
@@ -240,10 +296,12 @@ def parse_xfyun_result(
                         )
                         buf = []
                         run_bg_ms = max(bg_ms, min(ed_ms, wb_ms)) if wb_ms > bg_ms else bg_ms
+                        run_ed_ms = run_bg_ms
                     else:
                         # Drop leading orphan punctuation (e.g. "。" / "，") before speaker switch.
                         buf = []
                         run_bg_ms = max(bg_ms, min(ed_ms, wb_ms)) if wb_ms > bg_ms else bg_ms
+                        run_ed_ms = run_bg_ms
                     active_rl = rl
                 elif rl != "0":
                     active_rl = rl
@@ -290,19 +348,47 @@ class _TrackStream:
         default_factory=lambda: asyncio.Queue(maxsize=4096)
     )
     worker_task: asyncio.Task[None] | None = None
+    retry_task: asyncio.Task[None] | None = None
     active: bool = False
+    draining: bool = False
     last_speech_mono: float = 0.0
     stream_start_t_session: float = 0.0
     stream_start_track_t: float = 0.0
+    last_t_end: float = 0.0
+    last_t_session_end: float = 0.0
     query_start_byte: int | None = None
     query_end_byte: int | None = None
     query_texts: list[str] = field(default_factory=list)
     pre_roll: bytearray = field(default_factory=bytearray)
+    consecutive_errors: int = 0
+    retry_after_mono: float = 0.0
+    pending_speech: bool = False
+    pending_eos: bool = False
+    pending_t_start: float | None = None
+    pending_t_session: float | None = None
+    pending_query_start_byte: int | None = None
+    pending_query_end_byte: int | None = None
+    alert_active: bool = False
 
     def reset_query_state(self) -> None:
         self.query_start_byte = None
         self.query_end_byte = None
         self.query_texts.clear()
+
+
+@dataclass
+class _StreamRunState:
+    """Per-connection mutable coordination between sender and receiver loops."""
+
+    session_id: str | None = None
+    last_seen: asyncio.Event = field(default_factory=asyncio.Event)
+    recv_done: asyncio.Event = field(default_factory=asyncio.Event)
+    eos_sent: bool = False
+    got_result: bool = False
+    server_error: str | None = None
+    last_server_msg_mono: float = 0.0
+    active_speech_since_mono: float | None = None
+    silence_since_mono: float | None = None
 
 
 class XfyunASRProcessor(Processor):
@@ -318,14 +404,20 @@ class XfyunASRProcessor(Processor):
     """
 
     asr_mode = "xfyun"
+    handles_health_alerts: bool = True
     subscribes = (EventType.AUDIO_CHUNK, EventType.AUDIO_EOS)
     gate = GatePolicy()
 
     open_timeout_sec: float = 25.0
+    send_timeout_sec: float = 10.0
     close_timeout_sec: float = 8.0
     eos_drain_timeout_sec: float = 8.0
+    liveness_timeout_sec: float = 30.0
+    backoff_base_sec: float = 0.5
+    backoff_max_sec: float = 15.0
     frame_interval_sec: float = XFYUN_FRAME_MS / 1000.0
     pre_roll_bytes: int = SAMPLE_RATE * SAMPLE_WIDTH // 2  # 500ms pre-roll before VAD trigger
+    max_recovery_buffer_bytes: int = SAMPLE_RATE * SAMPLE_WIDTH * 20  # 20s cap during backoff/drain
 
     def __init__(
         self,
@@ -337,7 +429,7 @@ class XfyunASRProcessor(Processor):
         lang: str | None = None,
         role_type: str | None = None,
         feature_ids: str | None = None,
-        vad_rms_threshold: float = 220.0,
+        vad_rms_threshold: float | None = None,
         idle_timeout_sec: float | None = None,
         emit_deltas: bool = True,
         ws_connect: WsConnector | None = None,
@@ -361,7 +453,22 @@ class XfyunASRProcessor(Processor):
             if feature_ids is not None
             else (os.environ.get("XFYUN_FEATURE_IDS", "").strip() or None)
         )
-        self.vad_rms_threshold = max(0.0, float(vad_rms_threshold))
+        if vad_rms_threshold is not None:
+            resolved_vad = float(vad_rms_threshold)
+        else:
+            raw_vad = os.environ.get("XFYUN_VAD_RMS", "").strip()
+            if raw_vad:
+                try:
+                    resolved_vad = float(raw_vad)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid XFYUN_VAD_RMS: {raw_vad!r}") from exc
+            else:
+                resolved_vad = DEFAULT_XFYUN_VAD_RMS
+        if not math.isfinite(resolved_vad) or resolved_vad < 0.0:
+            raise ValueError(
+                f"vad_rms_threshold must be a non-negative finite float, got {resolved_vad}"
+            )
+        self.vad_rms_threshold = resolved_vad
         if idle_timeout_sec is not None:
             resolved_idle = float(idle_timeout_sec)
         else:
@@ -413,6 +520,15 @@ class XfyunASRProcessor(Processor):
             ping_timeout=20.0,
         )
 
+    def _compute_backoff_sec(self, consecutive_errors: int) -> float:
+        base = max(0.0, float(self.backoff_base_sec))
+        cap = max(base, float(self.backoff_max_sec))
+        if base == 0.0:
+            return 0.0
+        exp_delay = min(cap, base * (2 ** max(0, consecutive_errors - 1)))
+        jitter = random.uniform(0.0, min(0.25, exp_delay * 0.2))
+        return exp_delay + jitter
+
     @staticmethod
     def _resolve_role(ctx: SessionContext, track: str, event: Event) -> TrackRole:
         raw = event.payload.get("role")
@@ -439,6 +555,154 @@ class XfyunASRProcessor(Processor):
         with contextlib.suppress(asyncio.QueueFull):
             state.pcm_queue.put_nowait(None)
 
+    @staticmethod
+    def _append_bounded(buf: bytearray, pcm: bytes, limit_bytes: int) -> int:
+        if not pcm or limit_bytes <= 0:
+            return 0
+        buf.extend(pcm)
+        overflow = len(buf) - limit_bytes
+        if overflow > 0:
+            overflow += overflow % SAMPLE_WIDTH
+            del buf[:overflow]
+            return overflow
+        return 0
+
+    def _buffer_recovery_pcm(
+        self,
+        state: _TrackStream,
+        pcm: bytes,
+        *,
+        is_speech: bool,
+        is_query: bool,
+        t_start: float,
+        t_session: float,
+        parsed_ref: AudioRef | None,
+    ) -> None:
+        if is_speech or state.pending_speech:
+            if not state.pending_speech:
+                pre_roll_sec = len(state.pre_roll) / (SAMPLE_RATE * SAMPLE_WIDTH)
+                state.pending_speech = True
+                state.pending_t_start = max(0.0, t_start - pre_roll_sec)
+                state.pending_t_session = max(0.0, t_session - pre_roll_sec)
+            trimmed = self._append_bounded(state.pre_roll, pcm, self.max_recovery_buffer_bytes)
+            if trimmed > 0:
+                trimmed_sec = trimmed / (SAMPLE_RATE * SAMPLE_WIDTH)
+                if state.pending_t_start is not None:
+                    state.pending_t_start += trimmed_sec
+                if state.pending_t_session is not None:
+                    state.pending_t_session += trimmed_sec
+            if is_query and parsed_ref is not None:
+                if state.pending_query_start_byte is None:
+                    state.pending_query_start_byte = parsed_ref.start_byte
+                state.pending_query_end_byte = parsed_ref.end_byte
+        elif not is_query and self.pre_roll_bytes > 0:
+            self._append_bounded(state.pre_roll, pcm, self.pre_roll_bytes)
+
+    def _launch_pending_stream(
+        self,
+        ctx: SessionContext,
+        state: _TrackStream,
+        *,
+        fallback_t_start: float = 0.0,
+        fallback_t_session: float | None = None,
+        extra_pcm: bytes = b"",
+        parsed_ref: AudioRef | None = None,
+        enqueue_eos: bool = False,
+    ) -> None:
+        if state.pending_speech and state.pending_t_start is not None:
+            start_t = state.pending_t_start
+            start_t_session = (
+                state.pending_t_session
+                if state.pending_t_session is not None
+                else (
+                    fallback_t_session
+                    if fallback_t_session is not None
+                    else max(0.0, time.time() - ctx._created_at)
+                )
+            )
+        else:
+            pre_roll_sec = len(state.pre_roll) / (SAMPLE_RATE * SAMPLE_WIDTH)
+            start_t = max(0.0, fallback_t_start - pre_roll_sec)
+            base_t_session = (
+                fallback_t_session
+                if fallback_t_session is not None
+                else max(0.0, time.time() - ctx._created_at)
+            )
+            start_t_session = max(0.0, base_t_session - pre_roll_sec)
+
+        pending_eos = state.pending_eos or enqueue_eos
+        state.pending_speech = False
+        state.pending_eos = False
+        state.pending_t_start = None
+        state.pending_t_session = None
+
+        if state.role == TrackRole.QUERY:
+            if state.pending_query_start_byte is not None:
+                state.query_start_byte = state.pending_query_start_byte
+                state.pending_query_start_byte = None
+            if state.pending_query_end_byte is not None:
+                state.query_end_byte = state.pending_query_end_byte
+                state.pending_query_end_byte = None
+            if parsed_ref is not None:
+                if state.query_start_byte is None:
+                    state.query_start_byte = parsed_ref.start_byte
+                state.query_end_byte = parsed_ref.end_byte
+
+        self._start_track_stream(ctx, state, t_start=start_t, t_session=start_t_session)
+        if extra_pcm:
+            self._enqueue_pcm(state, extra_pcm)
+        if pending_eos:
+            state.draining = True
+            self._enqueue_eos(state)
+
+    @staticmethod
+    def _cancel_retry_task(state: _TrackStream) -> None:
+        task = state.retry_task
+        state.retry_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _clear_pending_state(self, state: _TrackStream) -> None:
+        self._cancel_retry_task(state)
+        state.pre_roll.clear()
+        state.pending_speech = False
+        state.pending_eos = False
+        state.pending_t_start = None
+        state.pending_t_session = None
+        state.pending_query_start_byte = None
+        state.pending_query_end_byte = None
+
+    def _schedule_backoff_retry(self, ctx: SessionContext, state: _TrackStream) -> None:
+        if self._stopping:
+            return
+        if state.retry_task is not None and not state.retry_task.done():
+            return
+
+        async def _delayed_retry() -> None:
+            try:
+                while not self._stopping:
+                    delay = state.retry_after_mono - time.monotonic()
+                    if delay <= 0.0:
+                        break
+                    await asyncio.sleep(delay)
+                if self._stopping:
+                    return
+                is_running = (
+                    state.active and state.worker_task is not None and not state.worker_task.done()
+                )
+                if not is_running and state.pending_speech and state.pre_roll:
+                    self._launch_pending_stream(ctx, state)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if state.retry_task is asyncio.current_task():
+                    state.retry_task = None
+
+        state.retry_task = asyncio.create_task(
+            _delayed_retry(),
+            name=f"sidear-xfyun-retry-{state.track}",
+        )
+
     def _start_track_stream(
         self,
         ctx: SessionContext,
@@ -447,8 +711,10 @@ class XfyunASRProcessor(Processor):
         t_start: float,
         t_session: float,
     ) -> None:
+        self._cancel_retry_task(state)
         state.stream_idx += 1
         state.active = True
+        state.draining = False
         state.current_rl = "1"
         state.last_speech_mono = time.monotonic()
         state.stream_start_track_t = t_start
@@ -474,9 +740,24 @@ class XfyunASRProcessor(Processor):
         state = self._tracks.get(track)
 
         if event.type == EventType.AUDIO_EOS:
-            if state is not None and state.active:
+            if state is not None:
                 state.role = role
-                self._enqueue_eos(state)
+                is_running = (
+                    state.active and state.worker_task is not None and not state.worker_task.done()
+                )
+                if is_running:
+                    if state.draining:
+                        if state.pending_speech:
+                            state.pending_eos = True
+                    else:
+                        state.draining = True
+                        self._enqueue_eos(state)
+                elif state.pending_speech and state.pre_roll:
+                    if time.monotonic() >= state.retry_after_mono:
+                        self._launch_pending_stream(ctx, state, enqueue_eos=True)
+                    else:
+                        state.pending_eos = True
+                        self._schedule_backoff_retry(ctx, state)
             return
 
         audio_ref = event.payload.get("audio_ref")
@@ -504,15 +785,14 @@ class XfyunASRProcessor(Processor):
         parsed_ref: AudioRef | None = None
         with contextlib.suppress(ValueError):
             parsed_ref = AudioRef.parse(audio_ref)
-        if is_query and parsed_ref is not None:
-            if state.query_start_byte is None:
-                state.query_start_byte = parsed_ref.start_byte
-            state.query_end_byte = parsed_ref.end_byte
 
         rms = pcm16_rms(pcm)
         is_speech = is_query or self.vad_rms_threshold <= 0.0 or rms >= self.vad_rms_threshold
         now_mono = time.monotonic()
+        chunk_dur = len(pcm) / (SAMPLE_RATE * SAMPLE_WIDTH)
         t_start = float(event.payload.get("t_start", 0.0))
+        raw_t_end = event.payload.get("t_end")
+        t_end = float(raw_t_end) if raw_t_end is not None else (t_start + chunk_dur)
         chunk_t_session = event.payload.get("t_session")
         resolved_t_session = (
             float(chunk_t_session)
@@ -520,34 +800,117 @@ class XfyunASRProcessor(Processor):
             else max(0.0, event.ts - ctx._created_at)
         )
 
-        if not state.active or state.worker_task is None or state.worker_task.done():
-            if not is_speech:
-                if not is_query and self.pre_roll_bytes > 0:
-                    state.pre_roll.extend(pcm)
-                    overflow = len(state.pre_roll) - self.pre_roll_bytes
-                    if overflow > 0:
-                        overflow += overflow % SAMPLE_WIDTH
-                        del state.pre_roll[:overflow]
+        is_running = state.active and state.worker_task is not None and not state.worker_task.done()
+        if is_running and not state.draining:
+            if is_query and parsed_ref is not None:
+                if state.query_start_byte is None:
+                    state.query_start_byte = parsed_ref.start_byte
+                state.query_end_byte = parsed_ref.end_byte
+            if is_speech:
+                state.last_speech_mono = now_mono
+            elif now_mono - state.last_speech_mono >= self.idle_timeout_sec:
+                # Let the sender drain queued audio and close even if the device keeps
+                # delivering silent packets faster than the socket consumes them.
                 return
-            pre_roll_sec = len(state.pre_roll) / (SAMPLE_RATE * SAMPLE_WIDTH)
-            self._start_track_stream(
-                ctx,
-                state,
-                t_start=max(0.0, t_start - pre_roll_sec),
-                t_session=max(0.0, resolved_t_session - pre_roll_sec),
-            )
+            state.last_t_end = max(state.last_t_end, t_end)
+            state.last_t_session_end = max(state.last_t_session_end, resolved_t_session + chunk_dur)
             self._enqueue_pcm(state, pcm)
             return
 
-        if is_speech:
-            state.last_speech_mono = now_mono
-        elif now_mono - state.last_speech_mono >= self.idle_timeout_sec:
-            # Let the sender drain queued audio and close even if the device keeps
-            # delivering silent packets faster than the socket consumes them.
-            return
-        self._enqueue_pcm(state, pcm)
+        state.last_t_end = max(state.last_t_end, t_end)
+        state.last_t_session_end = max(state.last_t_session_end, resolved_t_session + chunk_dur)
 
-    async def _iter_frames(self, state: _TrackStream) -> AsyncIterator[bytes]:
+        if is_running and state.draining:
+            if state.pending_eos:
+                self._clear_pending_state(state)
+            self._buffer_recovery_pcm(
+                state,
+                pcm,
+                is_speech=is_speech,
+                is_query=is_query,
+                t_start=t_start,
+                t_session=resolved_t_session,
+                parsed_ref=parsed_ref,
+            )
+            return
+
+        if now_mono < state.retry_after_mono:
+            if state.pending_eos:
+                self._clear_pending_state(state)
+            self._buffer_recovery_pcm(
+                state,
+                pcm,
+                is_speech=is_speech,
+                is_query=is_query,
+                t_start=t_start,
+                t_session=resolved_t_session,
+                parsed_ref=parsed_ref,
+            )
+            return
+
+        if state.pending_eos:
+            # A brand-new chunk arrived after a prior buffered utterance already ended with EOS;
+            # start fresh instead of mixing utterances or truncating the new stream.
+            self._clear_pending_state(state)
+
+        if not is_speech and not state.pending_speech:
+            if not is_query and self.pre_roll_bytes > 0:
+                self._append_bounded(state.pre_roll, pcm, self.pre_roll_bytes)
+            return
+
+        self._launch_pending_stream(
+            ctx,
+            state,
+            fallback_t_start=t_start,
+            fallback_t_session=resolved_t_session,
+            extra_pcm=pcm,
+            parsed_ref=parsed_ref,
+        )
+
+    @staticmethod
+    async def _queue_get_or_stop(
+        queue: asyncio.Queue[bytes | None],
+        stop_event: asyncio.Event,
+        *,
+        deadline: float | None = None,
+    ) -> bytes | None | object:
+        if stop_event.is_set():
+            return _STOP_SENTINEL
+        timeout: float | None = None
+        if deadline is not None:
+            timeout = deadline - asyncio.get_running_loop().time()
+            if timeout <= 0.0:
+                raise TimeoutError
+        get_task = asyncio.create_task(queue.get())
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {get_task, stop_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if stop_task in done and not stop_task.cancelled():
+                return _STOP_SENTINEL
+            if get_task in done and not get_task.cancelled():
+                return get_task.result()
+            raise TimeoutError
+        except BaseException:
+            for task in (get_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(get_task, stop_task, return_exceptions=True)
+            raise
+
+    async def _iter_frames(
+        self,
+        state: _TrackStream,
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[bytes]:
         """Send one frame per monotonic deadline, including ambient silence during gaps."""
         buf = bytearray()
         is_query = state.role == TrackRole.QUERY
@@ -556,19 +919,37 @@ class XfyunASRProcessor(Processor):
         deadline = loop.time() + interval
         eos = False
         while not eos and not self._stopping:
+            if stop_event is not None and stop_event.is_set():
+                return
             while len(buf) < XFYUN_FRAME_BYTES:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 try:
                     item = state.pcm_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     if is_query:
-                        item = await state.pcm_queue.get()
+                        if stop_event is None:
+                            item = await state.pcm_queue.get()
+                        else:
+                            got = await self._queue_get_or_stop(state.pcm_queue, stop_event)
+                            if got is _STOP_SENTINEL:
+                                return
+                            item = cast(bytes | None, got)
                     elif time.monotonic() - state.last_speech_mono >= self.idle_timeout_sec:
                         eos = True
                         break
                     else:
                         try:
-                            async with asyncio.timeout_at(deadline):
-                                item = await state.pcm_queue.get()
+                            if stop_event is None:
+                                async with asyncio.timeout_at(deadline):
+                                    item = await state.pcm_queue.get()
+                            else:
+                                got = await self._queue_get_or_stop(
+                                    state.pcm_queue, stop_event, deadline=deadline
+                                )
+                                if got is _STOP_SENTINEL:
+                                    return
+                                item = cast(bytes | None, got)
                         except TimeoutError:
                             break
                 if item is None:
@@ -578,8 +959,16 @@ class XfyunASRProcessor(Processor):
 
             if eos and not buf:
                 return
+            if stop_event is not None and stop_event.is_set():
+                return
             if (delay := deadline - loop.time()) > 0:
-                await asyncio.sleep(delay)
+                if stop_event is None:
+                    await asyncio.sleep(delay)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                    if stop_event.is_set():
+                        return
             # Absorb normal write/scheduler overhead without replaying missed ticks
             # in a burst after a long stall or a paused private query.
             now = loop.time()
@@ -593,20 +982,147 @@ class XfyunASRProcessor(Processor):
             else:
                 yield _SILENCE_FRAME
 
+    async def _emit_error_alert(
+        self, ctx: SessionContext, state: _TrackStream, detail: str
+    ) -> None:
+        state.alert_active = True
+        with contextlib.suppress(RuntimeError):
+            await ctx.emit_card(
+                card_id=f"alert-xfyun-{state.track}",
+                plugin=self.id,
+                kind="error",
+                title=f"Xfyun ASR error ({state.track})",
+                body=detail,
+                source=self.id,
+            )
+
+    async def _clear_error_alert(self, ctx: SessionContext, state: _TrackStream) -> None:
+        if not state.alert_active:
+            return
+        state.alert_active = False
+        with contextlib.suppress(RuntimeError):
+            await ctx.emit_card(
+                card_id=f"alert-xfyun-{state.track}",
+                plugin=self.id,
+                kind="error",
+                title=f"Xfyun ASR recovered ({state.track})",
+                body="",
+                ttl_sec=0,
+                source=self.id,
+            )
+
+    async def _emit_diarization_reset_warning(
+        self, ctx: SessionContext, state: _TrackStream, stream_id: int
+    ) -> None:
+        with contextlib.suppress(RuntimeError):
+            await ctx.emit_card(
+                card_id=f"alert-xfyun-reset-{state.track}",
+                plugin=self.id,
+                kind="warning",
+                title=f"Xfyun speaker IDs restarted ({state.track})",
+                body=(
+                    f"iFlytek stream #{stream_id} reconnected on track {state.track}; "
+                    "cloud speaker IDs (spk_1, spk_2, ...) restarted from 1."
+                ),
+                ttl_sec=15.0,
+                source=self.id,
+            )
+
+    async def _record_stream_failure(
+        self,
+        ctx: SessionContext,
+        state: _TrackStream,
+        detail: str,
+        *,
+        immediate_alert: bool = False,
+        is_warning: bool = False,
+    ) -> None:
+        self.error_count += 1
+        state.consecutive_errors += 1
+        delay = self._compute_backoff_sec(state.consecutive_errors)
+        state.retry_after_mono = time.monotonic() + delay
+        if is_warning:
+            logger.warning(
+                "XfyunASRProcessor(%s) stream warning (consecutive=%d, retry_in=%.2fs): %s",
+                state.track,
+                state.consecutive_errors,
+                delay,
+                detail,
+            )
+        else:
+            logger.error(
+                "XfyunASRProcessor(%s) stream error (consecutive=%d, retry_in=%.2fs): %s",
+                state.track,
+                state.consecutive_errors,
+                delay,
+                detail,
+            )
+        if immediate_alert or state.consecutive_errors >= 2:
+            await self._emit_error_alert(ctx, state, detail)
+
+    def _salvage_unsent_pcm(self, state: _TrackStream) -> None:
+        unsent = bytearray()
+        while True:
+            try:
+                item = state.pcm_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(item, bytes) and item:
+                unsent.extend(item)
+        if not unsent:
+            return
+        has_speech = (
+            self.vad_rms_threshold <= 0.0 or pcm16_rms(bytes(unsent)) >= self.vad_rms_threshold
+        )
+        had_pending_speech = state.pending_speech
+        unsent_len = len(unsent)
+        if state.pre_roll:
+            unsent.extend(state.pre_roll)
+            state.pre_roll.clear()
+        limit = (
+            self.max_recovery_buffer_bytes
+            if (has_speech or had_pending_speech)
+            else self.pre_roll_bytes
+        )
+        trimmed = self._append_bounded(state.pre_roll, bytes(unsent), limit)
+        bps = SAMPLE_RATE * SAMPLE_WIDTH
+        if has_speech and not had_pending_speech:
+            salvaged_dur = len(state.pre_roll) / bps
+            state.pending_speech = True
+            state.pending_t_start = max(0.0, state.last_t_end - salvaged_dur)
+            state.pending_t_session = max(0.0, state.last_t_session_end - salvaged_dur)
+        elif had_pending_speech:
+            # Older unsent PCM was prepended ahead of existing recovery audio; shift anchor
+            # only by the net bytes kept/trimmed rather than resetting to stream_start_*.
+            kept_unsent = max(0, unsent_len - trimmed)
+            dropped_pending = max(0, trimmed - unsent_len)
+            delta_sec = (dropped_pending - kept_unsent) / bps
+            if state.pending_t_start is not None:
+                state.pending_t_start = max(0.0, state.pending_t_start + delta_sec)
+            else:
+                state.pending_t_start = max(0.0, state.last_t_end - len(state.pre_roll) / bps)
+            if state.pending_t_session is not None:
+                state.pending_t_session = max(0.0, state.pending_t_session + delta_sec)
+            else:
+                state.pending_t_session = max(
+                    0.0, state.last_t_session_end - len(state.pre_roll) / bps
+                )
+
     async def _run_stream(self, ctx: SessionContext, state: _TrackStream, stream_id: int) -> None:
         try:
             app_id, api_key, api_secret = self._credentials()
-        except RuntimeError:
-            self.error_count += 1
-            logger.exception("XfyunASRProcessor missing credentials")
+        except RuntimeError as exc:
+            await self._record_stream_failure(ctx, state, str(exc), immediate_alert=True)
+            state.draining = False
             state.active = False
             return
 
-        session_id_box: list[str] = []
-        last_seen = asyncio.Event()
+        run = _StreamRunState(last_server_msg_mono=time.monotonic())
+        stream_failed = False
 
         try:
             async with contextlib.AsyncExitStack() as stack:
+                ws: Any = None
                 for attempt in range(2):
                     url = build_xfyun_ws_url(
                         app_id,
@@ -629,25 +1145,120 @@ class XfyunASRProcessor(Processor):
                         logger.warning(
                             "Retrying XfyunASRProcessor(%s) opening handshake", state.track
                         )
+
+                if (
+                    stream_id > 1
+                    and state.role == TrackRole.AMBIENT
+                    and self.role_type
+                    and self.role_type != "0"
+                ):
+                    await self._emit_diarization_reset_warning(ctx, state, stream_id)
+
+                run.last_server_msg_mono = time.monotonic()
                 recv_task = asyncio.create_task(
-                    self._recv_loop(ctx, state, stream_id, ws, session_id_box, last_seen),
+                    self._recv_loop(ctx, state, stream_id, ws, run),
                     name=f"sidear-xfyun-recv-{state.track}-{stream_id}",
                 )
                 try:
-                    async for frame in self._iter_frames(state):
+                    silence_reset_sec = (
+                        min(3.0, self.liveness_timeout_sec / 2.0)
+                        if self.liveness_timeout_sec > 0.0
+                        else 0.0
+                    )
+                    async for frame in self._iter_frames(state, stop_event=run.recv_done):
                         if recv_task.done():
                             break
-                        await ws.send(frame)
-                    if not recv_task.done():
+                        is_speech_frame = frame is not _SILENCE_FRAME and (
+                            state.role == TrackRole.QUERY
+                            or (
+                                pcm16_rms(frame) >= self.vad_rms_threshold
+                                if self.vad_rms_threshold > 0.0
+                                else pcm16_rms(frame) > 0.0
+                            )
+                        )
+                        now_mono = time.monotonic()
+                        if is_speech_frame:
+                            run.silence_since_mono = None
+                            if run.active_speech_since_mono is None:
+                                run.active_speech_since_mono = now_mono
+                            elif (
+                                self.liveness_timeout_sec > 0.0
+                                and (now_mono - run.active_speech_since_mono)
+                                >= self.liveness_timeout_sec
+                                and (now_mono - run.last_server_msg_mono)
+                                >= self.liveness_timeout_sec
+                            ):
+                                elapsed = now_mono - run.active_speech_since_mono
+                                raise _XfyunLivenessTimeoutError(
+                                    f"No server ASR response for {elapsed:.1f}s "
+                                    f"while streaming speech on track {state.track}"
+                                )
+                        elif run.active_speech_since_mono is not None:
+                            if run.silence_since_mono is None:
+                                run.silence_since_mono = now_mono
+                            elif (now_mono - run.silence_since_mono) >= silence_reset_sec:
+                                run.active_speech_since_mono = None
+                                run.silence_since_mono = None
+                        try:
+                            await asyncio.wait_for(ws.send(frame), timeout=self.send_timeout_sec)
+                        except TimeoutError as exc:
+                            raise _XfyunSendTimeoutError(
+                                f"Timed out sending audio frame after {self.send_timeout_sec:.1f}s"
+                            ) from exc
+
+                    state.draining = True
+                    if not recv_task.done() and not run.recv_done.is_set():
                         end_frame: dict[str, Any] = {"end": True}
-                        if session_id_box:
-                            end_frame["sessionId"] = session_id_box[0]
-                        with contextlib.suppress(Exception):
-                            await ws.send(json.dumps(end_frame))
+                        if run.session_id:
+                            end_frame["sessionId"] = run.session_id
+                        run.eos_sent = True
+                        try:
+                            await asyncio.wait_for(
+                                ws.send(json.dumps(end_frame)),
+                                timeout=self.send_timeout_sec,
+                            )
+                        except TimeoutError as exc:
+                            raise _XfyunSendTimeoutError(
+                                f"Timed out sending end frame after {self.send_timeout_sec:.1f}s"
+                            ) from exc
+                        except Exception:
+                            pass
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(
                                 asyncio.shield(recv_task), timeout=self.eos_drain_timeout_sec
                             )
+                    elif run.recv_done.is_set() and not recv_task.done():
+                        with contextlib.suppress(TimeoutError, Exception):
+                            await asyncio.wait_for(asyncio.shield(recv_task), timeout=1.0)
+
+                    if run.server_error is not None:
+                        stream_failed = True
+                        await self._record_stream_failure(
+                            ctx,
+                            state,
+                            f"Server error: {run.server_error}",
+                            immediate_alert=True,
+                        )
+                    elif recv_task.done() and not recv_task.cancelled():
+                        recv_exc = recv_task.exception()
+                        if recv_exc is not None:
+                            stream_failed = True
+                            detail = (
+                                self._describe_connect_error(recv_exc)
+                                if isinstance(recv_exc, Exception)
+                                else str(recv_exc)
+                            )
+                            await self._record_stream_failure(ctx, state, detail)
+                        elif not run.eos_sent and not run.last_seen.is_set() and not self._stopping:
+                            stream_failed = True
+                            await self._record_stream_failure(
+                                ctx,
+                                state,
+                                "WebSocket closed unexpectedly before EOS",
+                            )
+                    if not stream_failed:
+                        state.consecutive_errors = 0
+                        state.retry_after_mono = 0.0
                 finally:
                     if not recv_task.done():
                         recv_task.cancel()
@@ -655,15 +1266,42 @@ class XfyunASRProcessor(Processor):
                             await recv_task
         except asyncio.CancelledError:
             raise
+        except _XfyunLivenessTimeoutError as exc:
+            stream_failed = True
+            await self._record_stream_failure(
+                ctx,
+                state,
+                str(exc),
+                immediate_alert=True,
+                is_warning=True,
+            )
+        except _XfyunSendTimeoutError as exc:
+            stream_failed = True
+            await self._record_stream_failure(ctx, state, str(exc), immediate_alert=True)
         except Exception as exc:
-            self.error_count += 1
+            stream_failed = True
             detail = self._describe_connect_error(exc)
-            logger.error("XfyunASRProcessor(%s) stream error: %s", state.track, detail)
-            await asyncio.sleep(0.2 + random.uniform(0.0, 0.1))
+            immediate = not isinstance(exc, (TimeoutError, OSError))
+            await self._record_stream_failure(ctx, state, detail, immediate_alert=immediate)
         finally:
             if state.role == TrackRole.QUERY:
                 await self._flush_query_input(ctx, state)
+            elif stream_failed and not self._stopping:
+                self._salvage_unsent_pcm(state)
+            state.draining = False
             state.active = False
+            if (
+                not self._stopping
+                and not stream_failed
+                and state.pending_speech
+                and state.pre_roll
+                and time.monotonic() >= state.retry_after_mono
+            ):
+                self._launch_pending_stream(ctx, state)
+            elif (
+                not self._stopping and state.pending_speech and state.pre_roll and state.pending_eos
+            ):
+                self._schedule_backoff_retry(ctx, state)
 
     async def _recv_loop(
         self,
@@ -671,81 +1309,91 @@ class XfyunASRProcessor(Processor):
         state: _TrackStream,
         stream_id: int,
         ws: Any,
-        session_id_box: list[str],
-        last_seen: asyncio.Event,
+        run: _StreamRunState,
     ) -> None:
-        async for raw in ws:
-            if isinstance(raw, bytes):
-                continue
-            try:
-                msg = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(msg, dict):
-                continue
+        try:
+            async for raw in ws:
+                run.last_server_msg_mono = time.monotonic()
+                if isinstance(raw, bytes):
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
 
-            data = msg.get("data")
-            if isinstance(data, dict):
-                sid = data.get("sessionId") or msg.get("sessionId")
-                if sid and not session_id_box:
-                    session_id_box.append(str(sid))
+                data = msg.get("data")
+                if isinstance(data, dict):
+                    sid = data.get("sessionId") or msg.get("sessionId")
+                    if sid and not run.session_id:
+                        run.session_id = str(sid)
 
-            msg_type = str(msg.get("msg_type") or msg.get("action") or "").strip().lower()
-            if msg_type == "error":
-                self.error_count += 1
-                logger.error("XfyunASRProcessor(%s) server error: %s", state.track, msg)
-                break
-
-            parsed = parse_xfyun_result(msg, current_rl=state.current_rl)
-            if parsed is None:
-                continue
-
-            if parsed.is_final:
-                state.current_rl = parsed.next_rl
-            if state.role == TrackRole.QUERY:
-                if parsed.is_final:
-                    for run in parsed.runs:
-                        state.query_texts.append(run.text)
-                if parsed.is_last:
-                    last_seen.set()
+                err_detail = _extract_xfyun_error(msg)
+                if err_detail is not None:
+                    run.server_error = err_detail
                     break
-                continue
 
-            if not parsed.is_final:
-                if self.emit_deltas and parsed.runs:
-                    first = parsed.runs[0]
-                    combined = "".join(r.text for r in parsed.runs)
-                    seg_id = f"{state.track}_xf_{stream_id}_{state.utt_idx}"
-                    await ctx.emit_transcript(
-                        seg_id=seg_id,
-                        track=state.track,
-                        speaker_id=f"spk_{first.rl}",
-                        text=combined,
-                        t_start=state.stream_start_track_t + parsed.bg_ms / 1000.0,
-                        t_end=state.stream_start_track_t + parsed.ed_ms / 1000.0,
-                        t_session=state.stream_start_t_session + parsed.bg_ms / 1000.0,
-                        final=False,
-                        source=self.id,
-                    )
-            else:
-                for run in parsed.runs:
-                    seg_id = f"{state.track}_xf_{stream_id}_{state.utt_idx}"
-                    state.utt_idx += 1
-                    await ctx.emit_transcript(
-                        seg_id=seg_id,
-                        track=state.track,
-                        speaker_id=f"spk_{run.rl}",
-                        text=run.text,
-                        t_start=state.stream_start_track_t + run.bg_ms / 1000.0,
-                        t_end=state.stream_start_track_t + run.ed_ms / 1000.0,
-                        t_session=state.stream_start_t_session + run.bg_ms / 1000.0,
-                        final=True,
-                        source=self.id,
-                    )
+                parsed = parse_xfyun_result(msg, current_rl=state.current_rl)
+                if parsed is None:
+                    continue
 
-            if parsed.is_last:
-                last_seen.set()
-                break
+                run.got_result = True
+                run.active_speech_since_mono = None
+                run.silence_since_mono = None
+                state.consecutive_errors = 0
+                state.retry_after_mono = 0.0
+                if parsed.runs and state.alert_active:
+                    await self._clear_error_alert(ctx, state)
+
+                if parsed.is_final:
+                    state.current_rl = parsed.next_rl
+                if state.role == TrackRole.QUERY:
+                    if parsed.is_final:
+                        for text_run in parsed.runs:
+                            state.query_texts.append(text_run.text)
+                    if parsed.is_last:
+                        run.last_seen.set()
+                        break
+                    continue
+
+                if not parsed.is_final:
+                    if self.emit_deltas and parsed.runs:
+                        first = parsed.runs[0]
+                        combined = "".join(r.text for r in parsed.runs)
+                        seg_id = f"{state.track}_xf_{stream_id}_{state.utt_idx}"
+                        await ctx.emit_transcript(
+                            seg_id=seg_id,
+                            track=state.track,
+                            speaker_id=f"spk_{first.rl}",
+                            text=combined,
+                            t_start=state.stream_start_track_t + parsed.bg_ms / 1000.0,
+                            t_end=state.stream_start_track_t + parsed.ed_ms / 1000.0,
+                            t_session=state.stream_start_t_session + parsed.bg_ms / 1000.0,
+                            final=False,
+                            source=self.id,
+                        )
+                else:
+                    for text_run in parsed.runs:
+                        seg_id = f"{state.track}_xf_{stream_id}_{state.utt_idx}"
+                        state.utt_idx += 1
+                        await ctx.emit_transcript(
+                            seg_id=seg_id,
+                            track=state.track,
+                            speaker_id=f"spk_{text_run.rl}",
+                            text=text_run.text,
+                            t_start=state.stream_start_track_t + text_run.bg_ms / 1000.0,
+                            t_end=state.stream_start_track_t + text_run.ed_ms / 1000.0,
+                            t_session=state.stream_start_t_session + text_run.bg_ms / 1000.0,
+                            final=True,
+                            source=self.id,
+                        )
+
+                if parsed.is_last:
+                    run.last_seen.set()
+                    break
+        finally:
+            run.recv_done.set()
 
     async def _flush_query_input(self, ctx: SessionContext, state: _TrackStream) -> None:
         text = "".join(state.query_texts).strip()
@@ -778,29 +1426,35 @@ class XfyunASRProcessor(Processor):
         return f"{type(exc).__name__}: {exc}"
 
     async def wait_idle(self) -> None:
-        """Await all active per-track streaming tasks."""
-        tasks = [
-            st.worker_task
-            for st in self._tracks.values()
-            if st.worker_task is not None and not st.worker_task.done()
-        ]
-        if tasks:
+        """Await all active per-track streaming tasks (including chained restarts)."""
+        while True:
+            tasks = [
+                st.worker_task
+                for st in self._tracks.values()
+                if st.worker_task is not None and not st.worker_task.done()
+            ]
+            if not tasks:
+                return
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def flush(self, ctx: SessionContext) -> None:
         """Signal EOS on all active tracks and wait for final transcription results."""
         for state in list(self._tracks.values()):
-            if state.active:
+            if state.pending_speech:
+                state.pending_eos = True
+            if state.active and not state.draining:
+                state.draining = True
                 self._enqueue_eos(state)
         await self.wait_idle()
 
     async def stop(self, ctx: SessionContext) -> None:
         self._stopping = True
-        tasks = [
-            st.worker_task
-            for st in self._tracks.values()
-            if st.worker_task is not None and not st.worker_task.done()
-        ]
+        tasks: list[asyncio.Task[None]] = []
+        for st in self._tracks.values():
+            if st.retry_task is not None and not st.retry_task.done():
+                tasks.append(st.retry_task)
+            if st.worker_task is not None and not st.worker_task.done():
+                tasks.append(st.worker_task)
         for task in tasks:
             task.cancel()
         if tasks:

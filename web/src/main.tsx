@@ -7,6 +7,7 @@ import { CompanionRail } from './CompanionRail.tsx';
 import { HelpDialog } from './HelpDialog.tsx';
 import faviconUrl from './favicon.svg';
 import {
+  IconAlert,
   IconArrowDown,
   IconDownload,
   IconFocus,
@@ -17,16 +18,23 @@ import {
   IconPlus,
   IconStop,
   IconSun,
+  IconUserSwitch,
   IconVolumeOff,
   IconVolumeOn,
 } from './icons.tsx';
 import { SpeakerDialog } from './SpeakerDialog.tsx';
-import { SidearStore, isItemExpired } from './store.ts';
+import { SidearStore, isFaultAlertCard, isItemExpired } from './store.ts';
 
 const FONT_STEPS = [0.85, 1, 1.15, 1.35, 1.6, 1.9] as const;
 const AUDIO_STORAGE_KEY = 'sidear:web-audio';
 
 type AudioNotice = { kind: 'warn' | 'error'; text: string };
+type SpeakerEditTarget = {
+  speakerId: string;
+  segId?: string;
+  segText?: string;
+  initialFocus?: 'segment' | 'speaker';
+};
 
 function readWebAudioPref(): boolean {
   try { return localStorage.getItem(AUDIO_STORAGE_KEY) === 'on'; } catch { return false; }
@@ -63,7 +71,7 @@ export function App() {
   const [railOpen, setRailOpen] = useState(defaultRailOpen);
   const [fontIdx, setFontIdx] = useState(1);
   const [isDark, setIsDark] = useState(detectDarkTheme);
-  const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
+  const [editingSpeaker, setEditingSpeaker] = useState<SpeakerEditTarget | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [pausedScroll, setPausedScroll] = useState(false);
   const [webAudio, setWebAudio] = useState(readWebAudioPref);
@@ -223,6 +231,7 @@ export function App() {
   }, [editingSpeaker, focusMode, helpOpen]);
 
   const segments = store.segments;
+  const faultAlerts = store.cards.filter(isFaultAlertCard);
   const lastFinal = segments.findLast((s) => s.is_final && s.text.trim());
   const liveAnnouncement = lastFinal ? `${store.getResolvedSpeaker(lastFinal.speaker_id).name}: ${lastFinal.text}` : '';
   const showRail = railOpen && !focusMode;
@@ -343,6 +352,34 @@ export function App() {
           <button type="button" class="chip-btn" onClick={() => client.start()}>Reconnect</button>
         </div>
       )}
+      {faultAlerts.map((card) => {
+        const isFaultErr = card.kind === 'error';
+        const summary = card.body.trim().replace(/\s+/g, ' ');
+        return (
+          <div
+            key={card.card_id}
+            class={`banner ${isFaultErr ? 'banner-error' : 'banner-warn'} banner-fault`}
+            role={isFaultErr ? 'alert' : 'status'}
+          >
+            <span class="banner-text">
+              <IconAlert class="inline-icon" />
+              <strong>{card.title}</strong>
+              {summary && <span class="banner-detail">{summary}</span>}
+              <span class="banner-source">{card.plugin}</span>
+            </span>
+            <span class="banner-actions">
+              <button
+                type="button"
+                class="chip-btn"
+                aria-label={`Dismiss ${card.title}`}
+                onClick={() => store.dismissCard(card.card_id)}
+              >
+                Dismiss
+              </button>
+            </span>
+          </div>
+        );
+      })}
       {audioNotice && webAudio && (
         <div class={`banner${audioNotice.kind === 'error' ? ' banner-error' : ''}`} role={audioNotice.kind === 'error' ? 'alert' : 'status'}>
           <span>{audioNotice.text}</span>
@@ -379,7 +416,11 @@ export function App() {
                     <article key={seg.seg_id} class={`turn${grouped ? ' turn-cont' : ''}`} style={{ '--spk': spk.color } as Record<string, string>}>
                       {!grouped && (
                         <header class="turn-head">
-                          <button type="button" class="speaker-pill" onClick={() => setEditingSpeaker(spk.speaker_id)}>
+                          <button
+                            type="button"
+                            class="speaker-pill"
+                            onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'speaker' })}
+                          >
                             <span class="spk-dot" aria-hidden="true" />
                             <span>{spk.name}</span>
                             {spk.role && <span class="spk-role">{spk.role}</span>}
@@ -388,10 +429,21 @@ export function App() {
                           <time class="turn-time tabular">{fmtTime(seg.t_session ?? seg.t_start)}</time>
                         </header>
                       )}
-                      <p class={seg.is_final ? 'seg-final' : 'seg-delta'}>
-                        {seg.text}
-                        {!seg.is_final && <span class="live-caret" aria-hidden="true" />}
-                      </p>
+                      <div class="seg-row">
+                        <p class={seg.is_final ? 'seg-final' : 'seg-delta'}>
+                          {seg.text}
+                          {!seg.is_final && <span class="live-caret" aria-hidden="true" />}
+                        </p>
+                        <button
+                          type="button"
+                          class="seg-action"
+                          aria-label={`Reassign speaker for sentence by ${spk.name}`}
+                          title="Reassign speaker for this sentence"
+                          onClick={() => setEditingSpeaker({ speakerId: spk.speaker_id, segId: seg.seg_id, segText: seg.text, initialFocus: 'segment' })}
+                        >
+                          <IconUserSwitch class="inline-icon" />
+                        </button>
+                      </div>
                     </article>
                   );
                 })}
@@ -418,7 +470,16 @@ export function App() {
 
       {helpOpen && <HelpDialog client={client} connected={healthy} onClose={() => setHelpOpen(false)} />}
       {editingSpeaker && (
-        <SpeakerDialog key={editingSpeaker} speakerId={editingSpeaker} store={store} client={client} onClose={() => setEditingSpeaker(null)} />
+        <SpeakerDialog
+          key={`${editingSpeaker.speakerId}:${editingSpeaker.segId ?? ''}:${editingSpeaker.initialFocus ?? ''}`}
+          speakerId={editingSpeaker.speakerId}
+          segId={editingSpeaker.segId}
+          segText={editingSpeaker.segText}
+          initialFocus={editingSpeaker.initialFocus}
+          store={store}
+          client={client}
+          onClose={() => setEditingSpeaker(null)}
+        />
       )}
     </div>
   );

@@ -1,6 +1,14 @@
 declare module 'node:test' {
+  export interface MockTimers {
+    enable(options?: { apis?: readonly ('setTimeout' | 'setInterval' | 'setImmediate' | 'Date')[]; now?: number | Date }): void;
+    tick(milliseconds?: number): void;
+    reset(): void;
+  }
   export interface TestContext {
     after(fn: () => void | Promise<void>): void;
+    mock: {
+      timers: MockTimers;
+    };
   }
   export function describe(name: string, fn: () => void | Promise<void>): void;
   export function test(name: string, fn: (t: TestContext) => void | Promise<void>): void;

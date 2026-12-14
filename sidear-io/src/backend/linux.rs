@@ -7,8 +7,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
-use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -18,8 +18,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    should_suppress_capture, validate_pcm_format, CaptureConfig, CaptureKind, PttEvent,
-    PLAYBACK_TAIL_GUARD,
+    notify_capture_status, should_suppress_capture, sleep_thread_cancellable, validate_pcm_format,
+    CaptureConfig, CaptureKind, CaptureStatus, PttEvent, CAPTURE_REOPEN_INITIAL,
+    CAPTURE_REOPEN_MAX, PLAYBACK_TAIL_GUARD,
 };
 
 const PA_SAMPLE_S16LE: c_int = 3;
@@ -351,7 +352,7 @@ fn open_capture_stream(
                 errs.join("; ")
             ))
         }
-        CaptureKind::Mic { device } => {
+        CaptureKind::Mic { device, .. } => {
             let explicit = device.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let s = PulseStream::open(PA_STREAM_RECORD, explicit, c"microphone", spec, attr)
                 .map_err(|err| {
@@ -369,10 +370,152 @@ fn open_capture_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_capture_reopen_loop<S, OpenFn, ReadFn>(
+    initial_stream: S,
+    mut opened_label: String,
+    track: &'static str,
+    chunk_bytes: usize,
+    mute_gate: Option<Arc<AtomicBool>>,
+    tx: &mpsc::Sender<Bytes>,
+    status_tx: Option<&mpsc::Sender<CaptureStatus>>,
+    cancel: &CancellationToken,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut open_fn: OpenFn,
+    mut read_fn: ReadFn,
+) where
+    OpenFn: FnMut() -> Result<(S, String), String>,
+    ReadFn: FnMut(&mut S, &mut [u8]) -> Result<(), String>,
+{
+    let mut buf = vec![0u8; chunk_bytes];
+    let mut tail_until = None;
+    let mut stream = Some(initial_stream);
+    let mut backoff = initial_backoff;
+    let mut need_healthy_report = false;
+
+    while !cancel.is_cancelled() && !tx.is_closed() {
+        if stream.is_none() {
+            match open_fn() {
+                Ok((new_stream, new_label)) => {
+                    opened_label = new_label;
+                    stream = Some(new_stream);
+                    info!(
+                        track,
+                        device = %opened_label,
+                        "Linux PulseAudio capture reopened"
+                    );
+                }
+                Err(err) => {
+                    if cancel.is_cancelled() || tx.is_closed() {
+                        break;
+                    }
+                    notify_capture_status(
+                        status_tx,
+                        CaptureStatus::Reopening {
+                            track,
+                            reason: err.clone(),
+                        },
+                    );
+                    warn!(
+                        track,
+                        device = %opened_label,
+                        error = %err,
+                        retry_ms = backoff.as_millis() as u64,
+                        "PulseAudio capture reopen failed; retrying"
+                    );
+                    if !sleep_thread_cancellable(backoff, cancel) {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                }
+            }
+        }
+
+        let mut active = stream.take().expect("capture stream opened");
+        let session_started = Instant::now();
+        loop {
+            if cancel.is_cancelled() || tx.is_closed() {
+                drop(active);
+                return;
+            }
+            let before = mute_gate
+                .as_ref()
+                .is_some_and(|g| g.load(Ordering::Acquire));
+            if let Err(err) = read_fn(&mut active, &mut buf) {
+                drop(active);
+                if cancel.is_cancelled() || tx.is_closed() {
+                    return;
+                }
+                if session_started.elapsed() >= Duration::from_secs(2) {
+                    backoff = initial_backoff;
+                }
+                need_healthy_report = true;
+                notify_capture_status(
+                    status_tx,
+                    CaptureStatus::Reopening {
+                        track,
+                        reason: err.clone(),
+                    },
+                );
+                warn!(
+                    track,
+                    device = %opened_label,
+                    error = %err,
+                    retry_ms = backoff.as_millis() as u64,
+                    "PulseAudio capture read failed; reopening"
+                );
+                if !sleep_thread_cancellable(backoff, cancel) {
+                    return;
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                break;
+            }
+            if cancel.is_cancelled() {
+                drop(active);
+                return;
+            }
+            if need_healthy_report {
+                need_healthy_report = false;
+                notify_capture_status(status_tx, CaptureStatus::Healthy { track });
+            }
+            let after = mute_gate
+                .as_ref()
+                .is_some_and(|g| g.load(Ordering::Acquire));
+            if mute_gate.is_some()
+                && should_suppress_capture(
+                    before || after,
+                    &mut tail_until,
+                    Instant::now(),
+                    PLAYBACK_TAIL_GUARD,
+                )
+            {
+                continue;
+            }
+            match tx.try_send(Bytes::copy_from_slice(&buf)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!(
+                        track,
+                        device = %opened_label,
+                        "capture channel full; dropping PCM frame"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    drop(active);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Spawn a mono PCM16LE capture worker; opens `pa_simple_new()` off the Tokio worker pool.
 pub async fn spawn_capture(
     cfg: CaptureConfig,
     tx: mpsc::Sender<Bytes>,
+    status_tx: Option<mpsc::Sender<CaptureStatus>>,
     cancel: CancellationToken,
 ) -> Result<JoinHandle<()>, String> {
     validate_pcm_format(cfg.sample_rate, 1)?;
@@ -386,12 +529,12 @@ pub async fn spawn_capture(
         fragsize: u32::try_from(chunk_bytes).unwrap_or(PA_BUFFER_DEFAULT - 1),
         ..PaBufferAttr::default_all()
     };
-    let mute_gate = match &cfg.kind {
-        CaptureKind::Loopback { mute_gate, .. } => mute_gate.clone(),
-        CaptureKind::Mic { .. } => None,
+    let (track, mute_gate) = match &cfg.kind {
+        CaptureKind::Loopback { mute_gate, .. } => ("sys", mute_gate.clone()),
+        CaptureKind::Mic { .. } => ("mic", None),
     };
     let kind_for_open = cfg.kind.clone();
-    let (mut stream, opened_label, thread_name) =
+    let (stream, opened_label, thread_name) =
         tokio::task::spawn_blocking(move || open_capture_stream(&kind_for_open, &spec, &attr))
             .await
             .map_err(|err| format!("Linux capture open task panicked: {err}"))??;
@@ -400,6 +543,7 @@ pub async fn spawn_capture(
         return Ok(tokio::spawn(async {}));
     }
     info!(
+        track,
         device = %opened_label, sample_rate = cfg.sample_rate,
         chunk_ms = cfg.chunk_ms, half_duplex_gate = mute_gate.is_some(),
         "Linux PulseAudio capture opened"
@@ -407,37 +551,24 @@ pub async fn spawn_capture(
 
     let (done_tx, mut done_rx) = oneshot::channel::<()>();
     let thread_cancel = cancel.clone();
+    let reopen_kind = cfg.kind;
     std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            let mut buf = vec![0u8; chunk_bytes];
-            let mut tail_until = None;
-            while !thread_cancel.is_cancelled() {
-                let before = mute_gate.as_ref().is_some_and(|g| g.load(Ordering::Acquire));
-                if let Err(err) = stream.read_exact(&mut buf) {
-                    if !thread_cancel.is_cancelled() {
-                        warn!(device = %opened_label, error = %err, "PulseAudio capture read failed");
-                    }
-                    break;
-                }
-                if thread_cancel.is_cancelled() {
-                    break;
-                }
-                let after = mute_gate.as_ref().is_some_and(|g| g.load(Ordering::Acquire));
-                if mute_gate.is_some()
-                    && should_suppress_capture(before || after, &mut tail_until, Instant::now(), PLAYBACK_TAIL_GUARD)
-                {
-                    continue;
-                }
-                match tx.try_send(Bytes::copy_from_slice(&buf)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        debug!(device = %opened_label, "capture channel full; dropping PCM frame");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                }
-            }
-            drop(stream);
+            run_capture_reopen_loop(
+                stream,
+                opened_label,
+                track,
+                chunk_bytes,
+                mute_gate,
+                &tx,
+                status_tx.as_ref(),
+                &thread_cancel,
+                CAPTURE_REOPEN_INITIAL,
+                CAPTURE_REOPEN_MAX,
+                || open_capture_stream(&reopen_kind, &spec, &attr).map(|(s, label, _)| (s, label)),
+                |s, buf| s.read_exact(buf),
+            );
             let _ = done_tx.send(());
         })
         .map_err(|err| format!("failed to spawn Linux capture thread: {err}"))?;
@@ -690,6 +821,107 @@ mod tests {
         assert!(play_pcm_stream(500_000, 1, rx3, CancellationToken::new())
             .await
             .is_err());
+    }
+
+    #[test]
+    fn capture_reopen_loop_recovers_after_read_and_open_failures() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (status_tx, mut status_rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let cancel_on_second = cancel.clone();
+        let mut open_calls = 0usize;
+
+        run_capture_reopen_loop(
+            (1u8, 0usize),
+            "initial".to_string(),
+            "mic",
+            4,
+            None,
+            &tx,
+            Some(&status_tx),
+            &cancel,
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            || {
+                open_calls += 1;
+                if open_calls == 1 {
+                    Err("daemon restarting".to_string())
+                } else {
+                    Ok(((2u8, 0usize), "reopened".to_string()))
+                }
+            },
+            |(gen, reads), buf| {
+                *reads += 1;
+                if *gen == 1 {
+                    if *reads == 1 {
+                        buf.fill(0x11);
+                        Ok(())
+                    } else {
+                        Err("connection terminated".to_string())
+                    }
+                } else if *reads == 1 {
+                    buf.fill(0x22);
+                    Ok(())
+                } else {
+                    cancel_on_second.cancel();
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(open_calls, 2);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(&[0x11; 4]));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(&[0x22; 4]));
+        assert_eq!(
+            status_rx.try_recv().unwrap(),
+            CaptureStatus::Reopening {
+                track: "mic",
+                reason: "connection terminated".to_string(),
+            }
+        );
+        assert_eq!(
+            status_rx.try_recv().unwrap(),
+            CaptureStatus::Reopening {
+                track: "mic",
+                reason: "daemon restarting".to_string(),
+            }
+        );
+        assert_eq!(
+            status_rx.try_recv().unwrap(),
+            CaptureStatus::Healthy { track: "mic" }
+        );
+    }
+
+    #[test]
+    fn capture_reopen_loop_cancels_promptly_during_backoff() {
+        let (tx, _rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_bg.cancel();
+        });
+        let t0 = Instant::now();
+        run_capture_reopen_loop(
+            (),
+            "sys".to_string(),
+            "sys",
+            4,
+            None,
+            &tx,
+            None,
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            || Err("still down".to_string()),
+            |_, _| Err("read failed".to_string()),
+        );
+        stopper.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "reopen backoff sleep must cancel promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[tokio::test]

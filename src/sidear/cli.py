@@ -527,8 +527,15 @@ async def _managed_runtime(
 ) -> AsyncGenerator[None, None]:
     """Start runtime, optionally flush replay sources in background, and cleanly tear down."""
     watcher: asyncio.Task[None] | None = None
+    health_watcher: asyncio.Task[None] | None = None
     try:
         await runtime.start()
+        from sidear.health import watch_asr_health
+
+        health_watcher = asyncio.create_task(
+            watch_asr_health(runtime.ctx, runtime),
+            name="sidear-asr-health",
+        )
         if watch_sources:
 
             async def _watch() -> None:
@@ -542,10 +549,11 @@ async def _managed_runtime(
             watcher = asyncio.create_task(_watch(), name="sidear-replay-watch")
         yield
     finally:
-        if watcher is not None and not watcher.done():
-            watcher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watcher
+        for task in (health_watcher, watcher):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         await runtime.stop()
         await sessions.close_all()
 
