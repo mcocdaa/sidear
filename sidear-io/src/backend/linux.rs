@@ -4,8 +4,10 @@
 //! so builds require zero `-dev` C headers or `pkg-config` and work seamlessly across
 //! PulseAudio, PipeWire-Pulse, and WSLg (`PULSE_SERVER=unix:/mnt/wslg/PulseServer`).
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -19,8 +21,8 @@ use tracing::{debug, info, warn};
 
 use super::{
     notify_capture_status, should_suppress_capture, sleep_thread_cancellable, validate_pcm_format,
-    CaptureConfig, CaptureKind, CaptureStatus, PttEvent, CAPTURE_REOPEN_INITIAL,
-    CAPTURE_REOPEN_MAX, PLAYBACK_TAIL_GUARD,
+    AudioDevice, AudioDeviceKind, CaptureConfig, CaptureKind, CaptureStatus, PttEvent,
+    CAPTURE_REOPEN_INITIAL, CAPTURE_REOPEN_MAX, PLAYBACK_TAIL_GUARD,
 };
 
 const PA_SAMPLE_S16LE: c_int = 3;
@@ -317,6 +319,119 @@ impl Drop for DuckGuard {
 
 pub fn recover_stale_duck() {}
 
+/// Pure parser for `pactl list short sources` output combined with optional default source/sink names.
+///
+/// Classifies `.monitor` sources as `AudioDeviceKind::Loopback` and all other sources as
+/// `AudioDeviceKind::Mic`, marking defaults from `default_sink` (`<sink>.monitor`) and `default_source`.
+pub fn parse_pactl_sources(
+    stdout: &str,
+    default_source: Option<&str>,
+    default_sink: Option<&str>,
+) -> Vec<AudioDevice> {
+    let default_source = default_source.map(str::trim).filter(|s| !s.is_empty());
+    let default_monitor = default_sink
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sink| format!("{sink}.monitor"));
+
+    let mut seen = HashSet::new();
+    let mut devices = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = trimmed
+            .split('\t')
+            .nth(1)
+            .or_else(|| trimmed.split_whitespace().nth(1))
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || !seen.insert(name.to_string()) {
+            continue;
+        }
+        let is_monitor = name.ends_with(".monitor");
+        let kind = if is_monitor {
+            AudioDeviceKind::Loopback
+        } else {
+            AudioDeviceKind::Mic
+        };
+        let is_default = if is_monitor {
+            match default_monitor.as_deref() {
+                Some(mon) => name == mon,
+                None => default_source == Some(name),
+            }
+        } else {
+            default_source == Some(name)
+        };
+        devices.push(AudioDevice {
+            id: name.to_string(),
+            name: name.to_string(),
+            kind,
+            is_default,
+        });
+    }
+    devices.sort_by(|a, b| {
+        let rank = |k: AudioDeviceKind| match k {
+            AudioDeviceKind::Loopback => 0u8,
+            AudioDeviceKind::Mic => 1u8,
+        };
+        (rank(a.kind), !a.is_default, a.name.to_ascii_lowercase()).cmp(&(
+            rank(b.kind),
+            !b.is_default,
+            b.name.to_ascii_lowercase(),
+        ))
+    });
+    devices
+}
+
+fn synthetic_default_devices() -> Vec<AudioDevice> {
+    vec![
+        AudioDevice {
+            id: DEFAULT_MONITOR_DEVICE.to_string(),
+            name: "Default System Monitor".to_string(),
+            kind: AudioDeviceKind::Loopback,
+            is_default: true,
+        },
+        AudioDevice {
+            id: "default".to_string(),
+            name: "Default Microphone".to_string(),
+            kind: AudioDeviceKind::Mic,
+            is_default: true,
+        },
+    ]
+}
+
+fn run_pactl(args: &[&str]) -> Option<String> {
+    let output = Command::new("pactl").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Enumerate PulseAudio / PipeWire-Pulse loopback monitors and microphones via `pactl`.
+/// Falls back gracefully to synthetic default entries if `pactl` is missing or fails.
+pub async fn list_devices() -> Result<Vec<AudioDevice>, String> {
+    tokio::task::spawn_blocking(|| {
+        let Some(stdout) = run_pactl(&["list", "short", "sources"]) else {
+            debug!("pactl unavailable or failed; returning synthetic Linux default audio devices");
+            return synthetic_default_devices();
+        };
+        let default_source = run_pactl(&["get-default-source"]);
+        let default_sink = run_pactl(&["get-default-sink"]);
+        let devices =
+            parse_pactl_sources(&stdout, default_source.as_deref(), default_sink.as_deref());
+        if devices.is_empty() {
+            synthetic_default_devices()
+        } else {
+            devices
+        }
+    })
+    .await
+    .map_err(|err| format!("Linux audio device enumeration task panicked: {err}"))
+}
+
 fn open_capture_stream(
     kind: &CaptureKind,
     spec: &PaSampleSpec,
@@ -353,7 +468,10 @@ fn open_capture_stream(
             ))
         }
         CaptureKind::Mic { device, .. } => {
-            let explicit = device.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let explicit = device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
             let s = PulseStream::open(PA_STREAM_RECORD, explicit, c"microphone", spec, attr)
                 .map_err(|err| {
                     format!(
@@ -922,6 +1040,63 @@ mod tests {
             "reopen backoff sleep must cancel promptly, took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn parse_pactl_sources_classifies_monitors_mics_and_defaults() {
+        let sample = "\
+0\talsa_output.pci-0000_00_1f.3.analog-stereo.monitor\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED\n\
+1\talsa_input.usb-Blue_Yeti.mono\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n\
+2\talsa_output.usb-Headset.analog-stereo.monitor\tPipeWire\ts16le 2ch 48000Hz\tIDLE\n\
+3\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED\n\
+\n\
+malformed-line-without-columns\n\
+1\talsa_input.usb-Blue_Yeti.mono\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n";
+
+        let devices = parse_pactl_sources(
+            sample,
+            Some("alsa_input.usb-Blue_Yeti.mono\n"),
+            Some("alsa_output.usb-Headset.analog-stereo\n"),
+        );
+        assert_eq!(devices.len(), 4);
+        assert_eq!(
+            devices[0],
+            AudioDevice {
+                id: "alsa_output.usb-Headset.analog-stereo.monitor".into(),
+                name: "alsa_output.usb-Headset.analog-stereo.monitor".into(),
+                kind: AudioDeviceKind::Loopback,
+                is_default: true,
+            }
+        );
+        assert_eq!(devices[1].kind, AudioDeviceKind::Loopback);
+        assert!(!devices[1].is_default);
+        assert_eq!(
+            devices[2],
+            AudioDevice {
+                id: "alsa_input.usb-Blue_Yeti.mono".into(),
+                name: "alsa_input.usb-Blue_Yeti.mono".into(),
+                kind: AudioDeviceKind::Mic,
+                is_default: true,
+            }
+        );
+        assert_eq!(devices[3].kind, AudioDeviceKind::Mic);
+        assert!(!devices[3].is_default);
+
+        // When default_sink is absent, a monitor default_source still marks that monitor default.
+        let mon_only = "42\tRDPSink.monitor\tmodule-rdp-sink.c\ts16le 2ch 44100Hz\tIDLE\n";
+        let mon_devs = parse_pactl_sources(mon_only, Some("RDPSink.monitor"), None);
+        assert_eq!(mon_devs.len(), 1);
+        assert!(mon_devs[0].is_default);
+        assert_eq!(mon_devs[0].kind, AudioDeviceKind::Loopback);
+
+        // Empty output yields empty vec (list_devices applies synthetic defaults).
+        assert!(parse_pactl_sources("", None, None).is_empty());
+        let fallback = synthetic_default_devices();
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].id, "@DEFAULT_MONITOR@");
+        assert_eq!(fallback[0].kind, AudioDeviceKind::Loopback);
+        assert_eq!(fallback[1].id, "default");
+        assert_eq!(fallback[1].kind, AudioDeviceKind::Mic);
     }
 
     #[tokio::test]

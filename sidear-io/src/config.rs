@@ -17,7 +17,7 @@ List Windows audio devices for --mic-device or --sys-device
      pactl list short sources"
 };
 
-fn default_ptt_key() -> String {
+pub fn default_ptt_key() -> String {
     if cfg!(target_os = "windows") {
         "F9".to_string()
     } else {
@@ -25,24 +25,32 @@ fn default_ptt_key() -> String {
     }
 }
 
-fn parse_duck(s: &str) -> Result<f32, String> {
-    let v: f32 = s
-        .parse()
-        .map_err(|_| format!("invalid duck ratio {s:?}: expected float in 0.0..=1.0"))?;
+pub fn validate_duck(v: f32) -> Result<f32, String> {
     if !v.is_finite() || !(0.0..=1.0).contains(&v) {
         return Err(format!("duck ratio must be within 0.0..=1.0, got {v}"));
     }
     Ok(v)
 }
 
-fn parse_chunk_ms(s: &str) -> Result<u32, String> {
-    let v: u32 = s
-        .parse()
-        .map_err(|_| format!("invalid chunk-ms {s:?}: expected integer in 10..=200"))?;
+pub fn validate_chunk_ms(v: u32) -> Result<u32, String> {
     if !(10..=200).contains(&v) {
         return Err(format!("chunk-ms must be within 10..=200, got {v}"));
     }
     Ok(v)
+}
+
+fn parse_duck(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid duck ratio {s:?}: expected float in 0.0..=1.0"))?;
+    validate_duck(v)
+}
+
+fn parse_chunk_ms(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .parse()
+        .map_err(|_| format!("invalid chunk-ms {s:?}: expected integer in 10..=200"))?;
+    validate_chunk_ms(v)
 }
 
 fn parse_non_empty(s: &str) -> Result<String, String> {
