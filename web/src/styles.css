@@ -454,6 +454,14 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   align-items: center;
   gap: 5px;
 }
+.check-warn {
+  margin: 0;
+  font-size: 12px;
+  color: var(--warn-fg);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
 .dialog-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 
 .capture-dialog { width: min(540px, calc(100vw - 24px)); }
@@ -492,8 +500,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .source-select:disabled { opacity: 0.45; cursor: not-allowed; }
 .check-label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .check-label input[type='checkbox'] { width: 15px; height: 15px; accent-color: var(--accent); margin: 0; flex-shrink: 0; }
-.check-dependent.is-dimmed,
-.consent-check.is-dimmed { opacity: 0.5; cursor: not-allowed; }
+.check-dependent.is-dimmed { opacity: 0.5; cursor: not-allowed; }
 .consent-check {
   align-items: flex-start;
   padding: 8px 10px;

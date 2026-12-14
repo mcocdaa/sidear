@@ -113,10 +113,18 @@ export interface QualityAlert {
 }
 
 export interface ServerCapabilities {
-  diagnostics: boolean;
-  diagnosticsPath?: string;
+  editSpeakers: boolean;
+  sendInput: boolean;
+  flagAnomaly: boolean;
   readOnly: boolean;
 }
+
+const DEFAULT_CAPABILITIES: ServerCapabilities = {
+  editSpeakers: false,
+  sendInput: false,
+  flagAnomaly: false,
+  readOnly: true,
+};
 
 export interface SessionSnapshot {
   session_id: string;
@@ -130,8 +138,6 @@ export interface SessionSnapshot {
   inputs?: UserInput[];
   capabilities?: {
     diagnostics?: boolean;
-    diagnostics_path?: string;
-    diagnosticsPath?: string;
   } | null;
   permissions?: {
     edit_speakers?: boolean;
@@ -208,14 +214,6 @@ export function isFaultAlertCard(card: Pick<CardItem, 'kind' | 'plugin'>): boole
 const optTrimmed = (v: unknown): string | null | undefined =>
   v === null ? null : typeof v === 'string' ? v.trim() || null : undefined;
 
-function normalizeDiagnosticsPath(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
-  if (!trimmed.startsWith('/') || /^\/[/\\]/.test(trimmed) || /[?#]/.test(trimmed)) return undefined;
-  return trimmed;
-}
-
 export function parseSessionStatus(raw: unknown): SessionStatus | null {
   return raw === 'running' || raw === 'finishing' || raw === 'finished' ? raw : null;
 }
@@ -252,19 +250,20 @@ export function extractQualityAlerts(quality: QualitySnapshot | null | undefined
 }
 
 export function parseServerCapabilities(snap: Partial<SessionSnapshot> | null | undefined): ServerCapabilities {
-  if (!isObj(snap)) return { diagnostics: false, readOnly: false };
+  if (!isObj(snap)) return { ...DEFAULT_CAPABILITIES };
+  const viewerRole = typeof snap.viewer_role === 'string' ? snap.viewer_role.trim().toLowerCase() : '';
+  if (viewerRole === 'viewer') {
+    return { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true };
+  }
   const caps = isObj(snap.capabilities) ? snap.capabilities : null;
   const perms = isObj(snap.permissions) ? snap.permissions : null;
-  const viewerRole = typeof snap.viewer_role === 'string' ? snap.viewer_role.trim().toLowerCase() : '';
-  const isViewer = viewerRole === 'viewer';
 
-  const readOnly = isViewer || perms?.['edit_speakers'] === false;
-  const diagnostics = !isViewer && caps?.['diagnostics'] === true && perms?.['flag_anomaly'] !== false;
-  const diagnosticsPath = !isViewer
-    ? normalizeDiagnosticsPath(caps?.['diagnostics_path'] ?? caps?.['diagnosticsPath'])
-    : undefined;
+  const editSpeakers = perms?.['edit_speakers'] === true;
+  const sendInput = perms?.['send_input'] === true;
+  const flagAnomaly = perms?.['flag_anomaly'] === true && caps?.['diagnostics'] !== false;
+  const readOnly = !editSpeakers && !sendInput && !flagAnomaly;
 
-  return diagnosticsPath ? { diagnostics, diagnosticsPath, readOnly } : { diagnostics, readOnly };
+  return { editSpeakers, sendInput, flagAnomaly, readOnly };
 }
 
 function sanitizeState(v: unknown): unknown {
@@ -351,7 +350,7 @@ export class SidearStore {
   asrMode: string | null = null;
   viewerRole: string | null = null;
   quality: QualitySnapshot | null = null;
-  capabilities: ServerCapabilities = { diagnostics: false, readOnly: false };
+  capabilities: ServerCapabilities = { ...DEFAULT_CAPABILITIES };
   transport: TransportState = { kind: 'connecting', detail: 'Connecting…' };
 
   private segs = new Map<string, TranscriptSegment>();
@@ -489,7 +488,7 @@ export class SidearStore {
     this.viewerRole = null;
     this.quality = null;
     this.qualitySig = '';
-    this.capabilities = { diagnostics: false, readOnly: false };
+    this.capabilities = { ...DEFAULT_CAPABILITIES };
     clearTimeout(this.expiryTimer);
     this.expiryTimer = undefined;
     clearTimeout(this.mediaExpiryTimer);

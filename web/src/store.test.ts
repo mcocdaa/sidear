@@ -19,9 +19,11 @@ import {
   DEFAULT_DESKTOP_CONFIG,
   createHostBridge,
   createIdleTelemetry,
+  describeDesktopPairingState,
   extractLocalCaptureAlerts,
   isTauriRuntime,
   perceptualMeterLevel,
+  serverOriginKey,
   type AudioDevice,
   type DesktopConfig,
   type DesktopPairResult,
@@ -47,6 +49,22 @@ import {
 
 function ev(seq: number, type: string, payload: Record<string, unknown>, ts = Date.now() / 1000): SidearEvent {
   return { seq, ts, session_id: 'demo', type, source: 'test', payload };
+}
+
+function runningSnapshot(overrides: Partial<SessionSnapshot> = {}): SessionSnapshot {
+  return {
+    session_id: 'demo',
+    status: 'running',
+    asr_mode: 'deepseek-diarized',
+    last_seq: 0,
+    speakers: {},
+    segments: [],
+    states: {},
+    cards: [],
+    permissions: { edit_speakers: true, send_input: true, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+    ...overrides,
+  };
 }
 
 function flushMicrotasks(): Promise<void> {
@@ -384,7 +402,7 @@ test('POST updateSpeaker does not advance store.lastSeq so ordered stream events
 
   const store = new SidearStore('demo');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
   t.after(() => client.stop());
@@ -591,6 +609,7 @@ test('updateSpeaker formats FastAPI 422 detail arrays and non-string errors clea
   t.after(() => { globalThis.fetch = origFetch; });
 
   const store = new SidearStore('demo');
+  store.applySnapshot(runningSnapshot({ session_id: 'demo' }));
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
   t.after(() => { client.stop(); store.dispose(); });
 
@@ -878,7 +897,7 @@ test('SidearClient sendUserInput, stopMedia, and mediaUrl hit L0 endpoints witho
 
   const store = new SidearStore('demo/1');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo/1', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
   t.after(() => client.stop());
@@ -1211,7 +1230,7 @@ test('SidearClient.reassignSegmentSpeaker posts speaker_id to /segments/{seg_id}
 
   const store = new SidearStore('demo/1');
   t.after(() => store.dispose());
-  store.applySnapshot({ session_id: 'demo/1', last_seq: 10, speakers: {}, segments: [], states: {}, cards: [] });
+  store.applySnapshot(runningSnapshot({ session_id: 'demo/1', last_seq: 10 }));
 
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo/1' }, store);
   t.after(() => client.stop());
@@ -1305,8 +1324,13 @@ test('createHostBridge wires frozen Tauri IPC invoke commands and telemetry/stat
     ...DEFAULT_DESKTOP_CONFIG,
     server_url: 'http://192.168.1.20:8765',
     session_id: 'interview-1',
-    auth_token: 'tok-abc',
+    has_auth_token: true,
+    paired_server_url: 'http://192.168.1.20:8765',
   };
+  assert.equal('auth_token' in DEFAULT_DESKTOP_CONFIG, false);
+  assert.equal(DEFAULT_DESKTOP_CONFIG.has_auth_token, false);
+  assert.equal(DEFAULT_DESKTOP_CONFIG.paired_server_url, null);
+  assert.equal('auth_token' in mockConfig, false);
   const mockCheck: ServerCheckResult = { ok: true, version: '0.3.1-rc.1', sessions: ['default', 'interview-1'], error: null };
   const mockRunning: TelemetrySnapshot = {
     running: true,
@@ -1355,8 +1379,7 @@ test('createHostBridge wires frozen Tauri IPC invoke commands and telemetry/stat
   assert.deepEqual(await bridge.listAudioDevices(), mockDevices);
   assert.deepEqual(await bridge.loadConfig(), mockConfig);
   assert.deepEqual(await bridge.saveConfig(mockConfig), mockConfig);
-  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765', '  tok-abc  '), mockCheck);
-  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765', '   '), mockCheck);
+  assert.deepEqual(await bridge.checkServer('http://192.168.1.20:8765'), mockCheck);
   assert.deepEqual(await bridge.startCapture(mockConfig), mockRunning);
   assert.deepEqual(await bridge.getCaptureStatus(), mockRunning);
   assert.deepEqual(await bridge.stopCapture(), mockStopped);
@@ -1366,12 +1389,14 @@ test('createHostBridge wires frozen Tauri IPC invoke commands and telemetry/stat
     { cmd: 'list_audio_devices' },
     { cmd: 'load_client_config' },
     { cmd: 'save_client_config', args: { config: mockConfig } },
-    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765', authToken: 'tok-abc' } },
-    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765', authToken: null } },
+    { cmd: 'check_server', args: { serverUrl: 'http://192.168.1.20:8765' } },
     { cmd: 'start_capture', args: { config: mockConfig } },
     { cmd: 'get_capture_status' },
     { cmd: 'stop_capture' },
   ]);
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
 
   const received: TelemetrySnapshot[] = [];
   const unsub = bridge.subscribeTelemetry((snap) => received.push(snap));
@@ -1435,9 +1460,36 @@ test('extractLocalCaptureAlerts surfaces local capture faults and perceptualMete
   assert.equal(perceptualMeterLevel(Number.NaN), 0);
   assert.equal(perceptualMeterLevel(0.25), 0.5);
   assert.equal(perceptualMeterLevel(2.5), 1);
+
+  // Origin normalization and pairing status matching (default ports, case-insensitivity, mismatches)
+  assert.equal(serverOriginKey('HTTP://127.0.0.1:80/api'), 'http://127.0.0.1');
+  assert.equal(serverOriginKey('https://Sidear.Example:443/live'), 'https://sidear.example');
+  assert.equal(serverOriginKey('ws://127.0.0.1:8765'), null);
+  assert.equal(serverOriginKey(''), null);
+
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:8765', false, 'http://127.0.0.1:8765'),
+    { status: 'unpaired' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1/', true, 'http://127.0.0.1:80'),
+    { status: 'paired_match', pairedServerUrl: 'http://127.0.0.1:80' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('https://SIDEAR.EXAMPLE/sub', true, 'https://sidear.example:443'),
+    { status: 'paired_match', pairedServerUrl: 'https://sidear.example:443' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:9000', true, 'http://127.0.0.1:8765'),
+    { status: 'paired_mismatch', pairedServerUrl: 'http://127.0.0.1:8765', targetOrigin: 'http://127.0.0.1:9000' },
+  );
+  assert.deepEqual(
+    describeDesktopPairingState('http://127.0.0.1:8765', true, null),
+    { status: 'paired_unbound', pairedServerUrl: null },
+  );
 });
 
-test('SidearClient.reconfigure switches server/session, resets store, and injects Bearer auth header', async (t) => {
+test('SidearClient.reconfigure switches server/session, resets store, and uses cookie credentials without raw auth tokens', async (t) => {
   const origFetch = globalThis.fetch;
   const origWs = globalThis.WebSocket;
   t.after(() => {
@@ -1445,7 +1497,7 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
     globalThis.WebSocket = origWs;
   });
 
-  const fetched: { url: string; method: string; auth: string | null; body?: unknown }[] = [];
+  const fetched: { url: string; method: string; auth: string | null; credentials?: RequestCredentials; body?: unknown }[] = [];
   const wsLog: { url: string; closed: boolean }[] = [];
 
   globalThis.WebSocket = class FakeWs {
@@ -1470,6 +1522,7 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
       url,
       method: init?.method ?? 'GET',
       auth: headers.get('Authorization'),
+      credentials: init?.credentials,
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
     });
     if (url.endsWith('/api/sessions/s1/snapshot')) {
@@ -1481,19 +1534,16 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
         states: { summary: { topic: 'Old' } },
         cards: [{ card_id: 'c1', plugin: 'notes', kind: 'info', title: 'Old card', body: 'hi', ts: Date.now() / 1000 }],
         capabilities: { diagnostics: true },
-        permissions: { edit_speakers: false },
+        permissions: { edit_speakers: false, send_input: true, flag_anomaly: true },
       };
       return new Response(JSON.stringify(snap), { status: 200 });
     }
     if (url.endsWith('/api/sessions/s2/snapshot')) {
-      const snap: SessionSnapshot = {
+      const snap = runningSnapshot({
         session_id: 's2',
         last_seq: 2,
-        speakers: {},
         segments: [{ seg_id: 'new_seg', track: 'sys', speaker_id: 'sys:spk_1', text: 'New session text', t_start: 0, t_end: 1, is_final: true }],
-        states: {},
-        cards: [],
-      };
+      });
       return new Response(JSON.stringify(snap), { status: 200 });
     }
     if (url.endsWith('/api/health')) {
@@ -1504,10 +1554,13 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
     }
     if (url.endsWith('/api/sessions') && init?.method === 'POST') {
       const body = init.body ? (JSON.parse(String(init.body)) as { session_id?: string }) : {};
+      if (!body.session_id) {
+        return new Response(JSON.stringify({ detail: 'session_id is required' }), { status: 422 });
+      }
       if (body.session_id === 'exists') {
         return new Response(JSON.stringify({ detail: 'Session already exists: exists' }), { status: 409 });
       }
-      return new Response(JSON.stringify({ session_id: body.session_id || 'session-generated' }), { status: 201 });
+      return new Response(JSON.stringify({ session_id: body.session_id }), { status: 201 });
     }
     if (url.endsWith('/api/sessions/s2') && init?.method === 'DELETE') {
       return new Response(JSON.stringify({ ok: true, session_id: 's2' }), { status: 200 });
@@ -1523,32 +1576,35 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
   await flushMicrotasks();
   assert.equal(store.sessionId, 's1');
   assert.equal(store.segments[0]?.seg_id, 'old_seg');
-  assert.equal(store.capabilities.diagnostics, true);
-  assert.equal(store.capabilities.readOnly, true);
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: true, flagAnomaly: true, readOnly: false });
   assert.equal(wsLog[0]?.url, 'ws://server-a:8765/ws/sessions/s1/events?since_seq=7');
   assert.equal(fetched[0]?.auth, null);
+  assert.equal(fetched[0]?.credentials, 'same-origin');
 
-  // Switch server + session + Bearer auth token cleanly at runtime
-  client.reconfigure({ apiBase: 'http://server-b:8765/', sessionId: 's2', authToken: '  secret-token  ' });
+  // Switch server + session cleanly at runtime
+  client.reconfigure({ apiBase: 'http://server-b:8765/', sessionId: 's2' });
   // Immediately after reconfigure (before fetch resolves), old WS is closed and old session state is cleared
   assert.equal(wsLog[0]?.closed, true);
   assert.equal(store.sessionId, 's2');
   assert.equal(store.segments.length, 0);
   assert.equal(store.cards.length, 0);
   assert.equal(store.lastSeq, 0);
-  assert.deepEqual(store.capabilities, { diagnostics: false, readOnly: false });
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
 
   await flushMicrotasks();
   assert.equal(store.segments[0]?.seg_id, 'new_seg');
+  assert.deepEqual(store.capabilities, { editSpeakers: true, sendInput: true, flagAnomaly: false, readOnly: false });
   assert.equal(wsLog[1]?.url, 'ws://server-b:8765/ws/sessions/s2/events?since_seq=2');
   assert.equal(fetched[1]?.url, 'http://server-b:8765/api/sessions/s2/snapshot');
-  assert.equal(fetched[1]?.auth, 'Bearer secret-token');
+  assert.equal(fetched[1]?.auth, null);
 
-  // Session management helpers inject Bearer auth header and propagate HTTP status
+  // Session management helpers require explicit sessionId and propagate HTTP status without browser Bearer headers
   assert.deepEqual(await client.checkHealth(), { status: 'ok', version: '0.3.1-rc.1' });
   assert.deepEqual(await client.listSessions(), ['default', 's2']);
   assert.deepEqual(await client.createSession('interview-9'), { session_id: 'interview-9' });
-  assert.deepEqual(await client.createSession(), { session_id: 'session-generated' });
+  const fetchedBeforeBlank = fetched.length;
+  await assert.rejects(() => client.createSession('   '), /Session ID is required/);
+  assert.equal(fetched.length, fetchedBeforeBlank);
   await assert.rejects(
     () => client.createSession('exists'),
     (err: unknown) => {
@@ -1559,112 +1615,131 @@ test('SidearClient.reconfigure switches server/session, resets store, and inject
   );
   assert.deepEqual(await client.deleteSession('s2'), { ok: true, session_id: 's2' });
 
-  for (const call of fetched.slice(1)) {
-    assert.equal(call.auth, 'Bearer secret-token');
+  for (const call of fetched) {
+    assert.equal(call.auth, null);
+    assert.equal(call.credentials, 'same-origin');
   }
-
-  // Clearing authToken removes Authorization header on subsequent requests
-  client.reconfigure({ authToken: null });
-  await flushMicrotasks();
-  assert.equal(fetched[fetched.length - 1]?.auth, null);
 });
 
-test('ServerCapabilities parsing and flagSegmentAnomaly capability guard never call unadvertised endpoints', async (t) => {
-  assert.deepEqual(parseServerCapabilities(null), { diagnostics: false, readOnly: false });
-  assert.deepEqual(parseServerCapabilities({}), { diagnostics: false, readOnly: false });
+test('ServerCapabilities requires explicit permissions (default-deny) and always posts to canonical /markers', async (t) => {
+  // Missing snapshot / missing permissions default-deny rather than optimistically assuming writable
+  assert.deepEqual(parseServerCapabilities(null), {
+    editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true,
+  });
+  assert.deepEqual(parseServerCapabilities({}), {
+    editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true,
+  });
   assert.deepEqual(
-    parseServerCapabilities({
-      capabilities: { diagnostics: true, diagnostics_path: '/diagnostics/custom' },
-      permissions: { edit_speakers: false },
-    }),
-    { diagnostics: true, diagnosticsPath: '/diagnostics/custom', readOnly: true },
-  );
-  assert.deepEqual(
-    parseServerCapabilities({
-      capabilities: { diagnostics: true, diagnostics_path: '//evil.example/steal' },
-      viewer_role: 'viewer',
-    }),
-    { diagnostics: false, readOnly: true },
-  );
-  assert.deepEqual(
-    parseServerCapabilities({
-      capabilities: { diagnostics: true, diagnostics_path: '//evil.example/steal' },
-      viewer_role: 'host',
-    }),
-    { diagnostics: true, readOnly: false },
+    parseServerCapabilities({ capabilities: { diagnostics: true } }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
   );
   assert.deepEqual(
     parseServerCapabilities({
       capabilities: { diagnostics: true },
-      permissions: { flag_anomaly: false, edit_speakers: true },
+      permissions: { edit_speakers: true, send_input: false, flag_anomaly: false },
     }),
-    { diagnostics: false, readOnly: false },
+    { editSpeakers: true, sendInput: false, flagAnomaly: false, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: false, send_input: true, flag_anomaly: false },
+    }),
+    { editSpeakers: false, sendInput: true, flagAnomaly: false, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: false, send_input: false, flag_anomaly: true },
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: true, readOnly: false },
+  );
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: false },
+      permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
+  );
+  // viewer_role=viewer forces all three permissions false and readOnly true even if snapshot claims otherwise
+  assert.deepEqual(
+    parseServerCapabilities({
+      capabilities: { diagnostics: true },
+      permissions: { edit_speakers: true, send_input: true, flag_anomaly: true },
+      viewer_role: 'viewer',
+    }),
+    { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true },
   );
 
   const origFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = origFetch; });
 
-  const calls: { url: string; method?: string; auth: string | null; body?: unknown }[] = [];
+  const calls: { url: string; method?: string; body?: unknown }[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const headers = new Headers(init?.headers);
     calls.push({
       url: String(input),
       method: init?.method,
-      auth: headers.get('Authorization'),
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
     });
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   }) as typeof fetch;
 
   const store = new SidearStore('demo');
-  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo', authToken: 'diag-tok' }, store);
+  const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'demo' }, store);
   t.after(() => { client.stop(); store.dispose(); });
 
-  // Default: diagnostics not advertised -> rejects with explicit unsupported error and ZERO fetch calls
-  assert.deepEqual(store.capabilities, { diagnostics: false, readOnly: false });
-  await assert.rejects(() => client.flagSegmentAnomaly('seg_1', 'overlap'), /not supported by this server/);
+  // Default before snapshot arrives: all permissions denied -> rejects with ZERO fetch calls
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Early' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.sendUserInput('early ask'), /sending input is disabled/);
+  await assert.rejects(() => client.flagSegmentAnomaly('seg_1', 'overlap'), /not enabled/);
   assert.equal(calls.length, 0);
 
-  // Advertised diagnostics without custom path -> posts to session /markers
-  store.applySnapshot({
+  // Independent gating #1: send_input: false blocks Ask AI while edit_speakers: true still works
+  store.applySnapshot(runningSnapshot({
     session_id: 'demo',
     last_seq: 1,
-    speakers: {},
-    segments: [],
-    states: {},
-    cards: [],
-    capabilities: { diagnostics: true },
-    viewer_role: 'host',
-  });
-  assert.deepEqual(store.capabilities, { diagnostics: true, readOnly: false });
-  await client.flagSegmentAnomaly('  seg_1  ', '  speaker drift  ');
-  assert.deepEqual(calls, [
-    {
-      url: 'http://127.0.0.1:8765/api/sessions/demo/markers',
-      method: 'POST',
-      auth: 'Bearer diag-tok',
-      body: { seg_id: 'seg_1', note: 'speaker drift' },
-    },
+    permissions: { edit_speakers: true, send_input: false, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+  }));
+  await assert.rejects(() => client.sendUserInput('blocked ask'), /sending input is disabled/);
+  await assert.rejects(() => client.flagSegmentAnomaly('seg_1'), /not enabled/);
+  assert.equal(calls.length, 0);
+  await client.updateSpeaker('mic:spk_1', { name: 'Alice' });
+  await client.reassignSegmentSpeaker('seg_1', 'mic:spk_1');
+  assert.deepEqual(calls.map((c) => c.url), [
+    'http://127.0.0.1:8765/api/sessions/demo/speakers/mic%3Aspk_1',
+    'http://127.0.0.1:8765/api/sessions/demo/segments/seg_1/speaker',
   ]);
 
-  // Advertised diagnostics with explicit server diagnostics_path -> posts to advertised path
-  store.applySnapshot({
+  // Independent gating #2: edit_speakers: false blocks speaker edits while send_input: true still works
+  store.applySnapshot(runningSnapshot({
     session_id: 'demo',
     last_seq: 2,
-    speakers: {},
-    segments: [],
-    states: {},
-    cards: [],
-    capabilities: { diagnostics: true, diagnostics_path: '/api/diagnostics/flag' },
-    viewer_role: 'host',
-  });
-  assert.deepEqual(store.capabilities, { diagnostics: true, diagnosticsPath: '/api/diagnostics/flag', readOnly: false });
-  await client.flagSegmentAnomaly('seg_2');
-  assert.deepEqual(calls[1], {
-    url: 'http://127.0.0.1:8765/api/diagnostics/flag',
+    permissions: { edit_speakers: false, send_input: true, flag_anomaly: false },
+    capabilities: { diagnostics: false },
+  }));
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Bob' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.reassignSegmentSpeaker('seg_1', 'mic:spk_2'), /speaker editing is disabled/);
+  assert.equal(calls.length, 2);
+  await client.sendUserInput('allowed ask');
+  assert.equal(calls[2]?.url, 'http://127.0.0.1:8765/api/sessions/demo/inputs');
+
+  // Independent gating #3: flag_anomaly: true posts strictly to canonical /markers
+  store.applySnapshot(runningSnapshot({
+    session_id: 'demo',
+    last_seq: 3,
+    permissions: { edit_speakers: false, send_input: false, flag_anomaly: true },
+    capabilities: { diagnostics: true },
+  }));
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: true, readOnly: false });
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'No' }), /speaker editing is disabled/);
+  await assert.rejects(() => client.sendUserInput('no ask'), /sending input is disabled/);
+  await client.flagSegmentAnomaly('  seg_1  ', '  speaker drift  ');
+  assert.deepEqual(calls[3], {
+    url: 'http://127.0.0.1:8765/api/sessions/demo/markers',
     method: 'POST',
-    auth: 'Bearer diag-tok',
-    body: { seg_id: 'seg_2' },
+    body: { seg_id: 'seg_1', note: 'speaker drift' },
   });
 
   await assert.rejects(() => client.flagSegmentAnomaly('   '), /Segment ID is required/);
@@ -1814,8 +1889,11 @@ test('Desktop SidearClient routes HTTP via serverRequest and live stream via nat
   const subCall = invoked.find((c) => c.cmd === 'subscribe_session_events');
   assert.deepEqual(subCall, {
     cmd: 'subscribe_session_events',
-    args: { serverUrl: 'https://sidear.example', sessionId: 'call-desk', authToken: null },
+    args: { serverUrl: 'https://sidear.example', sessionId: 'call-desk' },
   });
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
 
   // Deliver native snapshot, live event, and Rust RawEventMsg transport status
   listeners.get('sidear://session-snapshot')?.({
@@ -1858,10 +1936,156 @@ test('Desktop SidearClient routes HTTP via serverRequest and live stream via nat
     'sidear://session-snapshot',
     'sidear://session-transport',
   ]);
+  await flushMicrotasks();
   assert.ok(invoked.some((c) => c.cmd === 'unsubscribe_session_events'));
+  for (const call of invoked) {
+    assert.equal(call.args ? ('authToken' in call.args) : false, false, `Unexpected authToken arg in ${call.cmd}`);
+  }
 });
 
-test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, never auto-adopt 409, and pre-capture snapshot checks', async (t) => {
+test('Desktop SidearClient serializes native subscribe/unsubscribe queue and never races reconfigure or start/stop', async (t) => {
+  type Deferred = { cmd: string; sessionId?: string; resolve: () => void };
+  const log: string[] = [];
+  const pending: Deferred[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  let unlistenCount = 0;
+  let holdListen: ((unlisten: () => void) => void) | null = null;
+  let delayNextListen = false;
+
+  const mockTauri: TauriGlobal = {
+    core: {
+      invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+        const sid = typeof args?.['sessionId'] === 'string' ? args['sessionId'] : undefined;
+        inFlight += 1;
+        if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+        log.push(`start:${cmd}${sid ? `:${sid}` : ''}`);
+        return new Promise<T>((resolve) => {
+          pending.push({
+            cmd,
+            sessionId: sid,
+            resolve: () => {
+              inFlight -= 1;
+              log.push(`end:${cmd}${sid ? `:${sid}` : ''}`);
+              resolve(undefined as T);
+            },
+          });
+        });
+      },
+    },
+    event: {
+      listen: async () => {
+        if (delayNextListen) {
+          delayNextListen = false;
+          return new Promise<() => void>((resolve) => {
+            holdListen = resolve;
+          });
+        }
+        return () => { unlistenCount += 1; };
+      },
+    },
+  };
+
+  const bridge = createHostBridge(mockTauri);
+  const store = new SidearStore('s1');
+  const client = new SidearClient({ apiBase: 'https://sidear.example', sessionId: 's1' }, store, bridge);
+  t.after(() => { client.stop(); store.dispose(); });
+
+  // 1. start(s1) in flight -> rapid reconfigure(s2) -> reconfigure(s3):
+  //    ZERO unsubscribe_session_events calls, strictly serialized, stale s2 skipped!
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+  assert.equal(pending[0]?.sessionId, 's1');
+
+  client.reconfigure({ sessionId: 's2' });
+  client.reconfigure({ sessionId: 's3' });
+  await flushMicrotasks();
+  // While s1 is still pending, neither s2 nor s3 nor any unsubscribe has started
+  assert.equal(pending.length, 1);
+  assert.equal(maxConcurrent, 1);
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+  assert.equal(pending[0]?.sessionId, 's3');
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.deepEqual(log, [
+    'start:subscribe_session_events:s1',
+    'end:subscribe_session_events:s1',
+    'start:subscribe_session_events:s3',
+    'end:subscribe_session_events:s3',
+  ]);
+  assert.equal(maxConcurrent, 1);
+
+  // 2. start(s3) in flight -> stop() -> start() immediately:
+  //    stale stop() unsubscribe is skipped so it NEVER kills the newer subscription!
+  log.length = 0;
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+
+  client.stop();
+  client.start();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'subscribe_session_events');
+
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(log.some((e) => e.includes('unsubscribe_session_events')), false);
+  assert.equal(maxConcurrent, 1);
+
+  // 3. Actual teardown stop() while subscribe is in flight waits for subscribe to finish, then unsubscribes in order
+  log.length = 0;
+  client.reconfigure({ sessionId: 's4' });
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.sessionId, 's4');
+
+  client.stop();
+  await flushMicrotasks();
+  // Still serialized: unsubscribe has NOT overlapped with s4 subscribe
+  assert.equal(pending.length, 1);
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.cmd, 'unsubscribe_session_events');
+  pending.shift()!.resolve();
+  await flushMicrotasks();
+  assert.deepEqual(log, [
+    'start:subscribe_session_events:s4',
+    'end:subscribe_session_events:s4',
+    'start:unsubscribe_session_events',
+    'end:unsubscribe_session_events',
+  ]);
+  assert.equal(maxConcurrent, 1);
+
+  // 4. stop() while subscribeNativeSession is still pending cleans up unlisten without calling subscribe_session_events
+  log.length = 0;
+  delayNextListen = true;
+  const unlistenBefore = unlistenCount;
+  client.start();
+  await flushMicrotasks();
+  assert.ok(holdListen);
+  client.stop();
+  let delayedCleaned = 0;
+  (holdListen as (fn: () => void) => void)(() => { delayedCleaned += 1; });
+  await flushMicrotasks();
+  assert.equal(delayedCleaned, 1);
+  assert.equal(log.length, 0);
+  assert.ok(unlistenCount >= unlistenBefore);
+});
+
+test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, never auto-adopt 409, and strict running snapshot checks', async (t) => {
   const origFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = origFetch; });
 
@@ -1872,9 +2096,12 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
   const snapshots = new Map<string, SessionSnapshot>([
     ['call-conflict', { session_id: 'call-conflict', status: 'finished', asr_mode: 'deepseek-diarized', last_seq: 9, speakers: {}, segments: [], states: {}, cards: [] }],
     ['call-dead-asr', { session_id: 'call-dead-asr', status: 'running', asr_mode: 'none', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-missing-asr', { session_id: 'call-missing-asr', status: 'running', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
     ['call-finishing', { session_id: 'call-finishing', status: 'finishing', asr_mode: 'deepseek', last_seq: 3, speakers: {}, segments: [], states: {}, cards: [] }],
-    ['call-ok-1', { session_id: 'call-ok-1', status: 'running', asr_mode: 'deepseek-diarized', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
-    ['call-diag-1', { session_id: 'call-diag-1', status: 'running', asr_mode: 'deepseek-diarized', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [], capabilities: { diagnostics: true, diagnostics_path: '/markers' } }],
+    ['call-no-status', { session_id: 'call-no-status', asr_mode: 'deepseek', last_seq: 0, speakers: {}, segments: [], states: {}, cards: [] }],
+    ['call-ok-1', runningSnapshot({ session_id: 'call-ok-1' })],
+    ['call-ok-2', runningSnapshot({ session_id: 'call-ok-2' })],
+    ['call-diag-1', runningSnapshot({ session_id: 'call-diag-1', permissions: { edit_speakers: true, send_input: true, flag_anomaly: true }, capabilities: { diagnostics: true } })],
   ]);
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1911,7 +2138,7 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
   // 1. Transient 503 returns retrySessionId so retry reuses the exact same generated UUID with diagnostics: false default
   let retryId: string | null | undefined;
   await assert.rejects(
-    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-ok-1' }),
+    () => prepareSessionForCapture(client, { generateId: () => 'call-ok-1' }),
     (err: unknown) => {
       retryId = (err as PrepareSessionError).retrySessionId;
       return err instanceof Error && /Temporary init failure/.test(err.message);
@@ -1920,8 +2147,7 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
   assert.equal(retryId, 'call-ok-1');
 
   const okRes = await prepareSessionForCapture(client, {
-    mode: 'new',
-    pendingNewSessionId: retryId,
+    pendingSessionId: retryId,
     generateId: () => 'call-should-not-be-used',
   });
   assert.equal(okRes.sessionId, 'call-ok-1');
@@ -1929,9 +2155,13 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
   assert.deepEqual(requests[0]?.body, { session_id: 'call-ok-1', diagnostics: false });
   assert.deepEqual(requests[1]?.body, { session_id: 'call-ok-1', diagnostics: false });
 
+  // Consecutive Start (e.g. after Tray Stop or UI Stop) always generates a fresh UUID with no stale session state
+  const secondRes = await prepareSessionForCapture(client, { generateId: () => 'call-ok-2' });
+  assert.equal(secondRes.sessionId, 'call-ok-2');
+  assert.equal(secondRes.created, true);
+
   // 2. Explicit diagnostics: true opt-in sends diagnostics: true
   const diagRes = await prepareSessionForCapture(client, {
-    mode: 'new',
     diagnostics: true,
     generateId: () => 'call-diag-1',
   });
@@ -1941,7 +2171,7 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
 
   // 3. HTTP 409 NEVER auto-adopts; fetches snapshot and reports status + asr_mode
   await assert.rejects(
-    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-conflict' }),
+    () => prepareSessionForCapture(client, { generateId: () => 'call-conflict' }),
     (err: unknown) => {
       const prep = err as PrepareSessionError;
       assert.equal(prep.status, 409);
@@ -1952,17 +2182,165 @@ test('POST /api/sessions diagnostics default OFF vs opt-in, fresh UUID retry, ne
     },
   );
 
-  // 4. Aborts capture when snapshot status is not 'running' (e.g. finishing / finished)
+  // 4. Aborts capture when snapshot status is not explicitly 'running' (including finishing or missing status)
   await assert.rejects(
-    () => prepareSessionForCapture(client, { mode: 'existing', sessionId: 'call-finishing' }),
+    () => prepareSessionForCapture(client, { generateId: () => 'call-finishing' }),
     /is finishing \(must be running\)/,
   );
-
-  // 5. Aborts capture when snapshot asr_mode is 'none'
   await assert.rejects(
-    () => prepareSessionForCapture(client, { mode: 'new', generateId: () => 'call-dead-asr' }),
+    () => prepareSessionForCapture(client, { generateId: () => 'call-no-status' }),
+    /is unknown \(must be running\)/,
+  );
+
+  // 5. Aborts capture when snapshot asr_mode is 'none' or missing
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-dead-asr' }),
     /no ASR engine active \(asr_mode=none\)/,
   );
+  await assert.rejects(
+    () => prepareSessionForCapture(client, { generateId: () => 'call-missing-asr' }),
+    /no ASR engine active \(asr_mode=missing\)/,
+  );
+});
+
+test('Browser WS close (1000) and SSE EOF fetch /snapshot once and stop cleanly when status=finished without retry loops', async (t) => {
+  const origFetch = globalThis.fetch;
+  const origWs = globalThis.WebSocket;
+  const origEs = globalThis.EventSource;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWs;
+    globalThis.EventSource = origEs;
+  });
+
+  // 1. WebSocket normal close (code 1000) after session finishes -> fetches /snapshot once, applies final state, stops reconnecting
+  let wsFetchCount = 0;
+  let wsStatus: 'running' | 'finished' = 'running';
+  const wsSockets: Array<{ onopen?: () => void; onclose?: (e: CloseEvent) => void; close(): void }> = [];
+
+  globalThis.WebSocket = class MockWs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onclose?: (e: CloseEvent) => void;
+    constructor() {
+      wsSockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    close() { /* noop */ }
+  } as unknown as typeof WebSocket;
+
+  globalThis.fetch = (async () => {
+    wsFetchCount += 1;
+    const snap: SessionSnapshot = wsStatus === 'finished'
+      ? {
+          session_id: 'call-fin-ws',
+          status: 'finished',
+          asr_mode: 'deepseek-diarized',
+          last_seq: 9,
+          speakers: { 'mic:spk_1': { speaker_id: 'mic:spk_1', name: 'Host', color: '#3b82f6' } },
+          segments: [{ seg_id: 's_end', track: 'mic', speaker_id: 'mic:spk_1', text: 'Goodbye', t_start: 5, t_end: 6, is_final: true }],
+          states: {},
+          cards: [],
+          permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+          capabilities: { diagnostics: false },
+        }
+      : runningSnapshot({ session_id: 'call-fin-ws', last_seq: 2 });
+    return new Response(JSON.stringify(snap), { status: 200 });
+  }) as typeof fetch;
+
+  const wsStore = new SidearStore('call-fin-ws');
+  const wsClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-fin-ws' }, wsStore);
+  t.after(() => { wsClient.stop(); wsStore.dispose(); });
+
+  wsClient.start();
+  await flushMicrotasks();
+  assert.equal(wsFetchCount, 1);
+  assert.equal(wsStore.transport.kind, 'ws');
+  assert.equal(wsStore.sessionStatus, 'running');
+
+  wsStatus = 'finished';
+  wsSockets[0]?.onclose?.({ code: 1000 } as CloseEvent);
+  await flushMicrotasks();
+  assert.equal(wsFetchCount, 2);
+  assert.equal(wsStore.sessionStatus, 'finished');
+  assert.equal(wsStore.segments[0]?.text, 'Goodbye');
+  assert.equal(wsStore.transport.kind, 'ws');
+  assert.equal(wsStore.transport.detail, 'Session finished');
+  assert.equal(wsStore.capabilities.readOnly, true);
+  assert.equal(wsSockets.length, 1);
+
+  // If WS closes while session is STILL running, it fetches /snapshot once then schedules normal reconnect backoff
+  const liveStore = new SidearStore('call-live-ws');
+  const liveClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-live-ws' }, liveStore);
+  t.after(() => { liveClient.stop(); liveStore.dispose(); });
+  wsStatus = 'running';
+  liveClient.start();
+  await flushMicrotasks();
+  const liveSock = wsSockets[wsSockets.length - 1];
+  liveSock?.onclose?.({ code: 1006 } as CloseEvent);
+  await flushMicrotasks();
+  assert.equal(liveStore.transport.kind, 'reconnecting');
+
+  // 2. SSE EOF (onerror) after session finishes -> closes EventSource, fetches /snapshot once, stops without retrying
+  let sseFetchCount = 0;
+  let sseStatus: 'running' | 'finished' = 'running';
+  let sseClosed = 0;
+  let lastEs: { onopen?: () => void; onerror?: () => void; close(): void } | undefined;
+
+  globalThis.WebSocket = class NoWs {
+    constructor() { throw new Error('force SSE'); }
+  } as unknown as typeof WebSocket;
+
+  globalThis.EventSource = class MockEs {
+    onopen?: () => void;
+    onmessage?: (e: MessageEvent<string>) => void;
+    onerror?: () => void;
+    constructor() {
+      lastEs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    addEventListener() { /* noop */ }
+    close() { sseClosed += 1; }
+  } as unknown as typeof EventSource;
+
+  globalThis.fetch = (async () => {
+    sseFetchCount += 1;
+    const snap: SessionSnapshot = sseStatus === 'finished'
+      ? {
+          session_id: 'call-fin-sse',
+          status: 'finished',
+          asr_mode: 'deepseek-diarized',
+          last_seq: 12,
+          speakers: {},
+          segments: [{ seg_id: 's_sse', track: 'sys', speaker_id: 'sys:spk_1', text: 'Final via SSE', t_start: 8, t_end: 9, is_final: true }],
+          states: {},
+          cards: [],
+          permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
+          capabilities: { diagnostics: false },
+        }
+      : runningSnapshot({ session_id: 'call-fin-sse', last_seq: 4 });
+    return new Response(JSON.stringify(snap), { status: 200 });
+  }) as typeof fetch;
+
+  const sseStore = new SidearStore('call-fin-sse');
+  const sseClient = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-fin-sse' }, sseStore);
+  t.after(() => { sseClient.stop(); sseStore.dispose(); });
+
+  sseClient.start();
+  await flushMicrotasks();
+  assert.equal(sseFetchCount, 1);
+  assert.equal(sseStore.transport.kind, 'sse');
+
+  sseStatus = 'finished';
+  lastEs?.onerror?.();
+  await flushMicrotasks();
+  assert.equal(sseClosed, 1);
+  assert.equal(sseFetchCount, 2);
+  assert.equal(sseStore.sessionStatus, 'finished');
+  assert.equal(sseStore.segments[0]?.text, 'Final via SSE');
+  assert.equal(sseStore.transport.kind, 'sse');
+  assert.equal(sseStore.transport.detail, 'Session finished');
+  assert.equal(sseStore.capabilities.readOnly, true);
 });
 
 test('POST /api/sessions/{id}/finish applies final snapshot with status finished while keeping host exportable', async (t) => {
@@ -2006,12 +2384,13 @@ test('POST /api/sessions/{id}/finish applies final snapshot with status finished
   assert.equal(store.sessionStatus, 'finished');
   assert.equal(store.lastSeq, 18);
   assert.equal(store.segments[0]?.text, 'Final flushed sentence');
-  assert.equal(store.capabilities.readOnly, true);
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
   assert.equal(store.isViewer, false);
   // Host can still export a finished session, while live write mutations are blocked
   assert.equal(store.canExport, true);
   assert.equal(await client.fetchExportText('md'), '# call-9\nFinal flushed sentence');
-  await assert.rejects(() => client.sendUserInput('late question'), /read-only mode/);
+  await assert.rejects(() => client.sendUserInput('late question'), /sending input is disabled/);
+  await assert.rejects(() => client.updateSpeaker('mic:spk_1', { name: 'Late' }), /speaker editing is disabled/);
   assert.equal(calls[0]?.method, 'POST');
   assert.equal(calls[0]?.url, 'http://127.0.0.1:8765/api/sessions/call-9/finish');
   assert.equal(calls[0]?.credentials, 'same-origin');
@@ -2057,17 +2436,12 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
   }) as typeof fetch;
 
   const store = new SidearStore('call-q');
-  store.applySnapshot({
+  store.applySnapshot(runningSnapshot({
     session_id: 'call-q',
-    status: 'running',
-    asr_mode: 'deepseek-diarized',
     last_seq: 1,
-    speakers: {},
-    segments: [],
-    states: {},
-    cards: [],
-    capabilities: { diagnostics: true, diagnostics_path: '/markers' },
-  });
+    permissions: { edit_speakers: true, send_input: true, flag_anomaly: true },
+    capabilities: { diagnostics: true },
+  }));
   const client = new SidearClient({ apiBase: 'http://127.0.0.1:8765', sessionId: 'call-q' }, store);
   t.after(() => { client.stop(); store.dispose(); });
 
@@ -2096,7 +2470,7 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
     (err: unknown) => (err as ClientRequestError).status === 429 && /limit reached/.test((err as Error).message),
   );
 
-  // QualitySnapshot polling + stalled/failures alert extraction + legacy 404 handling
+  // QualitySnapshot polling + stalled/failures alert extraction + 404 propagation
   const quality = await client.fetchQuality();
   assert.ok(quality);
   store.setQuality(quality);
@@ -2123,7 +2497,10 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
   );
 
   qualityMode = '404';
-  assert.equal(await client.fetchQuality(), null);
+  await assert.rejects(
+    () => client.fetchQuality(),
+    (err: unknown) => (err as ClientRequestError).status === 404,
+  );
 });
 
 test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /quality, /markers, and handles 401/403', async (t) => {
@@ -2168,7 +2545,7 @@ test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /q
         cards: [],
         inputs: [],
         permissions: { edit_speakers: false, send_input: false, flag_anomaly: false },
-        capabilities: { diagnostics: true, diagnostics_path: '/markers' },
+        capabilities: { diagnostics: true },
         viewer_role: 'viewer',
       };
       return new Response(JSON.stringify(snap), { status: 200 });
@@ -2185,8 +2562,7 @@ test('Read-only mobile viewer (viewer_role=viewer) blocks mutations, /export, /q
 
   assert.equal(fetchCalls, 1);
   assert.equal(store.isViewer, true);
-  assert.equal(store.capabilities.readOnly, true);
-  assert.equal(store.capabilities.diagnostics, false);
+  assert.deepEqual(store.capabilities, { editSpeakers: false, sendInput: false, flagAnomaly: false, readOnly: true });
   assert.equal(store.canExport, false);
 
   // All blocked viewer endpoints must reject with ZERO network requests
