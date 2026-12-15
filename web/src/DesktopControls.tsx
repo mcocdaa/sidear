@@ -45,6 +45,7 @@ import { bindDialogLightDismiss, showToast } from './overlay.ts';
 import type { SidearStore } from './store.ts';
 
 const MODE_LABELS = new Map([
+  ['qwen', 'Qwen 3.1 with local speaker labels'],
   ['deepseek-diarized', 'DeepSeek with local speaker labels'],
   ['deepseek', 'DeepSeek'],
   ['xfyun', 'iFlytek'],

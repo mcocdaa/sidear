@@ -13,7 +13,7 @@ from pathlib import Path
 from sidear.cli import build_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_ENV_PREFIXES = ("SIDEAR_", "DEEPSEEK_", "OPENAI_", "XFYUN_")
+_ENV_PREFIXES = ("SIDEAR_", "DEEPSEEK_", "OPENAI_", "XFYUN_", "DASHSCOPE_", "QWEN_")
 _ENV_EXAMPLE_KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]+)\s*=", re.MULTILINE)
 _RUST_ENV_RE = re.compile(
     r'(?:env\s*=\s*|var(?:_os)?\s*\(\s*)"((?:SIDEAR|DEEPSEEK|OPENAI|XFYUN)_[A-Z0-9_]+)"'

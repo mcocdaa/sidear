@@ -20,6 +20,7 @@ from sidear.processors.llm import (
     make_secretary_processor,
 )
 from sidear.processors.mock_asr import MockASRProcessor
+from sidear.processors.qwen_asr import QwenASRProcessor
 from sidear.processors.tts import (
     ClauseSplitter,
     MockTTSBackend,
@@ -49,6 +50,7 @@ __all__ = [
     "MockASRProcessor",
     "MockTTSBackend",
     "OpenAICompatTTSBackend",
+    "QwenASRProcessor",
     "TTSBackend",
     "TTSProcessor",
     "XfyunASRProcessor",

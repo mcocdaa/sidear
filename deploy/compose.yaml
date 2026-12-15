@@ -14,6 +14,8 @@ services:
     security_opt: [no-new-privileges:true]
     stop_grace_period: 75s
     environment:
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      QWEN_ASR_HOTWORDS: "${QWEN_ASR_HOTWORDS:-}"
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
     volumes:
       - type: bind

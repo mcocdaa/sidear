@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 if TYPE_CHECKING:
     from sidear.core import Processor
     from sidear.processors import AgentDriver, TTSBackend
+    from sidear.processors.speaker_turns import LocalSpeakerTurns
 
 _LLM_PRESETS: tuple[str, ...] = ("notes", "qa", "secretary")
 _HOSTED_LLM_DOMAINS: tuple[str, ...] = ("api.deepseek.com", "api.openai.com")
@@ -139,22 +140,36 @@ def _xfyun(emit_deltas: bool) -> Processor:
     return XfyunASRProcessor(emit_deltas=emit_deltas)
 
 
+def _speakers() -> LocalSpeakerTurns:
+    from sidear.processors.speaker_turns import LocalSpeakerTurns
+
+    model_dir = Path(
+        os.environ.get("SIDEAR_SPEAKER_MODELS") or "~/.local/share/sidear/models"
+    ).expanduser()
+    return LocalSpeakerTurns(
+        embedding_model=str(model_dir / "embedding.onnx"),
+        segmentation_model=str(model_dir / "segmentation.onnx"),
+    )
+
+
+def _qwen(emit_deltas: bool) -> Processor:
+    from sidear.processors.qwen_asr import QwenASRProcessor
+    from sidear.processors.qwen_stream import QwenStream
+
+    hotwords = os.environ.get("QWEN_ASR_HOTWORDS", "").split(",")
+    stream = QwenStream(
+        os.environ.get("DASHSCOPE_API_KEY", ""),
+        tuple(word.strip() for word in hotwords if word.strip()),
+    )
+    return QwenASRProcessor(stream, _speakers().split, emit_deltas=emit_deltas)
+
+
 def _deepseek(emit_deltas: bool, *, diarize: bool = False) -> Processor:
     from sidear.processors.deepseek_asr import DeepSeekASRProcessor
 
     if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
         raise RuntimeError("DEEPSEEK_API_KEY is not set. Set it in .env or the environment.")
-    split = None
-    if diarize:
-        from sidear.processors.speaker_turns import LocalSpeakerTurns
-
-        model_dir = Path(
-            os.environ.get("SIDEAR_SPEAKER_MODELS") or "~/.local/share/sidear/models"
-        ).expanduser()
-        split = LocalSpeakerTurns(
-            embedding_model=str(model_dir / "embedding.onnx"),
-            segmentation_model=str(model_dir / "segmentation.onnx"),
-        ).split
+    split = _speakers().split if diarize else None
     return DeepSeekASRProcessor(emit_deltas=emit_deltas, turn_splitter=split)
 
 
@@ -166,6 +181,7 @@ class ASRFactory(Protocol):
 
 DEFAULT_ASR = "deepseek-diarized"
 _ASR_FACTORIES: dict[str, ASRFactory] = {
+    "qwen": _qwen,
     "xfyun": _xfyun,
     "deepseek": _deepseek,
     "deepseek-diarized": lambda emit_deltas: _deepseek(emit_deltas, diarize=True),

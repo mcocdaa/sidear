@@ -491,12 +491,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     asr_help = (
+        "qwen streams Qwen 3.1 captions with local speaker labels. "
         "xfyun streams captions with cloud speaker labels. deepseek transcribes speech "
         "segments. deepseek-diarized splits turns locally before DeepSeek transcription. "
         f"mock emits test captions. Default: {providers.DEFAULT_ASR}. No automatic fallback."
     )
     speaker_setup = (
-        "deepseek-diarized needs DEEPSEEK_API_KEY and two local files, segmentation.onnx\n"
+        "--asr qwen needs DASHSCOPE_API_KEY. Optional QWEN_ASR_HOTWORDS are comma-separated\n"
+        "and sent to Qwen. deepseek-diarized needs DEEPSEEK_API_KEY. Both need segmentation.onnx\n"
         "and embedding.onnx, in ~/.local/share/sidear/models. Set SIDEAR_SPEAKER_MODELS\n"
         "to use another model directory."
     )

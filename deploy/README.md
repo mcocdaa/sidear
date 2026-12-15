@@ -28,7 +28,14 @@ uv run --frozen sidear read --what sessions --token-file "$SIDEAR_HOME/owner.tok
 SIDEAR_ASR=deepseek-diarized docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
 ```
 
-切换会重建容器，需重新配对。开始采音前确认本场快照的 `status=running` 且 `asr_mode=deepseek-diarized`。
+使用千问实时转写时，沿用同一组本地分人模型。通过部署环境提供 `DASHSCOPE_API_KEY`。
+两路完整音频会发给千问。可选的 `QWEN_ASR_HOTWORDS` 用英文逗号分隔，也会发给千问。
+
+```bash
+SIDEAR_ASR=qwen docker compose --env-file /dev/null -f deploy/compose.yaml up -d --build --wait
+```
+
+切换会重建容器，需重新配对。开始采音前确认本场快照的 `status=running`，且 `asr_mode` 与部署时选择的模式一致。
 
 ## 接入与退出
 
