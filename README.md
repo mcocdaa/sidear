@@ -157,7 +157,7 @@ Confirm `asr_mode=qwen` before capture. The separate `--glossary` file stays loc
 | `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
-| `sidear read` | Thin HTTP client reading live transcript (`--since-seq`, includes `seg=<seg_id>`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear read` | Thin HTTP client reading live transcript (`--since-seq`, includes `seg=<seg_id>`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | Block on live SSE until new finalized segments arrive & pause (or timeout), returning incremental transcript with `seg=<seg_id>` | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | Emit or upsert a companion card on a running server (`-` reads stdin) | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | Rename, set role/color, merge/unmerge a speaker, or reassign individual segment(s) | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
@@ -178,9 +178,22 @@ Desktop and mobile clients share the [session API](design/app-api.md). The serve
 uv run --frozen --extra speakers sidear serve --asr deepseek-diarized --glossary examples/math-glossary.json
 ```
 
-Use `--glossary FILE` or `SIDEAR_GLOSSARY` with `serve`, `replay` or `mcp`. Leave both unset to disable suggestions. Copy the [example glossary](examples/math-glossary.json) and list a canonical `term` and commonly misheard `aliases`. Optional `context` words require at least one match in the same final caption.
+Use `--glossary FILE` or `SIDEAR_GLOSSARY` with `serve`, `replay` or `mcp`. Leave both unset to disable suggestions. Copy the [example glossary](examples/math-glossary.json) and list a canonical `term` and commonly misheard `aliases`. Optional `context` words need a match in the current caption or the preceding 30 seconds of finals on that track.
 
 Sidear matches locally and shows suggestions on cards with the track and timestamp. Original captions stay unchanged. Exports and archives can include the matching cards. Use `sidear read --what md --no-cards` for the original transcript. Voice profiles are independent per track. A new speaker's first short reply may remain unknown until later speech confirms a new voice.
+
+With the glossary enabled, use MCP `session_patch_state` in namespace `glossary` with `data={"misheard phrase":"preferred term"}` to suggest a correction on future matches in this session. Clear it with `op="replace"` and `data={}`. Corrections enter session state and any enabled archive. Keep personal information out of the rules.
+
+**Preflight, incremental captions and session quality**
+
+Use **Preflight** in desktop settings to check connectivity, the current ASR mode, selected devices and echo cancellation settings. It leaves capture off. Verify actual audio and cloud access separately. During capture, check the meters and the age of the latest audio, draft and final for both tracks. Qwen also reports unsent seconds and pending finals. Reassign an unknown or overlapping voice one sentence at a time.
+
+```bash
+sidear read --session SESSION_ID --recent-sec 120 --include-deltas --limit 500 --json
+sidear read --session SESSION_ID --what quality
+```
+
+Append `--since-seq N` with the previous `last_seq` for subsequent reads. Update drafts by `seg_id`. MCP exposes the same window with `session_get_transcript(recent_sec=120, final_only=false, limit=500)`. Read quality again after finishing and before releasing the session. Gaps between finals, unresolved speaker counts and possible echoes alone cannot establish error rates. See the [API contract](design/app-api.md).
 
 For frontend development with hot reload (`http://localhost:5173`, proxying `/api` and `/ws` to `127.0.0.1:8765`):
 

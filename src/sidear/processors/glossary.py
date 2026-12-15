@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unicodedata
+from collections import deque
 from pathlib import Path
 from typing import Annotated
 
@@ -49,22 +50,43 @@ class GlossaryProcessor(Processor):
             )
             for term in terms
         ]
+        self._recent: dict[str, deque[tuple[float, str]]] = {}
 
-    def suggest(self, text: str) -> list[str]:
+    def suggest(self, text: str, *, recent: str = "", corrections: object = None) -> list[str]:
         normalized = _normalize(text)
+        evidence = "\n".join([normalized, *map(_normalize, recent.splitlines())])
         hints = []
+        matched = set()
+        if isinstance(corrections, dict):
+            for alias, term in corrections.items():
+                if not isinstance(alias, str) or not isinstance(term, str):
+                    continue
+                key = _normalize(alias)
+                if (
+                    key
+                    and key in normalized
+                    and term.strip()
+                    and key != _normalize(term)
+                    and key not in matched
+                ):
+                    hints.append(f"「{alias}」可能是「{term}」")
+                    matched.add(key)
         for term, aliases, context in self._rules:
-            if context and not any(word in normalized for word in context):
+            if context and not any(word in evidence for word in context):
                 continue
             for key, alias in aliases:
-                if key in normalized and key != _normalize(term):
+                if key in normalized and key not in matched and key != _normalize(term):
                     hints.append(f"「{alias}」可能是「{term}」")
                     break
         return hints
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         payload = event.payload
-        hints = self.suggest(payload["text"])
+        onset = payload["t_session"]
+        history = self._recent.setdefault(payload["track"], deque(maxlen=16))
+        recent = "\n".join(text for t, text in history if 0 <= onset - t <= 30)
+        hints = self.suggest(payload["text"], recent=recent, corrections=ctx.states.get(self.id))
+        history.append((onset, payload["text"][-512:]))
         if not hints:
             return
         minutes, seconds = divmod(int(payload["t_session"]), 60)

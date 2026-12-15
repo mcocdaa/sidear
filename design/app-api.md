@@ -11,7 +11,7 @@
 | 读快照 | `GET /api/sessions/{id}/snapshot` | 现有字段加 `asr_mode` 和 `status`（`running`、`finishing`、`finished`）。只在 running 且转写模式符合预期时采音。 |
 | 接收字幕 | `WS /ws/sessions/{id}/events?since_seq={last_seq}` | 保留原事件。重连先重新取快照，按 `seg_id` 更新，按 `(t_session, seq)` 排序。 |
 | 上传两轨 | `WS /ws/sessions/{id}/audio/{track}?sample_rate=48000` | `mic`、`sys` 各一个连接，二进制单声道 PCM16LE，采样率必须与实际上传一致。私有提问用另一轨并传 `role=query`。 |
-| 质量状态 | `GET /api/sessions/{id}/quality` | `{"diagnostics":false,"tracks":{},"markers":[]}`。可每 2 秒读取。各轨含 `last_audio_age_sec`、`last_final_age_sec`、`finals`、`speakers`、`unresolved`、`failures`（DeepSeek 最终失败次数）和 `stalled`（连续有声音但 30 秒无定稿，同轨恢复定稿后清除）。无数据的时间为 null。 |
+| 质量状态 | `GET /api/sessions/{id}/quality` | `{"diagnostics":false,"tracks":{},"markers":[]}`。管理端每 2 秒读取，结束后再读一次作为质量报告。 |
 | 标记异常 | `POST /api/sessions/{id}/markers`，传 `{}` 或 `{"seg_id":"sys_1"}` | 202 返回 `marker_id`、`reason`、`status`。轮询 quality 观察 pending → saved / failed。409 表示未开启、会话已结束或无可用音频，410 表示音频过期，429 表示超限。 |
 | 结束 | 两轨各发送文本 `{"type":"eos"}`，客户端主动关闭两条音频连接并等待关闭完成，再 `POST /api/sessions/{id}/finish` | EOS 本身不会关闭长连接。结束请求可重试。等服务器处理最后一句，返回最终快照。正常结束时，字幕 WS 以 1000 关闭，SSE 到达 EOF。取一次快照，确认 `status=finished` 后停止重连。 |
 | 释放 | `DELETE /api/sessions/{id}` | 确认无需再看或导出后释放内存，已落盘的归档保留。 |
@@ -21,6 +21,25 @@
 快照中的 `permissions` 分别用 `edit_speakers`、`send_input` 和 `flag_anomaly` 控制可用操作。只读手机的 `viewer_role` 为 `viewer`。只有本场开启诊断且调用者可以标记时，快照才返回 `capabilities.diagnostics=true` 和 `capabilities.diagnostics_path="/markers"`。该路径相对于 `/api/sessions/{id}`。服务支持诊断不代表本场已开启。
 
 DeepSeek 定稿请求最终失败时，桌面会收到 `alert-asr-gap-{track}` 提示卡。事件的 `asr_gap` 含轨内起止秒数 `t_start`、`t_end` 及会话内起点 `t_session`。质量统计的 `failures` 按丢失的定稿段计数。临时预览、按键提问和成功重试不计入。标记中的 `trigger_track` 指触发标记的音轨，手动标记当前时刻时为空。
+
+## 预检与进度
+
+桌面预检复用服务检查、当前会话模式和设备枚举，仅检查配置与可见性。不开麦、不创建会话、
+不调用转写商。实际采音前仍须验证新会话的模式。客户端直接展示服务返回的 `asr_mode`。
+
+`quality.tracks` 按环境轨报告 `last_audio_age_sec`、`last_delta_age_sec`、
+`last_final_age_sec`、`finals`、`speakers`、`unresolved`、`short_finals`、
+`short_unresolved`（短句为正时长且至多 2 秒）、`failures`、`stalls`、`stalled` 和
+`possible_echoes`。未发音频 `queued_audio_sec` 和待定稿数 `pending_finals` 由插件可选提供，
+无数据为 null。通用监控在持续有声 30 秒且同轨无新文字或定稿时判停滞，插件可提前告警。
+静音和定稿间隔不能推断丢音。
+说话人数和未判定数反映人工改标后的结果。疑似回声按两轨起音差不超过 3 秒、
+忽略大小写与标点后至少 6 字相同的句对计数，每对各轨计一次，不代表实际回声率。
+
+`GET /api/sessions/{id}/transcript` 和 MCP `session_get_transcript` 共用可选
+`recent_sec` 正整数参数。按会话最新音频或字幕末尾倒推，保留跨入窗口的句子，
+与 `since_seq` 取交集。使用 `final_only=false` 可读临时字幕，按 `seg_id` 更新。
+指定游标且超出页限时按最早未读序号先取一页，页内按起音排序，`last_seq` 为下一次读取游标。
 
 ## 配对
 

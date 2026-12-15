@@ -82,3 +82,41 @@ async def test_only_final_ambient_transcripts_emit_hints_with_original_preserved
     events = [json.loads(line) for line in log]
     assert [e["payload"]["text"] for e in events if e["type"] == "transcript.final"] == [raw]
     assert len([e for e in events if e["type"] == "card.emit"]) == 1
+
+
+async def test_recent_context_and_live_corrections_are_scoped_and_leave_raw_words_alone():
+    sessions, rt = build_runtime(ServeConfig(asr_factory=None, glossary=EXAMPLE))
+    ctx = rt.ctx
+    async with managed_runtime(sessions, rt):
+        for track, onset, text in [
+            ("mic", 1, "这种回归要比较两个概率分布。"),
+            ("sys", 2, "军方误差"),
+            ("mic", 8, "军方误差"),
+            ("mic", 14, "K2闪度"),
+            ("mic", 50, "军方误差"),
+        ]:
+            await ctx.emit_transcript(track=track, t_session=onset, text=text)
+        await ctx.bus.drain()
+        assert [c.body for c in ctx.cards] == [
+            "「军方误差」可能是「均方误差」",
+            "「K2闪度」可能是「KL 散度」",
+        ]
+        await ctx.patch_state("glossary", {"错词": "正确术语", "军方误差": "MSE"})
+        await ctx.emit_transcript(track="sys", t_session=60, text="回归军方误差，错词")
+        await ctx.bus.drain()
+        assert "正确术语" in ctx.cards[-1].body and "MSE" in ctx.cards[-1].body
+        assert "均方误差" not in ctx.cards[-1].body
+        assert ctx.segments[-1].text == "回归军方误差，错词"
+        await ctx.patch_state("glossary", {})
+        await ctx.emit_transcript(track="sys", t_session=62, text="错词")
+        await ctx.bus.drain()
+        assert len(ctx.cards) == 3
+
+    for glossary in (None, EXAMPLE):
+        sessions, rt = build_runtime(ServeConfig(asr_factory=None, glossary=glossary))
+        async with managed_runtime(sessions, rt):
+            if glossary is None:
+                await rt.ctx.patch_state("glossary", {"错词": "正确术语"})
+            await rt.ctx.emit_transcript(track="sys", text="错词")
+            await rt.ctx.bus.drain()
+            assert not rt.ctx.cards

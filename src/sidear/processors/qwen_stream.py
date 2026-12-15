@@ -27,7 +27,7 @@ class QwenStream:
 
     io_timeout = 8.0
     drain_timeout = 12.0
-    speech_timeout = 30.0
+    speech_timeout = 12.0
 
     def __init__(self, key: str, hotwords: tuple[str, ...] = ()) -> None:
         if not key.strip():
@@ -111,6 +111,7 @@ class QwenStream:
 
             async def receive() -> None:
                 nonlocal last_progress
+                preview = None
                 while True:
                     event, payload = await read(ws)
                     if event == "task-finished":
@@ -128,6 +129,13 @@ class QwenStream:
                     s = payload["output"]["sentence"]
                     if s.get("heartbeat") or not s.get("text"):
                         continue
+                    if s.get("sentence_end"):
+                        preview = None
+                    else:
+                        key = (s["begin_time"], s["text"])
+                        if key == preview:
+                            continue
+                        preview = key
                     last_progress = loop.time()
                     await on_sentence(s)
 

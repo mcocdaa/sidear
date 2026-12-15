@@ -188,6 +188,18 @@ _ASR_FACTORIES: dict[str, ASRFactory] = {
     "mock": _mock,
 }
 ASR_MODES = tuple(_ASR_FACTORIES)
+ASR_HELP = (
+    "qwen streams Qwen 3.1 captions with local speaker labels. "
+    "xfyun streams captions with cloud speaker labels. deepseek transcribes speech "
+    "segments. deepseek-diarized splits turns locally before DeepSeek transcription. "
+    f"mock emits test captions. Default: {DEFAULT_ASR}. No automatic fallback."
+)
+ASR_SETUP = (
+    "--asr qwen needs DASHSCOPE_API_KEY. Optional QWEN_ASR_HOTWORDS are comma-separated\n"
+    "and sent to Qwen. deepseek-diarized needs DEEPSEEK_API_KEY. Both need segmentation.onnx\n"
+    "and embedding.onnx, in ~/.local/share/sidear/models. Set SIDEAR_SPEAKER_MODELS\n"
+    "to use another model directory."
+)
 
 
 def select_asr(mode: str) -> ASRFactory | None:

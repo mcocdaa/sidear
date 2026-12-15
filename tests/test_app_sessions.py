@@ -374,3 +374,78 @@ def test_pairing_is_one_use_viewer_is_session_scoped_and_revocable(tmp_path: Pat
             assert c.delete("/api/devices/" + viewer["device_id"], headers=owner).status_code == 200
             assert stream.receive()["code"] == 4403
         assert c.get(base + "/snapshot").status_code == 401
+
+
+async def test_dual_track_long_draft_identical_updates_silence_and_recovery():
+    rt = SidearRuntime()
+    ctx = rt.ctx
+    monitor = SessionQuality(rt)
+    speech = await ctx.push_audio("sys", b"\x00\x10" * 320)
+    quiet = await ctx.push_audio("sys", bytes(640))
+
+    async def feed(event, second):
+        await monitor.on_event(ctx, event.model_copy(update={"ts": speech.ts + second}))
+
+    for i in range(48):
+        await feed(speech, i)
+        if i % 5 == 0:
+            draft = await ctx.emit_transcript(
+                track="sys", seg_id="s", text="长句" + str(i), final=False
+            )
+            await feed(draft, i)
+    stats = monitor.snapshot()["tracks"]["sys"]
+    assert stats["stalls"] == stats["finals"] == 0
+    assert stats["last_delta_age_sec"] is not None and stats["last_final_age_sec"] is None
+    for i in range(48, 90):
+        await feed(quiet, i)
+    assert not monitor.tracks["sys"].stalled
+    for i in range(90, 122):
+        await feed(speech, i)
+        await feed(draft, i)
+    assert monitor.tracks["sys"].stalled and monitor.tracks["sys"].stalls == 1
+    await feed(await ctx.emit_transcript(track="mic", text="插话"), 122)
+    assert monitor.tracks["sys"].stalled
+    await feed(
+        await ctx.emit_transcript(track="sys", seg_id="s", text="长句恢复", final=False), 123
+    )
+    assert not monitor.tracks["sys"].stalled
+    await feed(await ctx.emit_transcript(track="sys", seg_id="s", text="长句恢复。"), 124)
+    assert monitor.tracks["sys"].finals == 1
+    await ctx.close()
+
+
+async def test_unrecorded_echo_pair_and_segment_correction_in_finished_report():
+    rt = SidearRuntime()
+    SessionQuality.attach(rt)
+    monitor = SessionQuality.find(rt)
+    ctx = rt.ctx
+    await rt.start()
+    try:
+        for track, text, sid, ts in [
+            ("sys", "Hello world!", "a", 12),
+            ("mic", "HELLO WORLD", "b", 10),
+            ("mic", "Hello World.", "c", 11),
+            ("sys", "对", "d", 12),
+            ("mic", "对", "e", 12),
+        ]:
+            await ctx.emit_transcript(
+                track=track,
+                seg_id=sid,
+                speaker_id="spk_unknown",
+                text=text,
+                t_session=ts,
+                t_start=ts,
+                t_end=ts + 1,
+            )
+        await ctx.reassign_segment_speaker("b", "spk_1")
+        await ctx.bus.drain()
+    finally:
+        await rt.stop()
+    report = monitor.snapshot()
+    assert not report["diagnostics"] and not report["markers"]
+    mic, sys = report["tracks"]["mic"], report["tracks"]["sys"]
+    assert mic["possible_echoes"] == sys["possible_echoes"] == 1
+    assert mic["short_unresolved"] == mic["unresolved"] == 2
+    assert mic["short_finals"] == mic["finals"] == 3
+    assert sys["short_unresolved"] == 2 and mic["speakers"] == 1
+    assert mic["pending_finals"] is None and mic["queued_audio_sec"] is None

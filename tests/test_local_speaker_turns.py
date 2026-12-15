@@ -189,3 +189,50 @@ def test_distinct_second_voice_needs_a_full_turn_in_the_uncertainty_band():
     assert obj.split(a, "mic", rate)[0][2] == "spk_2"
     obj._extractor.compute = lambda _: (1, 0)
     assert obj.split(a, "mic", rate)[0][2] == "spk_1"
+
+
+def test_clipped_short_answers_only_match_strong_existing_voices():
+    obj = detector()
+    rate = 16000
+    reply = struct.pack("<h", 1200) * (rate // 2)
+    obj._profiles["sys"] = [(1.0, 0.0), (0.0, 1.0)]
+    assert obj.split(reply, "mic", rate)[0][2] == "spk_unknown"
+    assert obj.split(reply, "sys", rate)[0][2] == "spk_1"
+    obj._diarizer.rows = [segment(0.09, 0.35, 3)]
+    assert obj.split(reply, "sys", rate)[0][2] == "spk_1"
+    assert obj.split(reply[:4000], "sys", rate)[0][2] == "spk_unknown"
+    obj._extractor.compute = lambda _: (0.71, 0.70)
+    assert obj.split(reply, "sys", rate)[0][2] == "spk_unknown"
+    assert obj._profiles["sys"] == [(1.0, 0.0), (0.0, 1.0)]
+    assert not obj._profiles.get("mic")
+
+
+def test_long_turns_bound_native_work_and_preserve_samples_across_switches():
+    obj = detector()
+    sizes = []
+
+    def window(pcm, track, rate):
+        sizes.append(len(pcm) // 2)
+        assert track == "sys"
+        assert len(pcm) <= 5 * 2 * rate
+        voice = "spk_2" if 4 <= len(sizes) <= 6 else "spk_1"
+        return [(0, len(pcm) // 2, voice)]
+
+    obj._split_window = window
+    n = 47 * 16_000 + 19
+    turns = obj.split(bytes(2 * n), "sys", 16_000)
+    assert sum(sizes) == n and max(sizes) - min(sizes) <= 1
+    assert turns == [
+        (0, sum(sizes[:3]), "spk_1"),
+        (sum(sizes[:3]), sum(sizes[:6]), "spk_2"),
+        (sum(sizes[:6]), n, "spk_1"),
+    ]
+
+
+def test_large_relative_lead_is_not_enough_for_a_short_unfamiliar_voice():
+    obj = detector()
+    obj._diarizer.rows = [segment(0, 1, 0)]
+    obj._profiles["mic"] = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    obj._extractor.compute = lambda _: (0.46, 0, (1 - 0.46**2) ** 0.5)
+    assert obj.split(struct.pack("<h", 1000) * 16000, "mic", 16000)[0][2] == "spk_unknown"
+    assert len(obj._profiles["mic"]) == 2

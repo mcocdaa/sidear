@@ -232,6 +232,10 @@ def test_cli_read_card_speaker_end_to_end(
     assert "all-gather" in out
     assert "FSDP" not in out
 
+    assert cli_main(["read", "--include-deltas", "--recent-sec", "120"], load_env=False) == 0
+    assert "[delta]" in capsys.readouterr().out
+    assert cli_main(["read", "--what", "quality"], load_env=False) == 0
+    assert "diagnostics=False" in capsys.readouterr().out
     assert cli_main(["read", "--what", "speakers"], load_env=False) == 0
     assert "Candidate" in capsys.readouterr().out
 
@@ -264,3 +268,36 @@ def test_cli_read_card_speaker_end_to_end(
 
     assert cli_main(["speaker", "mic:spk_1"], load_env=False) == 1
     assert "at least one field" in capsys.readouterr().err
+
+
+async def test_recent_transcript_window_and_incremental_pages_do_not_skip_late_finals():
+    sessions = SessionManager()
+    ctx = sessions.create("window")
+    for start, duration, text in [
+        (1, 2, "old"),
+        (60, 30, "boundary"),
+        (199, 2, "first"),
+        (142, 3, "late"),
+        (200, 2, "draft"),
+    ]:
+        await ctx.emit_transcript(
+            track="mic",
+            seg_id=text,
+            text=text,
+            t_session=start,
+            t_start=0,
+            t_end=duration,
+            final=text != "draft",
+        )
+    app = create_app(sessions)
+    client = SidearClient("http://127.0.0.1:8765", transport=httpx.ASGITransport(app=app))
+    window = await client.get_transcript("window", recent_sec=120, final_only=False)
+    assert [s["text"] for s in window["segments"]] == ["boundary", "late", "first", "draft"]
+    page = await client.get_transcript("window", recent_sec=120, since_seq=0, limit=2)
+    assert [s["text"] for s in page["segments"]] == ["boundary", "first"]
+    page = await client.get_transcript("window", recent_sec=120, since_seq=page["last_seq"])
+    assert [s["text"] for s in page["segments"]] == ["late"]
+    await ctx.emit_transcript(track="mic", seg_id="draft", text="final", final=True)
+    change = await client.get_transcript("window", recent_sec=120, since_seq=window["last_seq"])
+    assert [s["text"] for s in change["segments"]] == ["final"]
+    await ctx.close()

@@ -157,7 +157,7 @@ uv run --frozen --extra speakers sidear serve --asr qwen
 | `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
-| `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`，每行含 `seg=<seg_id>`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`，每行含 `seg=<seg_id>`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回（每行含 `seg=<seg_id>`，替代轮询） | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | 重命名、设置角色/颜色、合并/解并说话人，或单段改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
@@ -178,9 +178,22 @@ uv run --frozen --extra speakers sidear serve --asr qwen
 uv run --frozen --extra speakers sidear serve --asr deepseek-diarized --glossary examples/math-glossary.json
 ```
 
-`serve`、`replay` 和 `mcp` 都支持 `--glossary FILE` 或环境变量 `SIDEAR_GLOSSARY`。留空即关闭。复制[示例词表](examples/math-glossary.json)，填写标准词 `term` 和常见误听 `aliases`。可用 `context` 要求同一句至少出现一个提示词。例如“梯度”和“暗点”一起出现时提示“鞍点”，单说“屏幕有暗点”不提示。
+`serve`、`replay` 和 `mcp` 都支持 `--glossary FILE` 或环境变量 `SIDEAR_GLOSSARY`。留空即关闭。复制[示例词表](examples/math-glossary.json)，填写标准词 `term` 和常见误听 `aliases`。可用 `context` 要求本句或同轨前 30 秒内的定稿至少出现一个提示词。例如“梯度”和“暗点”一起出现时提示“鞍点”，单说“屏幕有暗点”不提示。
 
 词表只在本地匹配定稿。候选词会显示在带轨道和时间的卡片里，原始字幕保持不变。导出和归档可包含命中的卡片。`sidear read --what md --no-cards` 可只看原文。两轨独立分人，新人第一次简短回应可能暂标为未知，后续发言确认后才使用新编号。
+
+会中可用 MCP `session_patch_state` 给当前会话的 `glossary` 命名空间传入 `data={"军方误差":"均方误差"}`，后续匹配时优先提示。清空用 `op="replace"` 和 `data={}`。改词会进入会话状态和已启用的归档，避免填写个人信息。关闭词表后不会产生提示。
+
+**预检、增量字幕与会后质量**
+
+桌面设置中点 **Preflight**，检查连接、当前转写模式、所选设备和回声消除配置。此操作不开麦，也无法验证云端授权和真实声音。开始后分别确认两轨音量及收音、临时字幕和定稿的更新时间。千问显式开启时会显示未发音频秒数和待定稿数。点击未判定或重叠的句子可单独改人。
+
+```bash
+sidear read --session SESSION_ID --recent-sec 120 --include-deltas --limit 500 --json
+sidear read --session SESSION_ID --what quality
+```
+
+继续读取时追加 `--since-seq N`，N 取上次的 `last_seq`。按 `seg_id` 更新临时字幕。MCP 对应 `session_get_transcript(recent_sec=120, final_only=false, limit=500)`。结束后、释放前再读一次质量报告。定稿间隔、未判定比例和疑似回声计数都不能直接当作错误率。详见[接口约定](design/app-api.md)。
 
 若需要前端热更新开发（`http://localhost:5173`，自动将 `/api` 和 `/ws` 代理至 `127.0.0.1:8765`）：
 
@@ -272,7 +285,7 @@ cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 | `GET /api/sessions/{session_id}/media/{media_id}` | 从纯内存 `MediaStore` 渐进式流式分发播报音频（`Cache-Control: no-store`、`X-Sidear-Channel`、可选 `X-Sidear-Sample-Rate`） |
 | `POST /api/sessions/{session_id}/media/stop` | 取消活跃 `MediaStore` 音频流并广播打断事件 `media.out(action="stop")`（`{channel?, media_id?}`） |
 | `GET /api/sessions/{session_id}/export?format=md\|json` | 将实时会话快照导出为渲染后的 Markdown（`text/markdown` 附件，默认；可选 `include_cards=false`）或 JSON（未知会话 `404`，非法格式 `422`） |
-| `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 9 个 Live MCP 工具：`session_get_transcript`（支持 `since_seq`/`query`）、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_get_inputs`、`session_patch_state`、`session_emit_card`（支持 `reply_to`）、`session_update_speaker`（支持可选 `seg_id` 单句改标）、`session_emit_media` |
+| `POST /mcp`（`sidear serve` 提供 Streamable HTTP，或 `sidear mcp` 提供 stdio） | `McpBridge` 提供的 9 个 Live MCP 工具：`session_get_transcript`（支持 `recent_sec`、`since_seq`、`query`）、`session_get_speakers`、`session_get_state`、`session_get_context`、`session_get_inputs`、`session_patch_state`、`session_emit_card`（支持 `reply_to`）、`session_update_speaker`（支持可选 `seg_id` 单句改标）、`session_emit_media` |
 
 ---
 

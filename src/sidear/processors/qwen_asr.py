@@ -73,11 +73,15 @@ class _Clip:
     end: int
     session_offset: float
     committed: int
+    sent: int = field(init=False)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     closed: bool = False
     incomplete: bool = False
     query: list[str] = field(default_factory=list)
     seg_id: str = field(default_factory=lambda: uuid4().hex)
+
+    def __post_init__(self) -> None:
+        self.sent = self.start
 
     def ref(self, start: int, end: int) -> AudioRef:
         return AudioRef(track=self.track, start_byte=start * 2, end_byte=end * 2)
@@ -101,6 +105,7 @@ class _Clip:
                 return
             pcm = ctx.audio.read_pcm(self.ref(pos, stop))
             yield resample_pcm16_mono(pcm, self.rate)
+            self.sent = stop
             pos = stop
             index += 1
 
@@ -110,6 +115,18 @@ class _Track:
     clips: deque[_Clip] = field(default_factory=deque)
     worker: asyncio.Task[None] | None = None
     failed: bool = False
+    pending: int = 0
+
+
+@dataclass(frozen=True)
+class _Final:
+    clip: _Clip
+    seg_id: str
+    sentence: dict[str, Any]
+    start: int
+    end: int
+    deadline: float
+    pcm: bytes | None
 
 
 class QwenASRProcessor(Processor):
@@ -119,7 +136,7 @@ class QwenASRProcessor(Processor):
     handles_health_alerts = True
     retry_base_sec = 0.5
     recovery_seconds = 20
-    split_timeout = 10.0
+    split_timeout = 5.0
     flush_timeout = 25.0
     max_waiting = 32
 
@@ -129,7 +146,15 @@ class QwenASRProcessor(Processor):
         self._emit_deltas = emit_deltas
         self._tracks: dict[str, _Track] = {}
         self._model_lock = threading.Lock()
+        self._finals: asyncio.Queue[_Final] = asyncio.Queue(maxsize=4)
+        self._labeler: asyncio.Task[None] | None = None
         self.error_count = 0
+
+    def asr_backlog(self, track: str) -> tuple[float, int]:
+        state = self._tracks.get(track)
+        if state is None:
+            return 0.0, 0
+        return sum((c.end - c.sent) / c.rate for c in state.clips), state.pending
 
     async def on_event(self, ctx: SessionContext, event: Event) -> None:
         p = event.payload
@@ -176,6 +201,7 @@ class QwenASRProcessor(Processor):
             if clip.closed and clip.committed == clip.end:
                 break
             origin = clip.committed
+            clip.sent = origin
 
             async def result(s: dict[str, Any], base: int = origin) -> None:
                 await self._result(ctx, clip, base, s)
@@ -219,43 +245,79 @@ class QwenASRProcessor(Processor):
         if private:
             clip.query.append(s["text"])
         else:
-            if final:
-                pcm = ctx.audio.read_pcm(clip.ref(start, end))
-                turns = await self._turns(ctx, pcm, clip.track, rate)
-                parts = _attributed_text(s, turns, rate, end - start)
-            else:
-                parts = [(0, end - start, _UNKNOWN, s["text"])]
-            for left, right, speaker, text in parts:
-                onset = (start + left) / rate
+            if self._emit_deltas:
+                # Make even a final-only server response readable during attribution.
                 await ctx.emit_transcript(
-                    text=text,
+                    text=s["text"],
                     track=clip.track,
-                    speaker_id=speaker,
+                    speaker_id=_UNKNOWN,
                     seg_id=clip.seg_id,
-                    t_start=onset,
-                    t_end=(start + right) / rate,
-                    t_session=clip.session_offset + onset,
-                    final=final,
+                    t_start=start / rate,
+                    t_end=end / rate,
+                    t_session=clip.session_offset + start / rate,
+                    final=False,
                     source=self.id,
                 )
-                if final:
-                    clip.seg_id = uuid4().hex
+            if final:
+                deadline = asyncio.get_running_loop().time() + self.split_timeout
+                # Pin just this sentence before a fast replay can roll the ring forward.
+                try:
+                    pcm = ctx.audio.read_pcm(clip.ref(start, end))
+                except (KeyError, IndexError):
+                    pcm = None
+                await self._finals.put(_Final(clip, clip.seg_id, s, start, end, deadline, pcm))
+                self._tracks[clip.track].pending += 1
+                clip.seg_id = uuid4().hex
+                if self._labeler is None or self._labeler.done():
+                    self._labeler = asyncio.create_task(self._label(ctx), name="qwen-speakers")
         if final:
             clip.committed = end
 
-    async def _turns(self, ctx: SessionContext, pcm: bytes, track: str, rate: int) -> list[Turn]:
-        def split() -> list[Turn]:
+    async def _label(self, ctx: SessionContext) -> None:
+        """Own one model per session. Never wait on inference in a socket reader."""
+        while not self._finals.empty():
+            item = self._finals.get_nowait()
+            clip = item.clip
+            try:
+                parts = await self._parts(ctx, item)
+                for index, (left, right, speaker, text) in enumerate(parts):
+                    onset = (item.start + left) / clip.rate
+                    await ctx.emit_transcript(
+                        text=text,
+                        track=clip.track,
+                        speaker_id=speaker,
+                        seg_id=item.seg_id if index == 0 else uuid4().hex,
+                        t_start=onset,
+                        t_end=(item.start + right) / clip.rate,
+                        t_session=clip.session_offset + onset,
+                        final=True,
+                        source=self.id,
+                    )
+            finally:
+                self._tracks[clip.track].pending -= 1
+                self._finals.task_done()
+
+    async def _parts(self, ctx: SessionContext, item: _Final) -> list[tuple[int, int, str, str]]:
+        clip = item.clip
+        length = item.end - item.start
+
+        def split(pcm: bytes) -> list[Turn]:
             # A timeout cannot cancel native inference. Never re-enter the same model.
-            if not self._model_lock.acquire(timeout=self.split_timeout):
+            if not self._model_lock.acquire(blocking=False):
                 raise TimeoutError("Speaker model busy")
             try:
-                return self._split(pcm, track, rate)
+                return self._split(pcm, clip.track, clip.rate)
             finally:
                 self._model_lock.release()
 
         try:
-            async with asyncio.timeout(self.split_timeout):
-                return await asyncio.to_thread(split)
+            if asyncio.get_running_loop().time() >= item.deadline or self._model_lock.locked():
+                raise TimeoutError("Speaker model busy")
+            if item.pcm is None:
+                raise IndexError("Audio expired before attribution")
+            async with asyncio.timeout_at(item.deadline):
+                turns = await asyncio.to_thread(split, item.pcm)
+            return _attributed_text(item.sentence, turns, clip.rate, length)
         except Exception as exc:
             logger.warning("Qwen local diarization failed (%s)", type(exc).__name__)
             await ctx.emit_card(
@@ -266,7 +328,7 @@ class QwenASRProcessor(Processor):
                 body="Captions continue without labels.",
                 ttl_sec=30,
             )
-            return []
+            return [(0, length, _UNKNOWN, item.sentence["text"])]
 
     async def _alert(self, ctx: SessionContext, state: _Track, name: str, *, failed: bool) -> None:
         state.failed = failed
@@ -328,9 +390,13 @@ class QwenASRProcessor(Processor):
                 state.clips.clear()
             elif state.worker:
                 state.worker.result()
+        if self._labeler is not None:
+            await self._labeler
 
     async def stop(self, ctx: SessionContext) -> None:
         workers = [s.worker for s in self._tracks.values() if s.worker]
+        if self._labeler is not None:
+            workers.append(self._labeler)
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)

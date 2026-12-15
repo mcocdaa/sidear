@@ -282,23 +282,25 @@ function normalizeQualitySnapshot(raw: unknown): QualitySnapshot {
   if (isObj(obj['tracks'])) {
     for (const [name, entry] of Object.entries(obj['tracks'])) {
       if (!isObj(entry)) continue;
-      const lastAudio = typeof entry['last_audio_age_sec'] === 'number' && Number.isFinite(entry['last_audio_age_sec'])
-        ? entry['last_audio_age_sec']
-        : null;
-      const lastFinal = typeof entry['last_final_age_sec'] === 'number' && Number.isFinite(entry['last_final_age_sec'])
-        ? entry['last_final_age_sec']
-        : null;
-      const failures = typeof entry['failures'] === 'number' && Number.isFinite(entry['failures'])
-        ? entry['failures']
-        : undefined;
+      const metric = (key: string) => {
+        const value = entry[key];
+        return typeof value === 'number' && Number.isFinite(value) ? value : null;
+      };
       tracks[name] = {
-        last_audio_age_sec: lastAudio,
-        last_final_age_sec: lastFinal,
-        finals: typeof entry['finals'] === 'number' && Number.isFinite(entry['finals']) ? entry['finals'] : 0,
-        speakers: typeof entry['speakers'] === 'number' && Number.isFinite(entry['speakers']) ? entry['speakers'] : 0,
-        unresolved: typeof entry['unresolved'] === 'number' && Number.isFinite(entry['unresolved']) ? entry['unresolved'] : 0,
-        ...(failures !== undefined ? { failures } : {}),
-        ...(typeof entry['stalled'] === 'boolean' ? { stalled: entry['stalled'] } : {}),
+        last_audio_age_sec: metric('last_audio_age_sec'),
+        last_delta_age_sec: metric('last_delta_age_sec'),
+        last_final_age_sec: metric('last_final_age_sec'),
+        queued_audio_sec: metric('queued_audio_sec'),
+        pending_finals: metric('pending_finals'),
+        finals: metric('finals') ?? 0,
+        speakers: metric('speakers') ?? 0,
+        unresolved: metric('unresolved') ?? 0,
+        short_finals: metric('short_finals') ?? 0,
+        short_unresolved: metric('short_unresolved') ?? 0,
+        possible_echoes: metric('possible_echoes') ?? 0,
+        stalls: metric('stalls') ?? 0,
+        failures: metric('failures') ?? 0,
+        stalled: entry['stalled'] === true,
       };
     }
   }
@@ -599,13 +601,6 @@ export class SidearClient {
     if (!res.ok) throw this.toRequestError(res, 'read session snapshot');
     if (!isObj(res.body)) throw new Error('Invalid session snapshot response.');
     return res.body as unknown as SessionSnapshot;
-  }
-
-  async readAsrMode(signal: AbortSignal): Promise<string | undefined> {
-    const res = await this.requestRaw('GET', this.sessionApiPath('/snapshot'), { signal });
-    if (!res.ok || !isObj(res.body)) return undefined;
-    const mode = res.body['asr_mode'];
-    return typeof mode === 'string' ? mode : undefined;
   }
 
   async checkHealth(signal?: AbortSignal, override?: RequestTargetOverride): Promise<HealthResponse> {

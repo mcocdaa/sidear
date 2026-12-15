@@ -13,7 +13,7 @@ from sidear.core.audio_buffer import resample_pcm16_mono
 # Unit-vector cosine scores. Short clips carry less speaker evidence; a clear
 # lead over a *second* enrolled voice can corroborate a weak absolute match.
 _PROFILE_MATCH = 0.60
-_SINGLE_PROFILE_MATCH = 0.50
+_CAUTIOUS_MATCH = 0.50
 _RELATIVE_MATCH = 0.40
 _CLEAR_LEAD = 0.18
 _AMBIGUITY_MARGIN = 0.04
@@ -24,6 +24,15 @@ _PENDING_TURNS = 4
 _MIN_OVERLAP_SECONDS = 0.35
 _SCAN_DISTANCE = 0.43
 _CHANGE_DISTANCE = 0.45
+
+
+def _rank_voices(
+    vector: tuple[float, ...], profiles: list[tuple[float, ...]]
+) -> list[tuple[float, int]]:
+    return sorted(
+        ((math.sumprod(vector, p) / math.hypot(*p), i) for i, p in enumerate(profiles)),
+        reverse=True,
+    )
 
 
 class LocalSpeakerTurns:
@@ -70,6 +79,25 @@ class LocalSpeakerTurns:
         size = len(pcm) // 2
         if not size:
             return []
+        if size <= 9 * sample_rate:
+            return self._split_window(pcm, track, sample_rate)
+
+        # Longer native diarization calls hold the Python GIL even in a worker thread.
+        # Balance the windows so the last few syllables never form a tiny extra clip.
+        count = math.ceil(size / (5 * sample_rate))
+        turns: list[tuple[int, int, str]] = []
+        for i in range(count):
+            left, right = size * i // count, size * (i + 1) // count
+            window = self._split_window(pcm[2 * left : 2 * right], track, sample_rate)
+            for a, b, speaker in window:
+                if turns and turns[-1][2] == speaker:
+                    turns[-1] = (turns[-1][0], left + b, speaker)
+                else:
+                    turns.append((left + a, left + b, speaker))
+        return turns
+
+    def _split_window(self, pcm: bytes, track: str, sample_rate: int) -> list[tuple[int, int, str]]:
+        size = len(pcm) // 2
         model_rate = self._diarizer.sample_rate
         if sample_rate != model_rate:
             pcm = resample_pcm16_mono(pcm, sample_rate, model_rate)
@@ -127,7 +155,7 @@ class LocalSpeakerTurns:
                 slices.append((left, right, frozenset((label,))))
 
         if not slices:
-            return [(0, size, "spk_unknown")]
+            return [(0, size, self._short_reply(audio, track, model_rate))]
         concurrent = [
             active
             for start, end, active in slices
@@ -159,9 +187,28 @@ class LocalSpeakerTurns:
             turns.append((start if turns else 0, end, speaker))
         if not turns:
             return [(0, size, "spk_unknown")]
+        if len(turns) == 1 and turns[0][2] == "spk_unknown" and len(intervals) == 1:
+            # Segmentation often trims a short answer below the embedding minimum.
+            return [(0, size, self._short_reply(audio, track, model_rate))]
         start, _, speaker = turns[-1]
         turns[-1] = (start, size, speaker)
         return turns
+
+    def _short_reply(self, audio: array.array, track: str, rate: int) -> str:
+        """A missed or clipped short turn can corroborate an existing voice, never teach it."""
+        profiles = self._profiles.get(track)
+        if not profiles or len(audio) > 2 * rate:
+            return "spk_unknown"
+        vector = self._embedding(audio, rate)
+        if not vector:
+            return "spk_unknown"
+        scores = _rank_voices(vector, profiles)
+        best, index = scores[0]
+        if len(scores) == 1:
+            confident = best >= _PROFILE_MATCH
+        else:
+            confident = best >= _CAUTIOUS_MATCH and best - scores[1][0] >= _CLEAR_LEAD
+        return f"spk_{index + 1}" if confident else "spk_unknown"
 
     def _embedding(self, samples: array.array, rate: int) -> tuple[float, ...]:
         if len(samples) < rate * 0.4:
@@ -261,10 +308,7 @@ class LocalSpeakerTurns:
             vector = vectors[key]
             if not vector:
                 continue
-            scores = sorted(
-                ((math.sumprod(vector, p) / math.hypot(*p), i) for i, p in enumerate(profiles)),
-                reverse=True,
-            )
+            scores = _rank_voices(vector, profiles)
             best = scores[0][0] if scores else -1.0
             lead = best - scores[1][0] if len(scores) > 1 else 0.0
             # With just one reference a long, distinct reply cannot use a
@@ -277,8 +321,10 @@ class LocalSpeakerTurns:
                 # Uncertain matches do not imply a new person.
                 if len(scores) > 1 and lead < _AMBIGUITY_MARGIN:
                     continue
-                minimum = _SINGLE_PROFILE_MATCH if len(scores) == 1 else _PROFILE_MATCH
-                if best >= minimum or (best >= _RELATIVE_MATCH and lead >= _CLEAR_LEAD):
+                minimum = _CAUTIOUS_MATCH if len(scores) == 1 else _PROFILE_MATCH
+                # A large lead over an unrelated voice alone cannot identify a short reply.
+                relative = _CAUTIOUS_MATCH if seconds[key] < _ENROLL_SECONDS else _RELATIVE_MATCH
+                if best >= minimum or (best >= relative and lead >= _CLEAR_LEAD):
                     proposals.append((best, key, scores[0][1]))
                 continue
             if seconds[key] < _MIN_VOICE_SECONDS:

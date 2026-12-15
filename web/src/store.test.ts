@@ -18,6 +18,7 @@ import {
 } from './client.ts';
 import {
   DEFAULT_DESKTOP_CONFIG,
+  captureWarnings,
   createHostBridge,
   createIdleTelemetry,
   describeDesktopPairingState,
@@ -39,6 +40,8 @@ import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,
   SidearStore,
+  describeTrack,
+  isUnassigned,
   extractQualityAlerts,
   isFaultAlertCard,
   parseServerCapabilities,
@@ -2503,8 +2506,8 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
       const snap: QualitySnapshot = {
         diagnostics: true,
         tracks: {
-          sys: { last_audio_age_sec: 0.2, last_final_age_sec: 34.5, finals: 10, speakers: 2, unresolved: 1, failures: 2, stalled: true },
-          mic: { last_audio_age_sec: 0.1, last_final_age_sec: 1.2, finals: 8, speakers: 1, unresolved: 0, failures: 0, stalled: false },
+          sys: { ...metrics, last_audio_age_sec: 0.2, last_final_age_sec: 34.5, finals: 10, speakers: 2, unresolved: 1, failures: 2, stalled: true },
+          mic: { ...metrics, last_audio_age_sec: 0.1, last_final_age_sec: 1.2, finals: 8, speakers: 1, unresolved: 0, failures: 0, stalled: false },
         },
         markers: [
           { marker_id: 'm1', reason: 'manual', seg_id: null, status: 'saved' },
@@ -2555,6 +2558,8 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
   const quality = await client.fetchQuality();
   assert.ok(quality);
   store.setQuality(quality);
+  assert.equal(store.quality?.tracks.sys?.pending_finals, 2);
+  assert.equal(store.quality?.tracks.mic?.queued_audio_sec, 0.3);
   assert.equal(store.quality?.markers[0]?.status, 'saved');
   assert.equal(store.quality?.markers[1]?.status, 'failed');
 
@@ -2571,7 +2576,7 @@ test('POST /api/sessions/{id}/markers (202/409/410/429) and QualitySnapshot stal
   assert.deepEqual(
     extractQualityAlerts({
       diagnostics: true,
-      tracks: { sys: { last_audio_age_sec: 0.1, last_final_age_sec: 0.4, finals: 11, speakers: 2, unresolved: 1, failures: 0, stalled: false } },
+      tracks: { sys: { ...metrics, failures: 0, stalled: false } },
       markers: [],
     }),
     [],
@@ -2989,4 +2994,38 @@ test('Shared redeemBrowserPairCode persists ?session= for both #pair= link and m
   );
   assert.equal(desktopUrl, null);
   assert.equal(desktopNav.historyLog.length, 0);
+});
+
+const metrics = {
+  last_audio_age_sec: 0.1, last_delta_age_sec: 0.2, last_final_age_sec: 47, finals: 11,
+  speakers: 2, unresolved: 1, short_finals: 4, short_unresolved: 1, stalls: 0,
+  failures: 0, stalled: false, possible_echoes: 1, queued_audio_sec: 0.3, pending_finals: 2,
+};
+
+test('progress distinguishes a growing draft from a stall, report separates guesses and gaps', () => {
+  assert.match(describeTrack(metrics, false), /draft 0s · final 47s · 0.3s queued · 2 pending/);
+  assert.ok(!/pending|queued/.test(describeTrack({ ...metrics, queued_audio_sec: null, pending_finals: null }, false)));
+  assert.match(describeTrack(metrics, true), /1 unresolved \(1\/4 short\).*1 possible echoes.*0 gaps/);
+  assert.deepEqual(extractQualityAlerts({ diagnostics: false, tracks: { sys: metrics }, markers: [] }), []);
+  const store = new SidearStore('demo');
+  store.applySnapshot(runningSnapshot());
+  store.setQuality({ diagnostics: false, tracks: { sys: metrics }, markers: [] });
+  store.applySnapshot(runningSnapshot({ status: 'finished' }));
+  assert.equal(store.quality, null);
+  store.dispose();
+  assert.equal(isUnassigned('mic:spk_unknown'), true);
+  assert.equal(isUnassigned('sys:spk_overlap'), true);
+  assert.equal(isUnassigned('sys:spk_2'), false);
+});
+
+test('preflight accepts new ASR modes and warns on missing devices and disabled AEC', () => {
+  const config = { ...DEFAULT_DESKTOP_CONFIG, mic: true, sys: true, aec: true };
+  const devices: AudioDevice[] = [
+    { kind: 'loopback', id: 'a', name: 'Out', is_default: true },
+    { kind: 'mic', id: 'b', name: 'In', is_default: true },
+  ];
+  assert.deepEqual(captureWarnings(config, devices, 'example-asr'), []);
+  assert.deepEqual(captureWarnings({ ...config, aec: false, mic_device: 'gone' }, devices, 'none'), [
+    'No running ASR detected.', 'Check microphone.', 'Echo cancellation is off.',
+  ]);
 });

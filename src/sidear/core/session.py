@@ -233,6 +233,11 @@ class SessionContext:
         t_val = seg.t_session if seg.t_session is not None else seg.t_start
         return (t_val, seg.seq)
 
+    @staticmethod
+    def _segment_end(seg: TranscriptSegment) -> float:
+        onset = seg.t_session if seg.t_session is not None else seg.t_start
+        return onset + max(0.0, seg.t_end - seg.t_start)
+
     def get_segments(
         self,
         *,
@@ -242,12 +247,19 @@ class SessionContext:
         resolve_speakers: bool = True,
         since_seq: int | None = None,
         query: str | None = None,
+        recent_sec: int | None = None,
     ) -> list[TranscriptSegment]:
         """Query transcript segments sorted chronologically by ``(t_session, seq)``."""
         if limit is not None and limit < 0:
             raise ValueError(f"limit must be >= 0, got {limit}")
         if since_seq is not None and since_seq < 0:
             raise ValueError(f"since_seq must be >= 0, got {since_seq}")
+        cutoff = None
+        if recent_sec is not None:
+            if recent_sec <= 0:
+                raise ValueError("recent_sec must be positive")
+            latest = max(map(self._segment_end, self._segments.values()), default=0.0)
+            cutoff = max(self._last_elapsed, latest) - recent_sec
         target_spk = self.speakers.resolve(speaker_id) if speaker_id is not None else None
         needle = query.casefold() if query else ""
         result: list[TranscriptSegment] = []
@@ -255,6 +267,8 @@ class SessionContext:
             if final_only and not seg.is_final:
                 continue
             if since_seq is not None and seg.seq <= since_seq:
+                continue
+            if cutoff is not None and self._segment_end(seg) < cutoff:
                 continue
             if needle and needle not in seg.text.casefold():
                 continue
@@ -278,16 +292,25 @@ class SessionContext:
         speaker_id: str | None = None,
         since_seq: int | None = None,
         query: str | None = None,
+        recent_sec: int | None = None,
     ) -> dict[str, Any]:
-        """Return speaker-enriched transcript segments and current bus cursor."""
+        """Return speaker-enriched segments and a safe cursor for the next read."""
+        paging = since_seq is not None and limit is not None and limit > 0
         segments = self.get_segments(
             final_only=final_only,
-            limit=limit,
+            limit=None if paging else limit,
             speaker_id=speaker_id,
             resolve_speakers=True,
             since_seq=since_seq,
             query=query,
+            recent_sec=recent_sec,
         )
+        cursor = self.bus.last_seq
+        if paging and limit is not None and len(segments) > limit:
+            # A delayed final on the other track can have an earlier speech onset.
+            segments = sorted(segments, key=lambda seg: seg.seq)[:limit]
+            cursor = segments[-1].seq
+            segments.sort(key=self._segment_sort_key)
         enriched: list[dict[str, Any]] = []
         for seg in segments:
             row = seg.model_dump()
@@ -297,7 +320,7 @@ class SessionContext:
             enriched.append(row)
         return {
             "session_id": self.session_id,
-            "last_seq": self.bus.last_seq,
+            "last_seq": cursor,
             "count": len(enriched),
             "segments": enriched,
         }

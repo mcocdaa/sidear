@@ -82,12 +82,39 @@ export type SessionStatus = 'running' | 'finishing' | 'finished';
 
 export interface QualityTrackMetrics {
   last_audio_age_sec: number | null;
+  last_delta_age_sec: number | null;
   last_final_age_sec: number | null;
+  queued_audio_sec: number | null;
+  pending_finals: number | null;
+  possible_echoes: number;
+  stalls: number;
+  short_finals: number;
+  short_unresolved: number;
   finals: number;
   speakers: number;
   unresolved: number;
   failures?: number;
   stalled?: boolean;
+}
+
+export function describeTrack(stats: QualityTrackMetrics, finished: boolean): string {
+  if (finished) return [
+    `${stats.finals} final`, `${stats.speakers} speakers`,
+    `${stats.unresolved} unresolved (${stats.short_unresolved}/${stats.short_finals} short)`,
+    `${stats.possible_echoes} possible echoes`, `${stats.stalls} stalls`, `${stats.failures} gaps`,
+  ].join(' · ');
+  const age = (s: number | null) => s == null ? '—' : `${Math.floor(s)}s`;
+  const fields = [
+    `Audio ${age(stats.last_audio_age_sec)}`, `draft ${age(stats.last_delta_age_sec)}`,
+    `final ${age(stats.last_final_age_sec)}`,
+  ];
+  if (stats.queued_audio_sec != null) fields.push(`${stats.queued_audio_sec.toFixed(1)}s queued`);
+  if (stats.pending_finals != null) fields.push(`${stats.pending_finals} pending`);
+  return fields.join(' · ');
+}
+
+export function isUnassigned(id: string): boolean {
+  return /(?:^|:)spk_(unknown|overlap)$/.test(id);
 }
 
 export interface QualityMarker {
@@ -498,6 +525,11 @@ export class SidearStore {
 
   applySnapshot(snap: SessionSnapshot): void {
     const nextSessionId = snap.session_id || this.sessionId;
+    if (snap.status === 'finished' && this.sessionStatus !== 'finished') {
+      // Render the drained report only after its final poll, never relabel live counters.
+      this.quality = null;
+      this.qualitySig = '';
+    }
     if (nextSessionId !== this.sessionId) {
       this.dismissed.clear();
       this.activeMedia = null;

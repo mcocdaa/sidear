@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import type { SidearClient } from './client.ts';
 import { IconClose } from './icons.tsx';
 import { bindDialogLightDismiss } from './overlay.ts';
-import { SPEAKER_PALETTE, type SidearStore } from './store.ts';
+import { isUnassigned, SPEAKER_PALETTE, type SidearStore } from './store.ts';
 
 const SWATCH_NAMES = new Map<string, string>([
   ['#3b82f6', 'Blue'], ['#10b981', 'Green'], ['#f59e0b', 'Amber'], ['#ec4899', 'Pink'],
@@ -48,7 +48,8 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
 
   const busy = busyAction !== null;
   const aliases = store.getAliasesFor(targetId);
-  const others = store.getActiveSpeakers().filter((s) => s.speaker_id !== targetId);
+  const unassigned = isUnassigned(targetId);
+  const others = store.getActiveSpeakers().filter((s) => s.speaker_id !== targetId && !isUnassigned(s.speaker_id));
   const inPalette = SPEAKER_PALETTE.some((hex) => hex.toLowerCase() === initial.color.toLowerCase());
   const palette: readonly string[] = inPalette ? SPEAKER_PALETTE : [initial.color, ...SPEAKER_PALETTE];
   const segTrack = trimmedSegId ? store.segments.find((s) => s.seg_id === trimmedSegId)?.track ?? '' : '';
@@ -79,7 +80,7 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
     if (dlg && !dlg.open) {
       dlg.returnValue = '';
       dlg.showModal();
-      if (hasSegment && initialFocus === 'segment') {
+      if (hasSegment && (initialFocus === 'segment' || unassigned)) {
         if (others.length > 0) segSelectRef.current?.focus();
         else newSpkRef.current?.focus();
       } else {
@@ -223,6 +224,9 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
             </form>
           )}
 
+          {unassigned ? (
+            <p class="muted">Unknown and overlapping voices may be different people. Assign this sentence individually.</p>
+          ) : (
           <form onSubmit={onSubmit} class={hasSegment ? 'flat-section flat-section-divided' : 'flat-section'}>
             {hasSegment && <h2 class="section-label">Speaker Profile</h2>}
             <div class="dialog-meta">
@@ -281,6 +285,7 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
               </button>
             </div>
           </form>
+          )}
         </div>
       </div>
     </dialog>

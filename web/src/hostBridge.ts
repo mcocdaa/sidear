@@ -9,6 +9,18 @@ export interface AudioDevice {
   is_default: boolean;
 }
 
+export function captureWarnings(config: DesktopConfig, devices: AudioDevice[], mode: string): string[] {
+  const warnings = [];
+  if (!mode || mode === 'none') warnings.push('No running ASR detected.');
+  if (!config.sys && !config.mic) warnings.push('Select an audio source.');
+  const visible = (kind: AudioDeviceKind, id?: string | null) =>
+    devices.some((device) => device.kind === kind && (!id || id === device.id));
+  if (config.sys && !visible('loopback', config.sys_device)) warnings.push('Check system audio device.');
+  if (config.mic && !visible('mic', config.mic_device)) warnings.push('Check microphone.');
+  if (config.sys && config.mic && !config.aec) warnings.push('Echo cancellation is off.');
+  return warnings;
+}
+
 export type TrackState = 'idle' | 'healthy' | 'reopening' | 'failed';
 
 export interface TrackTelemetry {

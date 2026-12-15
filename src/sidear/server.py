@@ -368,6 +368,7 @@ def create_app(
         speaker_id: str | None = Query(default=None),
         since_seq: int | None = Query(default=None, ge=0),
         query: str | None = Query(default=None),
+        recent_sec: int | None = Query(default=None, gt=0),
     ) -> dict[str, Any]:
         return _require_session(session_id).transcript_payload(
             final_only=final_only,
@@ -375,6 +376,7 @@ def create_app(
             speaker_id=speaker_id,
             since_seq=since_seq,
             query=query,
+            recent_sec=recent_sec,
         )
 
     @app.get("/api/sessions/{session_id}/export", response_model=None)

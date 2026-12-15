@@ -17,6 +17,7 @@ from sidear.client import (
     default_server_url,
     default_session_id,
     format_inputs,
+    format_quality,
     format_speakers,
     format_state,
     format_transcript,
@@ -293,6 +294,14 @@ async def _run_read(args: argparse.Namespace) -> int:
         else:
             print("\n".join(sessions) if sessions else "No active sessions.")
         return 0
+    if what == "quality":
+        data = await client.get_quality(session_id)
+        print(
+            json.dumps(data, ensure_ascii=False, indent=2)
+            if args.as_json
+            else format_quality(session_id, data)
+        )
+        return 0
     if what == "transcript":
         data = await client.get_transcript(
             session_id,
@@ -301,6 +310,7 @@ async def _run_read(args: argparse.Namespace) -> int:
             speaker_id=args.speaker,
             since_seq=args.since_seq,
             query=args.query,
+            recent_sec=args.recent_sec,
         )
         if args.as_json:
             print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -490,18 +500,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"sidear {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    asr_help = (
-        "qwen streams Qwen 3.1 captions with local speaker labels. "
-        "xfyun streams captions with cloud speaker labels. deepseek transcribes speech "
-        "segments. deepseek-diarized splits turns locally before DeepSeek transcription. "
-        f"mock emits test captions. Default: {providers.DEFAULT_ASR}. No automatic fallback."
-    )
-    speaker_setup = (
-        "--asr qwen needs DASHSCOPE_API_KEY. Optional QWEN_ASR_HOTWORDS are comma-separated\n"
-        "and sent to Qwen. deepseek-diarized needs DEEPSEEK_API_KEY. Both need segmentation.onnx\n"
-        "and embedding.onnx, in ~/.local/share/sidear/models. Set SIDEAR_SPEAKER_MODELS\n"
-        "to use another model directory."
-    )
     p_serve = sub.add_parser(
         "serve",
         help="Serve live captions, the HTTP API, and MCP over HTTP.",
@@ -511,8 +509,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Start a server with local speaker labels\n"
-            "  uv run --frozen --extra speakers sidear serve --asr deepseek-diarized\n"
-            f"{speaker_setup}\n\n"
+            f"  uv run --frozen --extra speakers sidear serve --asr {providers.DEFAULT_ASR}\n"
+            f"{providers.ASR_SETUP}\n\n"
             "Capture system sound and microphone in a second terminal on the audio host\n"
             "  Windows PowerShell\n"
             "    .\\sidear-io-windows-x86_64.exe --sys --mic --no-play --no-ptt\n"
@@ -534,7 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--asr",
         choices=(*providers.ASR_MODES, "none"),
         default=providers.DEFAULT_ASR,
-        help=f"{asr_help} Set none to disable transcription.",
+        help=f"{providers.ASR_HELP} Set none to disable transcription.",
     )
     p_serve.add_argument("--replay", type=Path, default=None, help="Optional WAV to replay.")
     p_serve.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
@@ -610,8 +608,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Replay a local WAV and print its captions at 1x speed by default.",
         epilog=(
             "Replay a WAV with local speaker labels\n"
-            "  uv run --frozen --extra speakers sidear replay sample.wav --asr deepseek-diarized\n"
-            f"{speaker_setup}\n"
+            "  uv run --frozen --extra speakers sidear replay sample.wav "
+            f"--asr {providers.DEFAULT_ASR}\n"
+            f"{providers.ASR_SETUP}\n"
             "For browser captions, use sidear serve --replay sample.wav."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -631,8 +630,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Give a stdio client a WAV replay with local speaker labels\n"
             "  uv run --frozen --extra speakers sidear mcp --replay sample.wav "
-            "--asr deepseek-diarized\n"
-            f"{speaker_setup}"
+            f"--asr {providers.DEFAULT_ASR}\n"
+            f"{providers.ASR_SETUP}"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -642,7 +641,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--asr",
             choices=providers.ASR_MODES,
             default=providers.DEFAULT_ASR,
-            help=f"Transcription for WAV replay. {asr_help}",
+            help=f"Transcription for WAV replay. {providers.ASR_HELP}",
         )
     p_mcp.add_argument("--fast", action="store_true", help="Replay WAV without 1x pacing.")
 
@@ -652,9 +651,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_read.add_argument(
         "--what",
-        choices=["transcript", "md", "speakers", "state", "inputs", "sessions"],
+        choices=["transcript", "md", "speakers", "state", "inputs", "sessions", "quality"],
         default="transcript",
         help="Resource to read (default: transcript).",
+    )
+    p_read.add_argument(
+        "--recent-sec",
+        type=int,
+        help="Read the last N seconds of the session timeline (e.g. 120).",
     )
     p_read.add_argument(
         "--since-seq",

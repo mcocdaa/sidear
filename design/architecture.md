@@ -45,7 +45,7 @@ flowchart TD
     S --> S2["自定义 Source 插件 (扩展本地/远端音频流)"]
 
     P["基类: Processor (统一 Gate: 过滤/冷却/单飞)"]
-    P --> P1["ASRProcessor (DeepSeekASR + LocalSpeakerTurns / XfyunASR / MockASR)"]
+    P --> P1["ASR Processor + 可选本地分人"]
     P --> P2["AudioLLMProcessor (路线图: 订阅 audio -> 直出卡片/解说)"]
     P --> P3["LLMProcessor (BYO Fast API: notes / qa / secretary)"]
     P --> P4["AgentProcessor (只读隔离沙箱 Codex 慢轨代理)"]
@@ -144,14 +144,14 @@ class Sink(ABC):
 
 ### 4.3 CLI 单一机制契约
 
-转写默认使用 `deepseek-diarized`。选择供应商、关闭转写、装配会话与迁移步骤见[服务端边界](server-boundaries.md)。
+启用的转写插件和默认值见 `sidear help serve`。选择供应商、关闭转写、装配会话与迁移步骤见[服务端边界](server-boundaries.md)。
 
 | 命令 | 职责 | 参数契约 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与 `--replay WAV` 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | 纯本地 CLI 回放（`FileReplaySource -> Core -> ASR -> CliSubtitleSink`，不启动 HTTP 服务） | `[--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | 纯 `stdio` MCP 服务（供 `agy` / `codex` 接入；Streamable HTTP `/mcp` 统一使用 `sidear serve`） | `[--session default] [--replay WAV] [--asr xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
-| `sidear read` | 薄 HTTP 客户端：读取实时转写（含 `seg=<seg_id>`）、Markdown、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与 `--replay WAV` 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr MODE] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（`FileReplaySource -> Core -> ASR -> CliSubtitleSink`，不启动 HTTP 服务） | `[--asr MODE] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` MCP 服务（供 `agy` / `codex` 接入；Streamable HTTP `/mcp` 统一使用 `sidear serve`） | `[--session default] [--replay WAV] [--asr MODE] [--fast] [--context KEY=PATH]` |
+| `sidear read` | 薄 HTTP 客户端：读取实时转写（含 `seg=<seg_id>`）、Markdown、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回 | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | 改名、设置角色/颜色、合并/解并说话人，或单句改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |

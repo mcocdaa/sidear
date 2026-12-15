@@ -170,3 +170,26 @@ def test_version_single_source_of_truth() -> None:
         cargo_ver = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
         assert cargo_ver == desktop_ver, manifest
         assert str(Version(cargo_ver)) == py_ver, manifest
+
+
+def test_unselected_processors_stay_unloaded() -> None:
+    import subprocess
+    import sys
+
+    # Fresh process, unaffected by test discovery importing other plugins.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from sidear.composition import ServeConfig, build_runtime
+from sidear.providers import select_asr
+for mode in ("none", "mock"):
+    build_runtime(ServeConfig(asr_factory=select_asr(mode)))
+    loaded = {m for m in sys.modules if m.startswith("sidear.processors.")}
+    assert loaded == ({"sidear.processors.mock_asr"} if mode == "mock" else set()), loaded
+""",
+        ],
+        check=True,
+    )

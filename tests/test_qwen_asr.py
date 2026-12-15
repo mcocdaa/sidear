@@ -307,7 +307,7 @@ async def test_missing_speaker_evidence_preserves_original(install):
     opened = install(lambda: Socket([sentence("原文，OK！"), sentence("二。", 100, 200)]))
 
     def split(pcm, track, rate):
-        if not ctx.segments:
+        if not ctx.get_segments(final_only=True):
             raise RuntimeError("local model error")
         return [(0, 800, "spk_1"), (800, 1600, "spk_2")]
 
@@ -394,3 +394,120 @@ async def test_reconnect_bounds_replay_and_keeps_absolute_timestamps(install):
         assert SessionQuality.find(rt).snapshot()["tracks"]["sys"]["failures"] == 1
     finally:
         await rt.stop()
+
+
+async def test_slow_labels_do_not_stop_live_drafts_interruptions_or_last_sentence():
+    import threading
+
+    unblock = threading.Event()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    previews_sent = asyncio.Event()
+    calls = []
+
+    def slow(pcm, track, rate):
+        calls.append(track)
+        loop.call_soon_threadsafe(started.set)
+        unblock.wait(timeout=2)
+        return one_voice(pcm, track, rate)
+
+    class Stream:
+        async def run(self, frames, on_sentence):
+            audio = b"".join([frame async for frame in frames])
+            if audio == FRAME:
+                await started.wait()
+                await on_sentence(sentence("插话"))
+                return
+            await on_sentence(sentence("第一句"))
+            await started.wait()
+            await on_sentence(sentence("还在", 100, None))
+            await on_sentence(sentence("还在更新", 100, None))
+            previews_sent.set()
+            await finish.wait()
+            await on_sentence(sentence("还在更新，最后一句。", 100, 300))
+
+    finish = asyncio.Event()
+    ctx = SessionContext()
+    proc = QwenASRProcessor(Stream(), slow)
+    proc.split_timeout = 0.3
+    rt = SidearRuntime(ctx).add_processor(proc)
+    SessionQuality.attach(rt)
+    await rt.start()
+    try:
+        async with asyncio.timeout(1.5):
+            await ctx.push_audio("sys", FRAME * 3)
+            await ctx.end_track("sys")
+            await ctx.push_audio("mic", FRAME)
+            await ctx.end_track("mic")
+            await previews_sent.wait()
+            while not proc.asr_backlog("mic")[1]:
+                await asyncio.sleep(0)
+            assert {s.text for s in ctx.segments if not s.is_final} == {
+                "第一句",
+                "插话",
+                "还在更新",
+            }
+            await ctx.bus.drain()
+            monitor = SessionQuality.find(rt)
+            stats = monitor.snapshot()["tracks"]
+            assert stats["mic"]["pending_finals"] == stats["sys"]["pending_finals"] == 1
+            assert stats["sys"]["last_delta_age_sec"] is not None
+            finish.set()
+            await rt.wait_sources_and_flush()
+            assert [s.text for s in ctx.get_segments() if s.track == "sys"] == [
+                "第一句",
+                "还在更新，最后一句。",
+            ]
+            assert len(ctx.segments) == 3
+            assert all(s.is_final and s.speaker_id.endswith(":spk_unknown") for s in ctx.segments)
+            assert calls == ["sys"]
+            assert all(
+                m["pending_finals"] == m["failures"] == 0
+                for m in monitor.snapshot()["tracks"].values()
+            )
+    finally:
+        finish.set()
+        unblock.set()
+        await rt.stop()
+
+
+async def test_cloud_heartbeat_and_repeated_preview_are_not_caption_progress(install):
+    replies = [
+        sentence("草稿", end=None),
+        {"heartbeat": True},
+        sentence("草稿", end=None),
+        sentence("更新", end=None),
+        sentence("更新"),
+    ]
+    install(lambda: Socket(replies))
+    received = []
+
+    async def audio():
+        yield FRAME
+
+    async def result(s):
+        received.append((s["text"], s["sentence_end"]))
+
+    await QwenStream("test").run(audio(), result)
+    assert received == [("草稿", False), ("更新", False), ("更新", True)]
+
+
+async def test_watchdog_ignores_silence_but_interrupts_continuous_speech(install):
+    opened = install(lambda: Socket([]))
+    stream = QwenStream("test")
+    stream.speech_timeout = 0.02
+
+    async def frames():
+        yield bytes(len(FRAME))
+        await asyncio.sleep(0.04)
+        yield FRAME
+        await asyncio.sleep(0.04)
+        yield FRAME
+
+    async def unexpected(_sentence):
+        pytest.fail("no transcript expected")
+
+    with pytest.raises(TimeoutError, match="No ASR progress"):
+        await stream.run(frames(), unexpected)
+    assert opened[0].sent == [bytes(len(FRAME)), FRAME]
+    assert opened[0].closed

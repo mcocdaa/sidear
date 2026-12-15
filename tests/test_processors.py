@@ -2157,3 +2157,19 @@ async def test_mcp_bridge_l0_tools_and_filters() -> None:
     assert stopped_all["media"]["channel"] == ""
     assert w2.cancelled is True
     await sessions.close_all()
+
+
+async def test_mcp_recent_transcript_keeps_changing_preview_by_id():
+    sessions = SessionManager()
+    ctx = sessions.create("window")
+    bridge = McpBridge(sessions, default_session_id="window")
+    await ctx.emit_transcript(track="sys", t_session=1, text="old")
+    await ctx.emit_transcript(track="sys", t_session=122, text="partial", final=False, seg_id="s")
+    params = {"final_only": False, "recent_sec": 120}
+    first = _decode_tool_json(await bridge.mcp.call_tool("session_get_transcript", params))
+    assert [s["text"] for s in first["segments"]] == ["partial"]
+    await ctx.emit_transcript(track="sys", t_session=122, text="updated", final=False, seg_id="s")
+    params["since_seq"] = first["last_seq"]
+    second = _decode_tool_json(await bridge.mcp.call_tool("session_get_transcript", params))
+    assert [s["text"] for s in second["segments"]] == ["updated"]
+    await ctx.close()

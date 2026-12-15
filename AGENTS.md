@@ -6,6 +6,8 @@ Sidear (an ear sidecar) is a local-first, remote-capable **real-time audio-seman
 
 Follow [the server extension boundaries](design/server-boundaries.md). Keep provider selection in composition, access decisions in policy, and persistence behind replaceable stores. For structural or public contract changes, write the design first and commit the implementation, documentation and contract tests together. Test doubles stay in tests. Use explicit offline mode for demos. Keep one canonical configuration and migrate callers together. Remove superseded arguments, aliases and implicit selection.
 
+Keep the kernel and clients provider-independent. Add business features only for an explicit use case and place each policy in its owning plugin. A disabled plugin must require no imports, models, credentials, or network calls. Use the ASR catalog for help and the session's declared mode for display.
+
 Read [design/architecture.md](design/architecture.md) for the single-path kernel contract, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, non-negotiable invariants (Single Playback Authority, `ambient`/`query` boundary, `MediaStore` preemption, read-only agent sandbox), and verified platform constraints, and [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) for v0.3.1 capture recovery, ASR hardening, unified fault alerting, and frontend sync contracts before modifying architecture or adding capabilities.
 
 - **Honest layering, zero dual paths, no fake inheritance**:

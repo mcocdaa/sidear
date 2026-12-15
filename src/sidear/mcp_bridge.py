@@ -63,8 +63,11 @@ class McpBridge:
             speaker_id: str | None = None,
             since_seq: int | None = None,
             query: str | None = None,
+            recent_sec: int | None = None,
         ) -> dict[str, Any]:
-            """Read recent transcript segments from a live Sidear session."""
+            """Read a transcript window. For live updates set final_only=False,
+            recent_sec=120, then pass last_seq as since_seq and upsert by seg_id.
+            """
             ctx = self._get_session(session_id)
             return ctx.transcript_payload(
                 final_only=final_only,
@@ -72,6 +75,7 @@ class McpBridge:
                 speaker_id=speaker_id,
                 since_seq=since_seq,
                 query=query,
+                recent_sec=recent_sec,
             )
 
         @self.mcp.tool()

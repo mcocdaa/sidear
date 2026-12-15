@@ -167,6 +167,7 @@ class SidearClient:
         speaker_id: str | None = None,
         since_seq: int | None = None,
         query: str | None = None,
+        recent_sec: int | None = None,
     ) -> dict[str, Any]:
         sid = quote(session_id, safe="")
         params: dict[str, Any] = {
@@ -177,11 +178,18 @@ class SidearClient:
             params["speaker_id"] = speaker_id
         if since_seq is not None:
             params["since_seq"] = since_seq
+        if recent_sec is not None:
+            params["recent_sec"] = recent_sec
         if query is not None:
             params["query"] = query
         resp = await self._request(
             "GET", f"/api/sessions/{sid}/transcript", session_id=session_id, params=params
         )
+        return dict(resp.json())
+
+    async def get_quality(self, session_id: str) -> dict[str, Any]:
+        sid = quote(session_id, safe="")
+        resp = await self._request("GET", f"/api/sessions/{sid}/quality", session_id=session_id)
         return dict(resp.json())
 
     async def get_snapshot(self, session_id: str) -> dict[str, Any]:
@@ -459,6 +467,28 @@ def format_transcript(data: dict[str, Any]) -> str:
         seg_id = str(seg.get("seg_id") or "").strip()
         meta = f"seq={seg.get('seq', 0)}, seg={seg_id}" if seg_id else f"seq={seg.get('seq', 0)}"
         lines.append(f"[{ts}] ({meta}) {label}: {text}{delta}")
+    return "\n".join(lines)
+
+
+def format_quality(session_id: str, data: dict[str, Any]) -> str:
+    """Operator overview and final report from the same per-track measurements."""
+
+    def seconds(value: float | None) -> str:
+        return "-" if value is None else f"{value:.1f}s"
+
+    lines = [f"# session={session_id} diagnostics={data['diagnostics']}"]
+    for track, m in sorted(data["tracks"].items()):
+        pending = m["pending_finals"]
+        lines.append(
+            f"{track}  age(audio/draft/final)={seconds(m['last_audio_age_sec'])}/"
+            f"{seconds(m['last_delta_age_sec'])}/{seconds(m['last_final_age_sec'])} "
+            f"queued={seconds(m['queued_audio_sec'])} "
+            f"pending={pending if pending is not None else '-'} "
+            f"finals={m['finals']} speakers={m['speakers']} unresolved={m['unresolved']} "
+            f"short_unresolved={m['short_unresolved']}/{m['short_finals']} "
+            f"possible_echoes={m['possible_echoes']} gaps={m['failures']} "
+            f"stalls={m['stalls']} stalled={m['stalled']}"
+        )
     return "\n".join(lines)
 
 

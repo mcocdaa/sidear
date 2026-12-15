@@ -12,6 +12,7 @@ import {
   createIdleTelemetry,
   describeDesktopPairingState,
   perceptualMeterLevel,
+  captureWarnings,
   type AudioDevice,
   type DesktopConfig,
   type HostBridge,
@@ -43,15 +44,6 @@ import {
 } from './icons.tsx';
 import { bindDialogLightDismiss, showToast } from './overlay.ts';
 import type { SidearStore } from './store.ts';
-
-const MODE_LABELS = new Map([
-  ['qwen', 'Qwen 3.1 with local speaker labels'],
-  ['deepseek-diarized', 'DeepSeek with local speaker labels'],
-  ['deepseek', 'DeepSeek'],
-  ['xfyun', 'iFlytek'],
-  ['mock', 'Mock captions'],
-  ['none', 'No built-in transcription'],
-]);
 
 const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['F', 'Toggle Focus Mode'],
@@ -306,7 +298,7 @@ export function DesktopControls({
   const [checkResult, setCheckResult] = useState<ServerCheckResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState(false);
-  const [asrMode, setAsrMode] = useState<string | undefined>(undefined);
+  const [checkedMode, setCheckedMode] = useState<string | null>(null);
 
   const currentTelemetry = telemetry ?? createIdleTelemetry(draft.server_url, draft.session_id);
   const running = bridge.isDesktopHost && currentTelemetry.running;
@@ -375,19 +367,6 @@ export function DesktopControls({
       canStart: bridge.isDesktopHost && !running && !busy && !captureUnsupported,
     });
   }, [onMenuStateChange, bridge, running, busy, captureUnsupported]);
-
-  useEffect(() => {
-    if (!open || !view.healthy) {
-      setAsrMode(undefined);
-      return;
-    }
-    const ac = new AbortController();
-    void client.readAsrMode(ac.signal).then(
-      (value) => { if (!ac.signal.aborted && mountedRef.current) setAsrMode(value); },
-      () => { /* leave unreported on transient error */ },
-    );
-    return () => ac.abort();
-  }, [open, view.healthy, client, store.sessionId]);
 
   useEffect(() => {
     if (!activeInvite) return;
@@ -514,10 +493,22 @@ export function DesktopControls({
       return;
     }
     await runBusy('test', async () => {
+      setCheckedMode(null);
       const res = await bridge.checkServer(norm.url);
       if (!mountedRef.current) return;
       setCheckResult(res);
       await resolveCapabilities(norm.url, res);
+      if (!res.ok) return;
+      const list = await bridge.listAudioDevices();
+      if (!mountedRef.current) return;
+      setDevices(list);
+      const sid = res.sessions.includes('default') ? 'default' : draft.session_id;
+      if (!res.sessions.includes(sid)) {
+        throw new Error('Cannot verify transcription. Check pairing and the active session.');
+      }
+      const snap = await client.getSnapshot(sid, undefined, { apiBase: norm.url });
+      if (!mountedRef.current) return;
+      setCheckedMode(snap.status === 'running' ? snap.asr_mode?.trim() || 'none' : 'none');
     });
   }
 
@@ -804,10 +795,8 @@ export function DesktopControls({
   const inviteRemainingSec = activeInvite ? Math.max(0, Math.ceil((activeInvite.expiresAt - inviteNow) / 1000)) : 0;
   const inviteExpired = Boolean(activeInvite && inviteRemainingSec <= 0);
 
-  const modeParts = asrMode?.split(' + ').map((part) => MODE_LABELS.get(part.trim()));
-  const activeModeLabel = view.healthy && modeParts?.length && modeParts.every(Boolean)
-    ? modeParts.join(' + ')
-    : 'Unavailable';
+  const activeModeLabel = store.asrMode || 'Unavailable';
+  const warnings = checkedMode ? captureWarnings(draft, devices, checkedMode) : [];
 
   return (
     <>
@@ -1086,6 +1075,7 @@ export function DesktopControls({
                           pendingNewSessionIdRef.current = null;
                           setDraft((prev) => ({ ...prev, server_url: e.currentTarget.value }));
                           setCheckResult(null);
+                          setCheckedMode(null);
                           setServerCaps({ pairing: false, diagnostics: false });
                           setDiagnosticsOptIn(false);
                           setPairStatus(null);
@@ -1098,9 +1088,15 @@ export function DesktopControls({
                         disabled={running || busy}
                         onClick={() => void handleTestServer()}
                       >
-                        {busyAction === 'test' ? 'Testing…' : 'Test'}
+                        {busyAction === 'test' ? 'Checking…' : 'Preflight'}
                       </button>
                     </div>
+                    {checkedMode && (
+                      <p class={warnings.length ? 'form-error' : 'check-ok'} role="status">
+                        {warnings.length ? warnings.join(' ') : `ASR ${checkedMode} · Selected devices detected.`}
+                        {' '}No audio captured. Cloud access untested.
+                      </p>
+                    )}
                     {checkResult && (
                       <p class={checkResult.ok ? 'check-ok' : 'form-error'} role={checkResult.ok ? 'status' : 'alert'}>
                         {checkResult.ok ? (

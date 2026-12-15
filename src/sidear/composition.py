@@ -182,13 +182,6 @@ def build_runtime(
     mcp_url: str | None = None,
 ) -> tuple[SessionManager, SidearRuntime]:
     from sidear.core import SessionManager, SidearRuntime
-    from sidear.processors.agent import AgentProcessor
-    from sidear.processors.llm import (
-        make_notes_processor,
-        make_qa_processor,
-        make_secretary_processor,
-    )
-    from sidear.processors.tts import TTSProcessor
 
     if cfg.agent_prompt is not None and cfg.agent_factory is None:
         raise ValueError("--agent-prompt requires --agent to be set.")
@@ -201,6 +194,8 @@ def build_runtime(
 
     agent_processor: AgentProcessor | None = None
     if cfg.agent_factory is not None:
+        from sidear.processors.agent import AgentProcessor
+
         resolved_mcp_url = (mcp_url or "").strip()
         if not resolved_mcp_url:
             raise ValueError("mcp_url is required when agent_factory is set.")
@@ -226,7 +221,16 @@ def build_runtime(
 
     # Attach TTSProcessor before LLM presets so reversed shutdown stops LLMs before closing backend.
     if tts_backend is not None:
+        from sidear.processors.tts import TTSProcessor
+
         runtime.add_processor(TTSProcessor(tts_backend))
+    if presets:
+        from sidear.processors.llm import (
+            make_notes_processor,
+            make_qa_processor,
+            make_secretary_processor,
+        )
+
     for preset in presets:
         if preset == "notes":
             runtime.add_processor(make_notes_processor())

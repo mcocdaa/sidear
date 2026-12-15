@@ -27,6 +27,7 @@ import { installHoverTooltips, showToast } from './overlay.ts';
 import { SpeakerDialog } from './SpeakerDialog.tsx';
 import {
   SidearStore,
+  describeTrack,
   extractQualityAlerts,
   isFaultAlertCard,
   isItemExpired,
@@ -244,13 +245,14 @@ export function App() {
   const canExport = store.canExport;
   const canFlagAnomaly = store.capabilities.flagAnomaly && !isViewer;
   const healthy = store.transport.kind === 'ws' || store.transport.kind === 'sse';
+  const finished = store.sessionStatus === 'finished';
 
   useEffect(() => {
     if (!canEditSpeakers && editingSpeaker) setEditingSpeaker(null);
   }, [canEditSpeakers, editingSpeaker]);
 
   useEffect(() => {
-    if (!healthy || store.sessionStatus !== 'running' || isViewer) return;
+    if (isViewer || (!finished && (!healthy || store.sessionStatus !== 'running'))) return;
     let cancelled = false;
     let inFlight = false;
     const sessionIdAtStart = store.sessionId;
@@ -265,7 +267,7 @@ export function App() {
         if (cancelled || !mountedRef.current || store.sessionId !== sessionIdAtStart) return;
         store.setQuality(snap);
       } catch {
-        /* Ignore transient quality poll failures */
+        if (!cancelled && store.sessionId === sessionIdAtStart) store.setQuality(null);
       } finally {
         inFlight = false;
         ac = null;
@@ -273,7 +275,7 @@ export function App() {
     };
 
     void poll();
-    const timer = setInterval(() => {
+    const timer = finished ? undefined : setInterval(() => {
       void poll();
     }, QUALITY_POLL_MS);
 
@@ -513,7 +515,7 @@ export function App() {
   }, [telemetry]);
   const localAlerts = rawLocalAlerts.filter((a) => dismissedLocalAlerts[a.id] !== `${a.kind}:${a.detail}`);
 
-  const rawQualityAlerts = !isViewer ? extractQualityAlerts(store.quality) : [];
+  const rawQualityAlerts = !isViewer && !finished ? extractQualityAlerts(store.quality) : [];
   useEffect(() => {
     const activeIds = new Set(rawQualityAlerts.map((a) => a.id));
     setDismissedQualityAlerts((prev) => {
@@ -847,6 +849,15 @@ export function App() {
 
       <div class={`workspace${showRail ? ' has-rail' : ''}`}>
         <main class="stage">
+          {!isViewer && (healthy || finished) && store.quality && Object.keys(store.quality.tracks).length > 0 && (
+            <aside class="track-progress tabular" aria-label={finished ? 'Session quality report' : 'Caption progress'}>
+              {Object.entries(store.quality.tracks).sort(([a], [b]) => a.localeCompare(b)).map(([track, stats]) => (
+                <div key={track} class={!finished && (stats.stalled || (stats.last_audio_age_sec ?? 0) > 5) ? 'text-err' : ''}>
+                  <strong>{track.toUpperCase()}</strong> {describeTrack(stats, finished)}
+                </div>
+              ))}
+            </aside>
+          )}
           <div
             ref={scrollRef}
             class="scroll-area"

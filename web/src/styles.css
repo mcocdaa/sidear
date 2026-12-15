@@ -485,6 +485,20 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   display: flex;
   flex-direction: column;
 }
+.track-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 20px;
+  padding: 8px max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 25dvh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.track-progress strong { margin-right: 4px; color: var(--text); }
 .scroll-area {
   flex: 1;
   overflow-y: auto;
