@@ -1,6 +1,6 @@
 [package]
 name = "sidear-desktop"
-version = "0.3.1-rc.2"
+version = "0.3.1-rc.3"
 edition = "2021"
 description = "Thin Tauri v2 desktop host for Sidear (system tray, persistent settings, native sidear-io capture)"
 license = "MIT"
