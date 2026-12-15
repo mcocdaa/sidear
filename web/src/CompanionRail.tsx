@@ -1,15 +1,18 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { SidearClient } from './client.ts';
-import { IconArrowRight, IconClose, IconReply } from './icons.tsx';
+import {
+  IconArrowUp,
+  IconChevronDown,
+  IconClose,
+  IconMic,
+  IconStop,
+  IconWaves,
+} from './icons.tsx';
 import { Markdown } from './markdown.tsx';
-import type { SidearStore } from './store.ts';
-
-const STATE_CLAMP_PX = 260;
+import type { CardItem, MediaOut, SidearStore, UserInput } from './store.ts';
 
 const humanize = (raw: string): string =>
   raw.replace(/[._/-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim().replace(/\b\w/g, (c) => c.toUpperCase());
-const fmtClock = (tsMs: number): string =>
-  new Date(tsMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const isInternalKey = (key: string): boolean => key === 'watermark_seq' || key.startsWith('_');
 
 function cleanForDisplay(value: unknown): unknown {
@@ -35,7 +38,7 @@ function cleanForDisplay(value: unknown): unknown {
 
 function StateValue({ value, depth = 0 }: { value: unknown; depth?: number }) {
   if (value == null) return <span class="muted">—</span>;
-  if (typeof value === 'string') return <p class="card-body">{value}</p>;
+  if (typeof value === 'string') return <p class="ai-state-text">{value}</p>;
   if (typeof value !== 'object') {
     const text = typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value);
     return <span class={typeof value === 'number' ? 'tabular' : undefined}>{text}</span>;
@@ -54,7 +57,7 @@ function StateValue({ value, depth = 0 }: { value: unknown; depth?: number }) {
       {entries.map(([k, v]) => {
         const stacked = Array.isArray(v)
           || (typeof v === 'object' && v !== null)
-          || (typeof v === 'string' && v.length > 48);
+          || (typeof v === 'string' && v.length > 44);
         return (
           <div key={k} class={`kv-row${stacked ? ' kv-stack' : ''}`}>
             <dt>{humanize(k)}</dt>
@@ -66,58 +69,10 @@ function StateValue({ value, depth = 0 }: { value: unknown; depth?: number }) {
   );
 }
 
-function StateCard({
-  ns,
-  val,
-  raw,
-  onToggleRaw,
-}: {
-  ns: string;
-  val: unknown;
-  raw: boolean;
-  onToggleRaw: () => void;
-}) {
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [overflows, setOverflows] = useState(false);
-  const cleaned = cleanForDisplay(val);
-
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (!el || raw) {
-      setOverflows(false);
-      return;
-    }
-    setOverflows(el.scrollHeight > STATE_CLAMP_PX + 12);
-  }, [val, raw, expanded]);
-
-  return (
-    <article class="rail-card">
-      <div class="card-head">
-        <h3 class="card-title">{humanize(ns)}</h3>
-        <button type="button" class="chip-btn" onClick={onToggleRaw}>
-          {raw ? 'View' : 'JSON'}
-        </button>
-      </div>
-      {raw ? (
-        <pre class="raw-json">{JSON.stringify(val, null, 2)}</pre>
-      ) : cleaned === undefined ? (
-        <p class="card-meta">No displayable fields yet (open JSON for raw state).</p>
-      ) : (
-        <>
-          <div ref={bodyRef} class={`state-body${!expanded && overflows ? ' is-clamped' : ''}`}>
-            <StateValue value={cleaned} />
-          </div>
-          {overflows && (
-            <button type="button" class="chip-btn state-expand" onClick={() => setExpanded((v) => !v)}>
-              {expanded ? 'Show less' : 'Show more'}
-            </button>
-          )}
-        </>
-      )}
-    </article>
-  );
-}
+type ThreadItem =
+  | { kind: 'user'; id: string; ts: number; input: UserInput }
+  | { kind: 'card'; id: string; ts: number; card: CardItem }
+  | { kind: 'media'; id: string; ts: number; media: MediaOut; active: boolean };
 
 interface CompanionRailProps {
   store: SidearStore;
@@ -132,6 +87,7 @@ export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }:
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const sendingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -173,48 +129,157 @@ export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }:
     });
   };
 
-  const stateEntries = Object.entries(store.states);
-  const { cards, inputs, activeMedia, mediaQueue, recentMedia } = store;
-  const inputById = new Map(inputs.map((u) => [u.input_id, u]));
-  const segById = new Map(store.segments.map((s) => [s.seg_id, s]));
-  const replyText = (replyTo?: string | null): string | null => {
-    if (!replyTo) return null;
-    return inputById.get(replyTo)?.text ?? segById.get(replyTo)?.text ?? null;
-  };
-  const activeReply = replyText(activeMedia?.reply_to);
+  const stateEntries = Object.entries(store.states)
+    .map(([ns, val]) => ({ ns, val, cleaned: cleanForDisplay(val) }))
+    .filter((entry) => entry.cleaned !== undefined || rawNamespaces.has(entry.ns));
 
-  const answeredInputIds = new Set(
-    cards.map((c) => c.reply_to).filter((id): id is string => Boolean(id)),
-  );
-  const priorMedia = recentMedia.filter((m) => m.media_id !== activeMedia?.media_id).slice(0, 4);
-  const pendingInputs = [...inputs]
-    .reverse()
-    .filter((u) => !answeredInputIds.has(u.input_id))
-    .slice(0, 6);
-  const isEmpty = stateEntries.length === 0
-    && cards.length === 0
-    && pendingInputs.length === 0
-    && !activeMedia
-    && priorMedia.length === 0;
+  const { cards, inputs, activeMedia, mediaQueue, recentMedia } = store;
+
+  // Build one natural chronological thread: user prompts + assistant cards + voice replies.
+  const thread: ThreadItem[] = [];
+  for (const input of inputs) {
+    thread.push({ kind: 'user', id: `in:${input.input_id}`, ts: input.ts, input });
+  }
+  for (const card of cards) {
+    thread.push({ kind: 'card', id: `card:${card.card_id}`, ts: card.ts, card });
+  }
+  if (activeMedia) {
+    thread.push({ kind: 'media', id: `media:${activeMedia.media_id}`, ts: activeMedia.ts, media: activeMedia, active: true });
+  }
+  for (const m of recentMedia) {
+    if (m.media_id === activeMedia?.media_id) continue;
+    if (!m.text) continue;
+    thread.push({ kind: 'media', id: `media:${m.media_id}`, ts: m.ts, media: m, active: false });
+  }
+  thread.sort((a, b) => a.ts - b.ts);
+
+  useLayoutEffect(() => {
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [thread.length, store.version]);
 
   return (
-    <aside class="rail" aria-label="Companion rail">
+    <aside class="rail ai-rail" aria-label="AI assistant">
       {onClose && (
         <div class="rail-sheet-head">
-          <h2>Companion</h2>
-          <button type="button" class="icon-btn" aria-label="Close companion rail" title="Close" onClick={onClose}>
+          <h2>Assistant</h2>
+          <button type="button" class="icon-btn icon-ghost" aria-label="Close assistant" onClick={onClose}>
             <IconClose />
           </button>
         </div>
       )}
+
+      {stateEntries.length > 0 && (
+        <div class="ai-context-dock">
+          {stateEntries.map(({ ns, val, cleaned }) => {
+            const raw = rawNamespaces.has(ns);
+            return (
+              <details key={ns} class="ai-context-chip">
+                <summary class="ai-context-summary">
+                  <span class="ai-context-title">{humanize(ns)}</span>
+                  <IconChevronDown class="inline-icon ai-chevron" />
+                </summary>
+                <div class="ai-context-body">
+                  {raw ? (
+                    <pre class="raw-json">{JSON.stringify(val, null, 2)}</pre>
+                  ) : cleaned !== undefined ? (
+                    <StateValue value={cleaned} />
+                  ) : null}
+                  <button type="button" class="btn btn-ghost btn-sm ai-raw-toggle" onClick={() => toggleRaw(ns)}>
+                    {raw ? 'Formatted' : 'Raw JSON'}
+                  </button>
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
+
+      <div ref={threadRef} class="ai-thread">
+        {thread.length === 0 ? (
+          <div class="empty-box empty-box-compact">
+            <span class="empty-emblem" aria-hidden="true">
+              <IconWaves />
+            </span>
+            <p class="empty-sub muted">
+              {canSendInput ? 'Ask anything about this session' : 'Assistant notes appear here'}
+            </p>
+          </div>
+        ) : (
+          <div class="ai-messages">
+            {thread.map((item) => {
+              if (item.kind === 'user') {
+                return (
+                  <div key={item.id} class="ai-msg ai-msg-user">
+                    <div class="ai-bubble">
+                      {item.input.modality === 'voice' && <IconMic class="inline-icon ai-voice-tag" />}
+                      <span>{item.input.text}</span>
+                    </div>
+                  </div>
+                );
+              }
+              if (item.kind === 'media') {
+                const { media, active } = item;
+                return (
+                  <article key={item.id} class={`ai-msg ai-msg-assistant${active ? ' is-speaking' : ''}`}>
+                    <div class="ai-assistant-body">
+                      <p class="md-p">
+                        {media.text ?? (webAudio && media.mime ? 'Playing audio…' : 'Voice reply (muted)')}
+                      </p>
+                      {active && (
+                        <div class="ai-inline-meta">
+                          <span class="muted">
+                            {webAudio ? 'Speaking' : 'Muted'}
+                            {mediaQueue.length > 0 ? ` · ${mediaQueue.length} queued` : ''}
+                          </span>
+                          {canControlMedia && (
+                            <button
+                              type="button"
+                              class="chip-btn"
+                              onClick={() => onStopMedia(media.channel)}
+                            >
+                              <IconStop class="inline-icon" />
+                              <span>Stop</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              }
+              const { card } = item;
+              return (
+                <article key={item.id} class={`ai-msg ai-msg-assistant${card.kind === 'error' ? ' is-error' : ''}`}>
+                  <div class="ai-assistant-body">
+                    {card.title && <p class="ai-lead">{card.title}</p>}
+                    {card.body && <Markdown text={card.body} />}
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-btn icon-sm icon-ghost ai-dismiss"
+                    aria-label="Dismiss message"
+                    data-tip="Dismiss"
+                    onClick={() => store.dismissCard(card.card_id)}
+                  >
+                    <IconClose />
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {canSendInput && (
-        <div class="rail-ask">
-          <div class="ask-bar">
+        <div class="ai-composer-dock">
+          {askError && <p class="form-error ai-composer-err" role="alert">{askError}</p>}
+          <div class="ai-composer">
             <input
               type="text"
-              class="ask-input"
+              class="ai-composer-input"
               value={draft}
-              placeholder={unavailable ? 'Session unavailable' : 'Ask AI…'}
+              placeholder={unavailable ? 'Session unavailable' : 'Ask about this session…'}
               aria-label="Ask AI"
               disabled={sending || unavailable}
               onInput={(e) => {
@@ -232,143 +297,17 @@ export function CompanionRail({ store, client, webAudio, onStopMedia, onClose }:
             />
             <button
               type="button"
-              class="btn btn-primary ask-submit"
+              class="ai-send-btn"
               disabled={sending || unavailable || !draft.trim()}
-              title={unavailable ? 'Session not found' : undefined}
+              aria-label="Send message"
+              data-tip={unavailable ? 'Session unavailable' : 'Send'}
               onClick={() => void submitQuestion()}
             >
-              {sending ? '…' : 'Ask'}
+              <IconArrowUp />
             </button>
           </div>
-          {askError && <p class="form-error" role="alert">{askError}</p>}
         </div>
       )}
-
-      <div class="rail-content">
-        {(activeMedia || priorMedia.length > 0) && (
-          <section class="rail-section" aria-label="Voice output">
-            <div class="card-head">
-              <h2>Voice</h2>
-              <span class="card-meta">{webAudio ? 'Audio ON' : 'Muted'}</span>
-            </div>
-            {activeMedia && (
-              <article class="rail-card media-active">
-                <div class="card-head">
-                  <span class="card-meta">
-                    {activeMedia.channel}
-                    {mediaQueue.length > 0 ? ` · ${mediaQueue.length} queued` : ''}
-                  </span>
-                  <span class="card-right">
-                    <span class="muted tabular">{fmtClock(activeMedia.ts)}</span>
-                    {canControlMedia && <button type="button" class="chip-btn" onClick={() => onStopMedia(activeMedia.channel)}>Stop</button>}
-                  </span>
-                </div>
-                {activeReply && (
-                  <p class="reply-badge" title={activeReply}>
-                    <IconReply class="inline-icon" />
-                    <span>{activeReply}</span>
-                  </p>
-                )}
-                <p class="card-body">{activeMedia.text ?? (webAudio && activeMedia.mime ? 'Playing audio…' : 'Audio clip (muted)')}</p>
-              </article>
-            )}
-            {priorMedia.length > 0 && (
-              <ul class="media-history">
-                {priorMedia.map((m) => (
-                  <li key={m.media_id} class="media-hist-item">
-                    <span class="card-meta">{m.channel} · {fmtClock(m.ts)}</span>
-                    <p class="card-body">{m.text ?? 'Audio clip'}</p>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        )}
-
-        {cards.length > 0 && (
-          <section class="rail-section" aria-label="Cards">
-            <div class="card-head">
-              <h2>Cards</h2>
-              <button type="button" class="chip-btn" onClick={() => store.clearCards()}>Clear</button>
-            </div>
-            {cards.map((card) => {
-              const reply = replyText(card.reply_to);
-              return (
-                <article key={card.card_id} class={`rail-card${card.kind === 'error' ? ' card-error' : ''}`}>
-                  <div class="card-head">
-                    <span class="card-meta">{card.plugin} · {card.kind}</span>
-                    <span class="card-right">
-                      <span class="muted tabular">{fmtClock(card.ts)}</span>
-                      <button
-                        type="button"
-                        class="icon-btn icon-sm"
-                        aria-label="Dismiss card"
-                        title="Dismiss card"
-                        onClick={() => store.dismissCard(card.card_id)}
-                      >
-                        <IconClose />
-                      </button>
-                    </span>
-                  </div>
-                  {reply && (
-                    <p class="reply-badge" title={reply}>
-                      <IconReply class="inline-icon" />
-                      <span>{reply}</span>
-                    </p>
-                  )}
-                  <h3 class="card-title">{card.title}</h3>
-                  {card.body && <Markdown text={card.body} />}
-                </article>
-              );
-            })}
-          </section>
-        )}
-
-        {stateEntries.length > 0 && (
-          <section class="rail-section" aria-label="Summary and state">
-            <div class="card-head"><h2>State</h2></div>
-            {stateEntries.map(([ns, val]) => (
-              <StateCard
-                key={ns}
-                ns={ns}
-                val={val}
-                raw={rawNamespaces.has(ns)}
-                onToggleRaw={() => toggleRaw(ns)}
-              />
-            ))}
-          </section>
-        )}
-
-        {pendingInputs.length > 0 && (
-          <section class="rail-section" aria-label="Recent questions">
-            <div class="card-head"><h2>Recent Questions</h2></div>
-            {pendingInputs.map((item) => (
-              <article key={item.input_id} class="rail-card input-card">
-                <div class="card-head">
-                  <span class="card-meta meta-inline">
-                    <span>{item.modality === 'voice' ? 'Voice' : 'Text'}</span>
-                    {item.target && (
-                      <>
-                        <IconArrowRight class="inline-icon" />
-                        <span>{item.target}</span>
-                      </>
-                    )}
-                  </span>
-                  <span class="muted tabular card-meta">{fmtClock(item.ts)}</span>
-                </div>
-                <p class="card-body">{item.text}</p>
-              </article>
-            ))}
-          </section>
-        )}
-
-        {isEmpty && (
-          <div class="empty-box">
-            <p class="empty-title">Companion Rail</p>
-            <p class="muted">Rolling states, live cards, and voice replies appear here automatically.</p>
-          </div>
-        )}
-      </div>
     </aside>
   );
 }

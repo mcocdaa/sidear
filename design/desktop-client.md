@@ -123,7 +123,13 @@ desktop/
 保持 `web/package.json` 零新增第三方运行时依赖（通过 Tauri `withGlobalTauri` 访问 `window.__TAURI__`，浏览器环境零负担）：
 
 - **`web/src/hostBridge.ts`**：统一定义 13 命令 + 5 事件的单一路径 `HostBridge` 接口（`DesktopConfig` 与全部命令签名均不含 `auth_token` / `authToken`，暴露 `has_auth_token` 与 `paired_server_url`），浏览器模式返回干净的只读降级实现。
-- **桌面控制抽屉 / 状态栏（`web/src/DesktopControls.tsx`，仅 `isDesktopHost` 渲染）**：
+- **界面视觉与交互基准（对标 SiteFlow 简洁大气风格，`styles.css`、`overlay.ts`、`audioSources.tsx`、`main.tsx`、`DesktopControls.tsx`、`CompanionRail.tsx`、`SpeakerDialog.tsx`）**：
+  - **中性色板与克制层次**：亮色画布 `#fafafa` / 表面 `#ffffff`，暗色中性炭黑 `#0f1115` / 表面 `#171a21`，单强调色 `#4f46e5` / `#818cf8`，统一圆角（卡片 `14px`、按钮 `9px`）与克制 1px 细线；字幕主舞台增大行距与段间距，弱化边框杂音，使字幕文本成为视觉主角。
+  - **语义化音频来源 SVG 与实时音量填充（`audioSources.tsx`）**：以可扩展的来源元数据映射统一 `sys`（扬声器 SVG）、`mic`（麦克风 SVG）、`file`（音频文件 SVG）及未来扩展轨道的颜色与图标。顶栏采音控制与设置抽屉不再渲染无意义的 `"Healthy"` 文案或纯绿点，而是直接在 `sys`/`mic` SVG 按钮内部按实时音量（`0.0..1.0`）呈自底向上液面填充与柔和发光，仅在异常/重连/关闭时标示故障态；每条字幕头仅保留「可点击彩色来源 SVG（点击展开轻量详情 Popover 查看轨道、时间戳、分段 ID 与快捷操作）+ 说话人名称 + 时间戳」，去除冗余角色/轨道文字堆叠；多轨并行收音的未定稿字幕以独立灰色流式填充条呈现，清晰区分并发输入源。
+  - **极简单行顶栏与单一「设置」收口**：顶栏严格单行并按逻辑分两组——桌面采音组（`sys`/`mic` 实时音量 SVG 按钮 + `Start`/`Stop`）与 3 个通用等大 `36×36px` 方块图标（专注模式 `Focus`、AI 对话侧栏、统一 `Settings` 齿轮抽屉）；手机与普通浏览器仅展示该 3 个图标。异常标记按钮严格就近放在对应字幕行与来源详情内，不再悬浮占用顶栏；全部外观（字号、亮暗主题、Web Audio）、采音设备、配对、邀请分享、导出、释放与快捷键均统一收拢在单一右侧滑出 `Settings` 抽屉（固定头尾、主体独立滚动、毛玻璃遮罩、内部去框套框、零 CLI/模型部署命令暴露）。
+  - **Codex 对话流式 AI 侧栏（`CompanionRail.tsx`）**：移除顶部输入框与 `CARDS / STATE / RECENT QUESTIONS` 分区标题壳，改为上段自然时间线对话流（用户提问气泡 + 助手正文 Markdown/语音回复 + 顶部可折叠状态摘要芯片）+ 底部固定输入框，弱化装饰性卡片元信息。
+  - **原生顶层 Tooltip、Popover 与 Toast（`overlay.ts`）**：以零依赖 `popover="manual"` / `popover="auto"` 驱动视口防裁切提示、来源详情卡片与非阻塞轻反馈 Toast（模态框开启时抑制背景 Toast，支持 `ariaNotify()` 与 live region 降级，故障仍走顶部常驻告警横幅）。
+- **桌面采音控制与会话生命周期（`web/src/DesktopControls.tsx`，统一承载桌面与通用设置抽屉）**：
   - 单一路径原生配对：服务器地址、连通性及能力探测（`pairing` / `diagnostics`）、仅支持桌面一次性配对码兑换（`pairDesktop`）与「Clear auth」（`clearDesktopAuth`），清晰展示 `has_auth_token` 及 `paired_server_url` 是否与当前 `server_url` 匹配，不提供手动输入明文 Bearer token 入口；支持移动端只读邀请链接生成（`/#pair=<code>` + 倒计时复制）。
   - 单一路径新建 UUID 会话生命周期：移除 `'existing'` 会话切换模式与无参 `createSession()`（`createSession(sessionId, options?)` 强制要求显式非空 `sessionId`），每次点击 **Start** 始终生成唯一 `call-<uuid>`（仅在该次启动遇瞬态网络失败重试时复用同一待建 UUID，`409 Conflict` 绝不自动接管）、按需勾选知情同意诊断采样（默认关闭且跨场不记忆）、采音前严格校验快照 `status === "running"` 且非空 `asr_mode !== "none"`；**Stop** 顺序执行 `stopCapture()` + `finishSession()`（失败展示「Retry Finish」）、结束后支持「Release session」调用 `DELETE /api/sessions/{id}`；无论通过界面 Stop 还是托盘 Stop 结束，再次点击 Start 均自然新建全新 UUID 会话。
   - 双轨音量表与设备选择：原生语义 `<meter>` + `tabular-nums` 实时显示 `sys`/`mic` 音量与状态，支持设备刷新与 AEC3 开关。

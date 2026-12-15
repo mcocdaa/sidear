@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import type { SidearClient } from './client.ts';
 import { IconClose } from './icons.tsx';
+import { bindDialogLightDismiss } from './overlay.ts';
 import { SPEAKER_PALETTE, type SidearStore } from './store.ts';
 
 const SWATCH_NAMES = new Map<string, string>([
@@ -85,8 +86,10 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
         nameRef.current?.focus();
       }
     }
+    const unbind = bindDialogLightDismiss(dlg, requestClose);
     return () => {
       mountedRef.current = false;
+      unbind();
       if (dlg) {
         dlg.returnValue = '';
         if (dlg.open) dlg.close();
@@ -139,137 +142,146 @@ export function SpeakerDialog({ speakerId, segId, segText, initialFocus = 'speak
   return (
     <dialog
       ref={ref}
-      class="speaker-dialog"
+      class="modal-dialog speaker-dialog"
       aria-labelledby={`${uid}-title`}
+      {...({ closedby: busy ? 'none' : 'any' } as Record<string, unknown>)}
       onCancel={(e) => { if (busyRef.current) e.preventDefault(); }}
       onClose={() => {
         if (ref.current) ref.current.returnValue = '';
         if (mountedRef.current && !busyRef.current) onClose();
       }}
-      onClick={(e) => { if (e.target === ref.current) requestClose(); }}
     >
-      <div class="dialog-form">
-        <div class="dialog-head">
-          <h2 id={`${uid}-title`}>{hasSegment ? 'Speaker & segment' : 'Edit speaker'}</h2>
-          <button type="button" class="icon-btn" disabled={busy} onClick={requestClose} aria-label="Close" title="Close">
+      <div class="dialog-shell">
+        <header class="dialog-head">
+          <h1 id={`${uid}-title`}>{hasSegment ? 'Speaker & Segment' : 'Edit Speaker'}</h1>
+          <button
+            type="button"
+            class="icon-btn icon-ghost"
+            disabled={busy}
+            onClick={requestClose}
+            aria-label="Close"
+          >
             <IconClose />
           </button>
-        </div>
-        {error && <p class="form-error" role="alert">{error}</p>}
+        </header>
 
-        {hasSegment && (
-          <form onSubmit={onReassign} class="dialog-section">
-            <div class="dialog-section-head">
-              <h3 class="dialog-section-title">Reassign this segment</h3>
-              <code class="seg-id-badge">{trimmedSegId}</code>
+        <div class="dialog-body">
+          {error && <p class="form-error" role="alert">{error}</p>}
+
+          {hasSegment && (
+            <form onSubmit={onReassign} class="flat-section">
+              <div class="dialog-section-head">
+                <h2 class="section-label">Reassign Segment</h2>
+                <code class="seg-id-badge">{trimmedSegId}</code>
+              </div>
+              {trimmedSegText && <p class="seg-preview" data-tip={trimmedSegText}>{trimmedSegText}</p>}
+              <label class="field">
+                <span>Move to speaker</span>
+                <select
+                  ref={segSelectRef}
+                  value={reassignTarget}
+                  disabled={busy || others.length === 0}
+                  onChange={(e) => {
+                    const v = e.currentTarget.value;
+                    setReassignTarget(v);
+                    if (v) setNewSpeakerId('');
+                    if (error) setError(null);
+                  }}
+                >
+                  <option value="">{others.length > 0 ? 'Choose active speaker…' : 'No other active speakers'}</option>
+                  {others.map((o) => (
+                    <option key={o.speaker_id} value={o.speaker_id}>{o.role ? `${o.name} · ${o.role}` : o.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label class="field">
+                <span>Or new speaker ID</span>
+                <input
+                  ref={newSpkRef}
+                  value={newSpeakerId}
+                  maxLength={64}
+                  disabled={busy}
+                  placeholder={segTrack ? `Optional (e.g. ${segTrack}:spk_2)` : 'Optional (e.g. spk_2)'}
+                  onInput={(e) => {
+                    const v = e.currentTarget.value;
+                    setNewSpeakerId(v);
+                    if (v.trim()) setReassignTarget('');
+                    if (error) setError(null);
+                  }}
+                />
+              </label>
+              <div class="dialog-actions">
+                <button
+                  type="submit"
+                  class="btn btn-primary"
+                  disabled={!canReassign}
+                  data-tip={isSameSpeaker ? 'Already assigned to this speaker' : !targetReassignId ? 'Select a speaker or enter a new ID' : undefined}
+                >
+                  {busyAction === 'reassign' ? 'Reassigning…' : 'Reassign'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <form onSubmit={onSubmit} class={hasSegment ? 'flat-section flat-section-divided' : 'flat-section'}>
+            {hasSegment && <h2 class="section-label">Speaker Profile</h2>}
+            <div class="dialog-meta">
+              <code>{targetId}</code>
+              {aliases.map((id) => (
+                <span key={id} class="alias-pill">
+                  {id}
+                  <button type="button" disabled={busy} onClick={() => void mutate('unmerge', () => client.updateSpeaker(id, { merge_into: '' }), false)}>Unmerge</button>
+                </span>
+              ))}
             </div>
-            {trimmedSegText && <p class="seg-preview" title={trimmedSegText}>{trimmedSegText}</p>}
-            <label class="field">
-              Move to active speaker
-              <select
-                ref={segSelectRef}
-                value={reassignTarget}
-                disabled={busy || others.length === 0}
-                onChange={(e) => {
-                  const v = e.currentTarget.value;
-                  setReassignTarget(v);
-                  if (v) setNewSpeakerId('');
-                  if (error) setError(null);
-                }}
-              >
-                <option value="">{others.length > 0 ? 'Choose active speaker…' : 'No other active speakers'}</option>
-                {others.map((o) => (
-                  <option key={o.speaker_id} value={o.speaker_id}>{o.role ? `${o.name} · ${o.role}` : o.name}</option>
-                ))}
-              </select>
-            </label>
-            <label class="field">
-              Or new speaker ID
-              <input
-                ref={newSpkRef}
-                value={newSpeakerId}
-                maxLength={64}
-                disabled={busy}
-                placeholder={segTrack ? `Optional (e.g. ${segTrack}:spk_2)` : 'Optional (e.g. spk_2)'}
-                onInput={(e) => {
-                  const v = e.currentTarget.value;
-                  setNewSpeakerId(v);
-                  if (v.trim()) setReassignTarget('');
-                  if (error) setError(null);
-                }}
-              />
-            </label>
+            <fieldset class="field-group" disabled={Boolean(mergeInto) || busy}>
+              <label class="field">
+                <span>Name</span>
+                <input ref={nameRef} value={name} maxLength={64} onInput={(e) => setName(e.currentTarget.value)} />
+              </label>
+              <label class="field">
+                <span>Role</span>
+                <input value={role} maxLength={48} placeholder="Optional (e.g. Host)" onInput={(e) => setRole(e.currentTarget.value)} />
+              </label>
+              <div class="field">
+                <span id={`${uid}-color`}>Color</span>
+                <div class="swatches" role="radiogroup" aria-labelledby={`${uid}-color`}>
+                  {palette.map((hex) => {
+                    const label = SWATCH_NAMES.get(hex.toLowerCase()) ?? hex;
+                    return (
+                      <label key={hex} class="swatch" data-tip={label} style={{ '--sw': hex }}>
+                        <input type="radio" name="color" value={hex} aria-label={label} checked={color.toLowerCase() === hex.toLowerCase()} onChange={() => setColor(hex)} />
+                        <span class="swatch-dot" aria-hidden="true" />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            </fieldset>
+            {others.length > 0 && (
+              <label class="field">
+                <span>Merge into speaker</span>
+                <select value={mergeInto} disabled={busy} onChange={(e) => setMergeInto(e.currentTarget.value)}>
+                  <option value="">Do not merge</option>
+                  {others.map((o) => (
+                    <option key={o.speaker_id} value={o.speaker_id}>{o.role ? `${o.name} · ${o.role}` : o.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             <div class="dialog-actions">
+              <button type="button" class="btn btn-ghost" disabled={busy} onClick={requestClose}>Cancel</button>
               <button
                 type="submit"
                 class="btn btn-primary"
-                disabled={!canReassign}
-                title={isSameSpeaker ? 'Segment already belongs to this speaker' : !targetReassignId ? 'Select a speaker or enter a new ID' : undefined}
+                disabled={!canSubmit}
+                data-tip={!isDirty ? 'No changes to save' : undefined}
               >
-                {busyAction === 'reassign' ? 'Reassigning…' : 'Reassign segment'}
+                {busyAction === 'merge' ? 'Merging…' : busyAction === 'save' ? 'Saving…' : mergeInto ? 'Merge' : 'Save'}
               </button>
             </div>
           </form>
-        )}
-
-        <form onSubmit={onSubmit} class={hasSegment ? 'dialog-section' : 'dialog-subform'}>
-          {hasSegment && <h3 class="dialog-section-title">Edit speaker globally</h3>}
-          <div class="dialog-meta">
-            <code>{targetId}</code>
-            {aliases.map((id) => (
-              <span key={id} class="alias-pill">
-                {id}
-                <button type="button" disabled={busy} onClick={() => void mutate('unmerge', () => client.updateSpeaker(id, { merge_into: '' }), false)}>Unmerge</button>
-              </span>
-            ))}
-          </div>
-          <fieldset class="field-group" disabled={Boolean(mergeInto) || busy}>
-            <label class="field">
-              Name
-              <input ref={nameRef} value={name} maxLength={64} onInput={(e) => setName(e.currentTarget.value)} />
-            </label>
-            <label class="field">
-              Role
-              <input value={role} maxLength={48} placeholder="Optional (e.g. Host)" onInput={(e) => setRole(e.currentTarget.value)} />
-            </label>
-            <div class="field">
-              <span id={`${uid}-color`}>Color</span>
-              <div class="swatches" role="radiogroup" aria-labelledby={`${uid}-color`}>
-                {palette.map((hex) => {
-                  const label = SWATCH_NAMES.get(hex.toLowerCase()) ?? hex;
-                  return (
-                    <label key={hex} class="swatch" title={label} style={{ '--sw': hex }}>
-                      <input type="radio" name="color" value={hex} aria-label={label} checked={color.toLowerCase() === hex.toLowerCase()} onChange={() => setColor(hex)} />
-                      <span class="swatch-dot" aria-hidden="true" />
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          </fieldset>
-          {others.length > 0 && (
-            <label class="field">
-              Merge into speaker
-              <select value={mergeInto} disabled={busy} onChange={(e) => setMergeInto(e.currentTarget.value)}>
-                <option value="">Do not merge</option>
-                {others.map((o) => (
-                  <option key={o.speaker_id} value={o.speaker_id}>{o.role ? `${o.name} · ${o.role}` : o.name}</option>
-                ))}
-              </select>
-            </label>
-          )}
-          <div class="dialog-actions">
-            <button type="button" class="btn" disabled={busy} onClick={requestClose}>Cancel</button>
-            <button
-              type="submit"
-              class="btn btn-primary"
-              disabled={!canSubmit}
-              title={!isDirty ? 'No changes to save' : undefined}
-            >
-              {busyAction === 'merge' ? 'Merging…' : busyAction === 'save' ? 'Saving…' : mergeInto ? 'Merge' : 'Save'}
-            </button>
-          </div>
-        </form>
+        </div>
       </div>
     </dialog>
   );

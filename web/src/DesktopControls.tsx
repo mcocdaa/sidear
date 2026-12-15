@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
+import { getAudioSourceSpec, SourceLevelGlyph } from './audioSources.tsx';
 import {
   parseApiBase,
   prepareSessionForCapture,
@@ -17,30 +18,47 @@ import {
   type HostInfo,
   type ServerCheckResult,
   type TelemetrySnapshot,
-  type TrackState,
   type TrackTelemetry,
 } from './hostBridge.ts';
 import {
   IconAlert,
   IconCheck,
+  IconChevronDown,
   IconClose,
   IconCopy,
+  IconDownload,
+  IconInfo,
   IconKey,
+  IconMinus,
+  IconMoon,
   IconPlay,
+  IconPlus,
   IconRefresh,
   IconShare,
-  IconSliders,
   IconStop,
+  IconSun,
   IconTrash,
+  IconVolumeOff,
+  IconVolumeOn,
 } from './icons.tsx';
+import { bindDialogLightDismiss, showToast } from './overlay.ts';
 import type { SidearStore } from './store.ts';
 
-const TRACK_STATE_LABELS: Record<TrackState, string> = {
-  idle: 'Idle',
-  healthy: 'Healthy',
-  reopening: 'Reconnecting',
-  failed: 'Failed',
-};
+const MODE_LABELS = new Map([
+  ['deepseek-diarized', 'DeepSeek with local speaker labels'],
+  ['deepseek', 'DeepSeek'],
+  ['xfyun', 'iFlytek'],
+  ['mock', 'Mock captions'],
+  ['none', 'No built-in transcription'],
+]);
+
+const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
+  ['F', 'Toggle Focus Mode'],
+  ['R', 'Toggle AI Assistant'],
+  ['+ / -', 'Adjust caption size'],
+  ['End', 'Jump to latest caption'],
+  ['Esc', 'Exit Focus Mode or close panel'],
+];
 
 type BusyAction = 'start' | 'stop' | 'finish' | 'release' | 'save' | 'test' | 'devices' | 'pair' | 'clear_auth' | 'invite';
 
@@ -50,14 +68,42 @@ interface ActiveInvite {
   expiresAt: number;
 }
 
+export interface DesktopMenuState {
+  running: boolean;
+  busy: boolean;
+  canStart: boolean;
+}
+
+export interface ViewSettingsProps {
+  fontIdx: number;
+  fontMaxIdx: number;
+  scale: number;
+  isDark: boolean;
+  webAudio: boolean;
+  isViewer: boolean;
+  healthy: boolean;
+  canExport: boolean;
+  exportMdUrl: string | null;
+  exportFile: string;
+  useAuthenticatedExport: boolean;
+  onStepFont: (delta: number) => void;
+  onSetTheme: (dark: boolean) => void;
+  onToggleWebAudio: () => void;
+  onAuthenticatedExport: () => void;
+  onCopySessionId: () => void;
+}
+
 interface DesktopControlsProps {
   bridge: HostBridge;
   client: SidearClient;
   store: SidearStore;
   telemetry: TelemetrySnapshot | null;
-  openTrigger?: number;
+  open: boolean;
+  startTrigger?: number;
+  view: ViewSettingsProps;
   onTelemetry: (snapshot: TelemetrySnapshot) => void;
-  onDialogOpenChange: (open: boolean) => void;
+  onOpenChange: (open: boolean) => void;
+  onMenuStateChange?: (state: DesktopMenuState) => void;
 }
 
 function normalizeServerUrl(raw: string): { url: string; error?: string } {
@@ -114,67 +160,108 @@ function formatCountdown(remainingSec: number): string {
   return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
 }
 
-function trackDotClass(track: TrackTelemetry, running: boolean): string {
-  if (!track.enabled) return 'track-dot track-dot-off';
-  if (track.state === 'failed') return 'track-dot track-dot-failed';
-  if (track.state === 'reopening') return 'track-dot track-dot-reopening';
-  if (running && track.state === 'healthy') return track.active ? 'track-dot track-dot-active' : 'track-dot track-dot-healthy';
-  return 'track-dot track-dot-idle';
+function trackFaultLabel(track: TrackTelemetry): string | null {
+  if (!track.enabled) return 'Off';
+  if (track.state === 'reopening') return 'Reconnecting';
+  if (track.state === 'failed') return 'Failed';
+  return null;
 }
 
-function MiniTrackMeter({ label, track, running }: { label: string; track: TrackTelemetry; running: boolean }) {
+function LiveSourceButton({
+  trackKey,
+  track,
+  running,
+  onClick,
+}: {
+  trackKey: 'sys' | 'mic';
+  track: TrackTelemetry;
+  running: boolean;
+  onClick: () => void;
+}) {
+  const spec = getAudioSourceSpec(trackKey);
   const level = running && track.enabled ? perceptualMeterLevel(track.rms) : 0;
   const pct = running && track.enabled ? meterPercent(track) : 0;
-  const stateLabel = track.enabled ? TRACK_STATE_LABELS[track.state] : 'Off';
-  const title = `${label}: ${stateLabel}${running && track.enabled ? ` (${pct}%)` : ''}${track.error ? ` - ${track.error}` : ''}`;
+  const fault = trackFaultLabel(track);
+  const tip = fault
+    ? `${spec.label} · ${fault}${track.error ? ` — ${track.error}` : ''}`
+    : running
+      ? `${spec.label} · ${pct}%`
+      : `${spec.label} · Ready`;
+  const faultClass = track.state === 'failed'
+    ? ' is-failed'
+    : track.state === 'reopening'
+      ? ' is-reopening'
+      : '';
 
   return (
-    <span class={`mini-track${track.enabled ? '' : ' is-off'}`} title={title}>
-      <span class={trackDotClass(track, running)} aria-hidden="true" />
-      <span class="mini-track-name">{label}</span>
-      <meter
-        class="mini-meter"
-        min={0}
-        max={1}
-        low={0.6}
-        high={0.85}
-        optimum={0.2}
-        value={level}
-        aria-label={`${label} audio level`}
+    <button
+      type="button"
+      class={`source-vol-btn${track.enabled ? '' : ' is-off'}${running && level > 0.02 ? ' is-live' : ''}${faultClass}`}
+      style={{
+        '--src-color': spec.color,
+        '--lvl': level.toFixed(3),
+      } as Record<string, string>}
+      aria-label={tip}
+      data-tip={tip}
+      onClick={onClick}
+    >
+      <span class="source-vol-wash" aria-hidden="true" />
+      <SourceLevelGlyph
+        track={trackKey}
+        level={level}
+        enabled={track.enabled}
+        state={track.state}
       />
-      <span class="tabular mini-track-pct">{pct}%</span>
-    </span>
+    </button>
   );
 }
 
-function DetailedTrackRow({ label, track, running }: { label: string; track: TrackTelemetry; running: boolean }) {
+function DetailedTrackRow({
+  trackKey,
+  track,
+  running,
+}: {
+  trackKey: 'sys' | 'mic';
+  track: TrackTelemetry;
+  running: boolean;
+}) {
+  const spec = getAudioSourceSpec(trackKey);
   const level = running && track.enabled ? perceptualMeterLevel(track.rms) : 0;
   const pct = running && track.enabled ? meterPercent(track) : 0;
-  const stateText = track.enabled ? TRACK_STATE_LABELS[track.state] : 'Disabled';
+  const fault = trackFaultLabel(track);
 
   return (
     <div class="telemetry-row">
       <div class="telemetry-row-head">
         <span class="telemetry-track-label">
-          <span class={trackDotClass(track, running)} aria-hidden="true" />
-          <strong>{label}</strong>
+          <SourceLevelGlyph
+            track={trackKey}
+            level={level}
+            enabled={track.enabled}
+            state={track.state}
+          />
+          <strong>{spec.label}</strong>
         </span>
-        <span class={`telemetry-state telemetry-state-${track.enabled ? track.state : 'idle'}`}>
-          {stateText}
-        </span>
+        {fault ? (
+          <span class={`telemetry-state telemetry-state-${track.enabled ? track.state : 'idle'}`}>
+            {fault}
+          </span>
+        ) : (
+          <span class="tabular telemetry-pct">{pct}%</span>
+        )}
       </div>
       <div class="telemetry-meter-line">
         <meter
           class="detail-meter"
+          style={{ '--src-color': spec.color } as Record<string, string>}
           min={0}
           max={1}
           low={0.6}
           high={0.85}
           optimum={0.2}
           value={level}
-          aria-label={`${label} audio input level`}
+          aria-label={`${spec.label} audio input level`}
         />
-        <span class="tabular telemetry-pct">{pct}%</span>
       </div>
       {track.error && <p class="form-error telemetry-err">{track.error}</p>}
     </div>
@@ -186,9 +273,12 @@ export function DesktopControls({
   client,
   store,
   telemetry,
-  openTrigger = 0,
+  open,
+  startTrigger = 0,
+  view,
   onTelemetry,
-  onDialogOpenChange,
+  onOpenChange,
+  onMenuStateChange,
 }: DesktopControlsProps) {
   const uid = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -198,7 +288,6 @@ export function DesktopControls({
   const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const [dialogOpen, setDialogOpen] = useState(false);
   const [savedConfig, setSavedConfig] = useState<DesktopConfig>(() => ({ ...DEFAULT_DESKTOP_CONFIG }));
   const [draft, setDraft] = useState<DesktopConfig>(() => ({ ...DEFAULT_DESKTOP_CONFIG }));
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
@@ -206,6 +295,7 @@ export function DesktopControls({
   const [serverCaps, setServerCaps] = useState<ServerCapabilitiesInfo>({ pairing: false, diagnostics: false });
   const [diagnosticsOptIn, setDiagnosticsOptIn] = useState(false);
   const [pairCode, setPairCode] = useState('');
+  const [pairEditing, setPairEditing] = useState(false);
   const [pairStatus, setPairStatus] = useState<string | null>(null);
   const [activeInvite, setActiveInvite] = useState<ActiveInvite | null>(null);
   const [inviteNow, setInviteNow] = useState(() => Date.now());
@@ -215,18 +305,20 @@ export function DesktopControls({
   const [checkResult, setCheckResult] = useState<ServerCheckResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [savedFeedback, setSavedFeedback] = useState(false);
+  const [asrMode, setAsrMode] = useState<string | undefined>(undefined);
 
   const currentTelemetry = telemetry ?? createIdleTelemetry(draft.server_url, draft.session_id);
-  const running = currentTelemetry.running;
+  const running = bridge.isDesktopHost && currentTelemetry.running;
   const busy = busyAction !== null;
   const aecEligible = draft.sys && draft.mic;
   const captureUnsupported = hostInfo !== null && !hostInfo.supports_capture;
   const isDirty = !configsEqual(draft, savedConfig);
   const canSave = !running && !busy && isDirty;
-  const needsFinishRetry = !running && (pendingFinishSessionId !== null || store.sessionStatus === 'finishing');
-  const canRelease = !running && store.sessionStatus === 'finished' && !store.isViewer
+  const needsFinishRetry = bridge.isDesktopHost && !running && (pendingFinishSessionId !== null || store.sessionStatus === 'finishing');
+  const canRelease = bridge.isDesktopHost && !running && store.sessionStatus === 'finished' && !store.isViewer
     && store.sessionId !== DEFAULT_DESKTOP_CONFIG.session_id;
-  const canShareInvite = serverCaps.pairing
+  const canShareInvite = bridge.isDesktopHost
+    && serverCaps.pairing
     && !store.isViewer
     && store.transport.kind !== 'auth_required'
     && store.transport.kind !== 'not_found'
@@ -240,10 +332,7 @@ export function DesktopControls({
   );
   const showPairingSection = serverCaps.pairing || store.transport.kind === 'auth_required' || hasStoredAuth;
 
-  const openDialog = () => {
-    setDialogOpen(true);
-    onDialogOpenChange(true);
-  };
+  const openDialog = () => onOpenChange(true);
 
   const closeDialog = () => {
     if (busyRef.current) return;
@@ -251,8 +340,7 @@ export function DesktopControls({
       dialogRef.current.returnValue = '';
       if (dialogRef.current.open) dialogRef.current.close();
     }
-    setDialogOpen(false);
-    onDialogOpenChange(false);
+    onOpenChange(false);
   };
 
   async function resolveCapabilities(serverUrl: string, check: ServerCheckResult) {
@@ -274,10 +362,31 @@ export function DesktopControls({
   }
 
   useEffect(() => {
-    if (openTrigger > 0 && bridge.isDesktopHost) {
-      openDialog();
+    if (startTrigger > 0 && bridge.isDesktopHost && !running) {
+      void handleStartCapture(true);
     }
-  }, [openTrigger, bridge]);
+  }, [startTrigger, bridge]);
+
+  useEffect(() => {
+    onMenuStateChange?.({
+      running,
+      busy,
+      canStart: bridge.isDesktopHost && !running && !busy && !captureUnsupported,
+    });
+  }, [onMenuStateChange, bridge, running, busy, captureUnsupported]);
+
+  useEffect(() => {
+    if (!open || !view.healthy) {
+      setAsrMode(undefined);
+      return;
+    }
+    const ac = new AbortController();
+    void client.readAsrMode(ac.signal).then(
+      (value) => { if (!ac.signal.aborted && mountedRef.current) setAsrMode(value); },
+      () => { /* leave unreported on transient error */ },
+    );
+    return () => ac.abort();
+  }, [open, view.healthy, client, store.sessionId]);
 
   useEffect(() => {
     if (!activeInvite) return;
@@ -368,16 +477,16 @@ export function DesktopControls({
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (dialogOpen && !dlg.open) {
+    if (open && !dlg.open) {
       dlg.returnValue = '';
       dlg.showModal();
-    } else if (!dialogOpen && dlg.open) {
+    } else if (!open && dlg.open) {
       dlg.returnValue = '';
       dlg.close();
     }
-  }, [dialogOpen]);
-
-  if (!bridge.isDesktopHost) return null;
+    if (!open) return;
+    return bindDialogLightDismiss(dlg, closeDialog);
+  }, [open]);
 
   async function runBusy<T>(action: BusyAction, fn: () => Promise<T>): Promise<T | undefined> {
     if (busyRef.current) return undefined;
@@ -466,6 +575,7 @@ export function DesktopControls({
         throw new Error('Desktop pairing did not complete.');
       }
       setPairCode('');
+      setPairEditing(false);
       const reloaded = await bridge.loadConfig().catch(() => ({
         ...savedConfig,
         has_auth_token: true,
@@ -522,7 +632,7 @@ export function DesktopControls({
   }
 
   async function handleGenerateInvite(openPanel = false) {
-    if (openPanel && !dialogOpen) openDialog();
+    if (openPanel && !open) openDialog();
     const activeSid = (running ? currentTelemetry.session_id : store.sessionId) || client.getConfig().sessionId;
     const base = (client.getConfig().apiBase || draft.server_url).trim().replace(/\/+$/, '');
     if (!base) {
@@ -621,7 +731,7 @@ export function DesktopControls({
     setPendingFinishSessionId(null);
     setActiveInvite(null);
     onTelemetry(started.snap);
-    if (dialogOpen) closeDialog();
+    if (open) closeDialog();
   }
 
   async function handleStopCapture() {
@@ -675,6 +785,7 @@ export function DesktopControls({
     setDiagnosticsOptIn(false);
     setPendingFinishSessionId(null);
     setActiveInvite(null);
+    showToast('Session released', 'success');
   }
 
   const loopbackDevices = devices.filter((d) => d.kind === 'loopback');
@@ -692,496 +803,630 @@ export function DesktopControls({
   const inviteRemainingSec = activeInvite ? Math.max(0, Math.ceil((activeInvite.expiresAt - inviteNow) / 1000)) : 0;
   const inviteExpired = Boolean(activeInvite && inviteRemainingSec <= 0);
 
+  const modeParts = asrMode?.split(' + ').map((part) => MODE_LABELS.get(part.trim()));
+  const activeModeLabel = view.healthy && modeParts?.length && modeParts.every(Boolean)
+    ? modeParts.join(' + ')
+    : 'Unavailable';
+
   return (
     <>
-      <div class="desktop-strip" role="group" aria-label="Desktop audio capture">
-        {running ? (
-          <button
-            type="button"
-            class="btn btn-stop desktop-cta"
-            disabled={busy}
-            aria-label="Stop capture"
-            title="Stop audio capture and finalize session"
-            onClick={() => void handleStopCapture()}
-          >
-            <IconStop />
-            <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop'}</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            class="btn btn-primary desktop-cta"
-            disabled={busy || captureUnsupported}
-            aria-label="Start capture"
-            title={captureUnsupported
-              ? `Capture is unavailable on ${hostInfo?.platform ?? 'this platform'}`
-              : 'Start a verified capture session'}
-            onClick={() => void handleStartCapture(true)}
-          >
-            <IconPlay />
-            <span>{busyAction === 'start' ? 'Starting…' : 'Start'}</span>
-          </button>
-        )}
+      {bridge.isDesktopHost && (
+        <div class="desktop-strip" role="group" aria-label="Audio capture">
+          <LiveSourceButton
+            trackKey="sys"
+            track={topbarSysTrack}
+            running={running}
+            onClick={openDialog}
+          />
+          <LiveSourceButton
+            trackKey="mic"
+            track={topbarMicTrack}
+            running={running}
+            onClick={openDialog}
+          />
 
-        {needsFinishRetry && (
-          <button
-            type="button"
-            class="btn btn-stop"
-            disabled={busy}
-            aria-label="Retry finish session"
-            title="Retry finalizing the stopped session to flush final captions"
-            onClick={() => void handleRetryFinish()}
-          >
-            <IconRefresh />
-            <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
-          </button>
-        )}
+          {running ? (
+            <button
+              type="button"
+              class="btn btn-stop desktop-cta"
+              disabled={busy}
+              aria-label="Stop capture"
+              data-tip="Stop capture and finalize session"
+              onClick={() => void handleStopCapture()}
+            >
+              <span class="live-pulse" aria-hidden="true" />
+              <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              class="btn btn-primary desktop-cta"
+              disabled={busy || captureUnsupported}
+              aria-label="Start capture"
+              data-tip={captureUnsupported
+                ? `Capture is unavailable on ${hostInfo?.platform ?? 'this platform'}`
+                : 'Start a new capture session'}
+              onClick={() => void handleStartCapture(true)}
+            >
+              <IconPlay />
+              <span>{busyAction === 'start' ? 'Starting…' : 'Start'}</span>
+            </button>
+          )}
 
-        {canRelease && (
-          <button
-            type="button"
-            class="btn"
-            disabled={busy}
-            aria-label="Release session"
-            title="Release finished session from server memory (saved archive files stay on disk)"
-            onClick={() => void handleReleaseSession()}
-          >
-            <IconTrash />
-            <span class="btn-label">{busyAction === 'release' ? 'Releasing…' : 'Release session'}</span>
-          </button>
-        )}
-
-        {canShareInvite && (
-          <button
-            type="button"
-            class="btn"
-            disabled={busy}
-            aria-label="Share mobile link"
-            title="Generate a one-time read-only mobile invite link"
-            onClick={() => void handleGenerateInvite(true)}
-          >
-            <IconShare />
-            <span class="btn-label">{busyAction === 'invite' ? 'Sharing…' : 'Share'}</span>
-          </button>
-        )}
-
-        <div class="desktop-meters" aria-label="Audio input levels">
-          <MiniTrackMeter label="SYS" track={topbarSysTrack} running={running} />
-          <MiniTrackMeter label="MIC" track={topbarMicTrack} running={running} />
+          {needsFinishRetry && (
+            <button
+              type="button"
+              class="btn btn-stop"
+              disabled={busy}
+              aria-label="Retry finish session"
+              data-tip="Retry finalizing the stopped session"
+              onClick={() => void handleRetryFinish()}
+            >
+              <IconRefresh />
+              <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
+            </button>
+          )}
+          <span class="topbar-sep" aria-hidden="true" />
         </div>
-
-        <button
-          type="button"
-          class="btn"
-          aria-haspopup="dialog"
-          aria-expanded={dialogOpen}
-          aria-label="Capture and device settings"
-          title="Server, session, pairing, and audio device settings"
-          onClick={openDialog}
-        >
-          <IconSliders />
-          <span class="btn-label">Capture</span>
-        </button>
-      </div>
+      )}
 
       <dialog
         ref={dialogRef}
-        class="speaker-dialog capture-dialog"
+        class="drawer-dialog"
         aria-labelledby={`${uid}-title`}
+        {...({ closedby: busy ? 'none' : 'any' } as Record<string, unknown>)}
         onCancel={(e) => { if (busyRef.current) e.preventDefault(); }}
         onClose={() => {
           if (dialogRef.current) dialogRef.current.returnValue = '';
           if (mountedRef.current && !busyRef.current) {
-            setDialogOpen(false);
-            onDialogOpenChange(false);
+            onOpenChange(false);
           }
         }}
-        onClick={(e) => { if (e.target === dialogRef.current) closeDialog(); }}
       >
-        <div class="dialog-form">
-          <div class="dialog-head">
-            <h2 id={`${uid}-title`}>Capture &amp; Devices</h2>
-            <button type="button" class="icon-btn" disabled={busy} onClick={closeDialog} aria-label="Close" title="Close">
+        <div class="drawer-shell">
+          <header class="drawer-head">
+            <h1 id={`${uid}-title`}>Settings</h1>
+            <button
+              type="button"
+              class="icon-btn icon-ghost"
+              disabled={busy}
+              onClick={closeDialog}
+              aria-label="Close settings"
+            >
               <IconClose />
             </button>
-          </div>
+          </header>
 
-          {captureUnsupported && (
-            <p class="form-error" role="alert">
-              Native audio capture is not yet available on {hostInfo?.platform ?? 'this OS'}. You can still connect to view live captions.
-            </p>
-          )}
-          {actionError && <p class="form-error" role="alert">{actionError}</p>}
-
-          {activeInvite && (
-            <div class="share-box" role="region" aria-label="Mobile viewer invite link">
-              <div class="card-head">
-                <strong>Mobile viewer link</strong>
-                <span class={`tabular card-meta${inviteExpired ? ' text-err' : ''}`}>
-                  {inviteExpired ? 'Expired' : `Expires in ${formatCountdown(inviteRemainingSec)}`}
-                </span>
-              </div>
-              <div class="input-action-row">
-                <input
-                  type="text"
-                  readOnly
-                  value={activeInvite.url}
-                  aria-label="Read-only mobile invite URL"
-                  onClick={(e) => e.currentTarget.select()}
-                />
-                {inviteExpired ? (
-                  <button type="button" class="btn" disabled={busy} onClick={() => void handleGenerateInvite(false)}>
-                    <IconRefresh />
-                    <span>New link</span>
-                  </button>
-                ) : (
-                  <button type="button" class="btn btn-primary" onClick={handleCopyInvite}>
-                    {inviteCopied ? <IconCheck /> : <IconCopy />}
-                    <span>{inviteCopied ? 'Copied' : 'Copy'}</span>
-                  </button>
-                )}
-              </div>
-              <p class="card-meta">One-time read-only link for session <code>{activeInvite.sessionId}</code>.</p>
-            </div>
-          )}
-
-          <fieldset class="capture-fieldset" disabled={running || busy}>
-            <legend>Server &amp; Session</legend>
-
-            <div class="field">
-              <label for={`${uid}-server`}>Server URL</label>
-              <div class="input-action-row">
-                <input
-                  id={`${uid}-server`}
-                  type="url"
-                  value={draft.server_url}
-                  placeholder="http://127.0.0.1:8765"
-                  onInput={(e) => {
-                    pendingNewSessionIdRef.current = null;
-                    setDraft((prev) => ({ ...prev, server_url: e.currentTarget.value }));
-                    setCheckResult(null);
-                    setServerCaps({ pairing: false, diagnostics: false });
-                    setDiagnosticsOptIn(false);
-                    setPairStatus(null);
-                    setSavedFeedback(false);
-                  }}
-                />
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={running || busy}
-                  onClick={() => void handleTestServer()}
-                >
-                  {busyAction === 'test' ? 'Testing…' : 'Test'}
-                </button>
-              </div>
-              {checkResult && (
-                <p class={checkResult.ok ? 'check-ok' : 'form-error'} role={checkResult.ok ? 'status' : 'alert'}>
-                  {checkResult.ok ? (
-                    <>
-                      <IconCheck class="inline-icon" />
-                      <span>
-                        Connected{checkResult.version ? ` (v${checkResult.version})` : ''} · {checkResult.sessions.length} session{checkResult.sessions.length === 1 ? '' : 's'}
-                        {serverCaps.pairing ? ' · Pairing ON' : ''}
-                        {serverCaps.diagnostics ? ' · Diagnostics available' : ''}
-                      </span>
-                    </>
-                  ) : (
-                    <span>{checkResult.error || 'Unable to reach server.'}</span>
-                  )}
-                </p>
-              )}
-            </div>
-
-            <p class="card-meta">
-              {running ? (
-                <>Active session: <code>{currentTelemetry.session_id}</code></>
-              ) : store.sessionStatus === 'finished' ? (
-                <>Last session <code>{store.sessionId}</code> finished — Start creates a fresh session.</>
-              ) : (
-                'Each Start automatically creates a fresh call session.'
-              )}
-            </p>
-
-            {serverCaps.diagnostics && (
-              <label
-                class="check-label consent-check"
-                title="Off by default for every new session; never remembered across calls"
-              >
-                <input
-                  type="checkbox"
-                  disabled={running || busy}
-                  checked={diagnosticsOptIn}
-                  onChange={(e) => {
-                    pendingNewSessionIdRef.current = null;
-                    setDiagnosticsOptIn(e.currentTarget.checked);
-                  }}
-                />
-                <span>Save diagnostic audio samples on anomaly mark — enable only with participant consent</span>
-              </label>
+          <div class="drawer-body">
+            {bridge.isDesktopHost && captureUnsupported && (
+              <p class="form-error" role="alert">
+                Native audio capture is not yet available on {hostInfo?.platform ?? 'this OS'}. You can still view live captions.
+              </p>
             )}
+            {actionError && <p class="form-error" role="alert">{actionError}</p>}
 
-            {showPairingSection && (
-              <div class="pair-section">
-                <div class="fieldset-toolbar">
-                  <span class="pair-title">
-                    <IconKey class="inline-icon" />
-                    <strong>Desktop Pairing</strong>
+            {bridge.isDesktopHost && activeInvite && (
+              <section class="share-box" aria-label="Mobile viewer invite link">
+                <div class="card-head">
+                  <strong>Mobile viewer link</strong>
+                  <span class={`tabular card-meta${inviteExpired ? ' text-err' : ''}`}>
+                    {inviteExpired ? 'Expired' : `Expires in ${formatCountdown(inviteRemainingSec)}`}
                   </span>
-                  {hasStoredAuth && (
-                    <button
-                      type="button"
-                      class="chip-btn"
-                      disabled={running || busy}
-                      onClick={() => void handleClearAuth()}
-                    >
-                      {busyAction === 'clear_auth' ? 'Clearing…' : 'Clear auth'}
+                </div>
+                <div class="input-action-row">
+                  <input
+                    type="text"
+                    readOnly
+                    value={activeInvite.url}
+                    aria-label="Read-only mobile invite URL"
+                    onClick={(e) => e.currentTarget.select()}
+                  />
+                  {inviteExpired ? (
+                    <button type="button" class="btn" disabled={busy} onClick={() => void handleGenerateInvite(false)}>
+                      <IconRefresh />
+                      <span>New link</span>
+                    </button>
+                  ) : (
+                    <button type="button" class="btn btn-primary" onClick={handleCopyInvite}>
+                      {inviteCopied ? <IconCheck /> : <IconCopy />}
+                      <span>{inviteCopied ? 'Copied' : 'Copy'}</span>
                     </button>
                   )}
                 </div>
-                {pairingState.status === 'paired_match' ? (
-                  <p class="check-ok" role="status">
-                    <IconCheck class="inline-icon" />
-                    <span>Paired with {pairingState.pairedServerUrl}</span>
-                  </p>
-                ) : pairingState.status === 'paired_mismatch' ? (
-                  <p class="check-warn" role="status">
-                    <IconAlert class="inline-icon" />
-                    <span>Paired with {pairingState.pairedServerUrl} — does not match {pairingState.targetOrigin}</span>
-                  </p>
-                ) : pairingState.status === 'paired_unbound' ? (
-                  <p class="card-meta" role="status">
-                    Stored credential ({pairingState.pairedServerUrl ?? 'unbound'}) — enter a valid server URL or pair again.
-                  </p>
-                ) : (
-                  <p class="card-meta" role="status">Not paired with this server.</p>
-                )}
-                <div class="input-action-row">
-                  <input
-                    type="password"
-                    autocomplete="off"
-                    value={pairCode}
-                    placeholder={pairingState.status === 'paired_match' ? 'New one-time pairing code (optional)' : 'One-time desktop pairing code'}
-                    aria-label="Desktop pairing code"
-                    onInput={(e) => setPairCode(e.currentTarget.value)}
-                  />
+              </section>
+            )}
+
+            {bridge.isDesktopHost && (
+              <>
+                <section class="drawer-section" aria-label="Live audio input levels">
+                  <div class="fieldset-toolbar">
+                    <h2 class="section-label">Audio Input Levels</h2>
+                    {running && currentTelemetry.aec_active && (
+                      <span class="card-meta">AEC3 active</span>
+                    )}
+                  </div>
+                  <DetailedTrackRow trackKey="sys" track={topbarSysTrack} running={running} />
+                  <DetailedTrackRow trackKey="mic" track={topbarMicTrack} running={running} />
+                </section>
+
+                <fieldset class="drawer-section drawer-section-divided" disabled={running || busy}>
+                  <div class="fieldset-toolbar">
+                    <legend class="section-label">Audio Sources</legend>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      disabled={running || busy}
+                      data-tip="Refresh audio devices"
+                      onClick={() => void handleRefreshDevices()}
+                    >
+                      <IconRefresh class="inline-icon" />
+                      <span>{busyAction === 'devices' ? 'Refreshing…' : 'Refresh'}</span>
+                    </button>
+                  </div>
+
+                  <div class="source-row">
+                    <label class="check-label">
+                      <input
+                        type="checkbox"
+                        checked={draft.sys}
+                        onChange={(e) => {
+                          const checked = e.currentTarget.checked;
+                          setDraft((prev) => ({ ...prev, sys: checked }));
+                          setSavedFeedback(false);
+                        }}
+                      />
+                      <span>System audio</span>
+                    </label>
+                    <select
+                      class="source-select"
+                      aria-label="System loopback device"
+                      disabled={running || busy || !draft.sys}
+                      value={draft.sys_device ?? ''}
+                      onChange={(e) => {
+                        setDraft((prev) => ({ ...prev, sys_device: e.currentTarget.value || null }));
+                        setSavedFeedback(false);
+                      }}
+                    >
+                      <option value="">Default System Loopback</option>
+                      {hasSavedSysDevice && draft.sys_device && (
+                        <option value={draft.sys_device}>{draft.sys_device} (Saved)</option>
+                      )}
+                      {loopbackDevices.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.is_default ? `${d.name} (Default)` : d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div class="source-row">
+                    <label class="check-label">
+                      <input
+                        type="checkbox"
+                        checked={draft.mic}
+                        onChange={(e) => {
+                          const checked = e.currentTarget.checked;
+                          setDraft((prev) => ({ ...prev, mic: checked }));
+                          setSavedFeedback(false);
+                        }}
+                      />
+                      <span>Microphone</span>
+                    </label>
+                    <select
+                      class="source-select"
+                      aria-label="Microphone device"
+                      disabled={running || busy || !draft.mic}
+                      value={draft.mic_device ?? ''}
+                      onChange={(e) => {
+                        setDraft((prev) => ({ ...prev, mic_device: e.currentTarget.value || null }));
+                        setSavedFeedback(false);
+                      }}
+                    >
+                      <option value="">Default Microphone</option>
+                      {hasSavedMicDevice && draft.mic_device && (
+                        <option value={draft.mic_device}>{draft.mic_device} (Saved)</option>
+                      )}
+                      {micDevices.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.is_default ? `${d.name} (Default)` : d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <label
+                    class={`check-label check-dependent${aecEligible ? '' : ' is-dimmed'}`}
+                    data-tip={aecEligible ? 'Cancel system audio echo from microphone input' : 'Enable both System Audio and Microphone to use AEC3'}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={running || busy || !aecEligible}
+                      checked={aecEligible && draft.aec}
+                      onChange={(e) => {
+                        setDraft((prev) => ({ ...prev, aec: e.currentTarget.checked }));
+                        setSavedFeedback(false);
+                      }}
+                    />
+                    <span>Echo cancellation (AEC3)</span>
+                  </label>
+
+                  {serverCaps.diagnostics && (
+                    <label
+                      class="check-label"
+                      data-tip="Off by default for every new session; never remembered across calls. Enable only with participant consent."
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={running || busy}
+                        checked={diagnosticsOptIn}
+                        onChange={(e) => {
+                          pendingNewSessionIdRef.current = null;
+                          setDiagnosticsOptIn(e.currentTarget.checked);
+                        }}
+                      />
+                      <span>Diagnostic audio samples (consent)</span>
+                      <span class="tip-icon" aria-hidden="true"><IconInfo class="inline-icon" /></span>
+                    </label>
+                  )}
+                </fieldset>
+
+                <fieldset class="drawer-section drawer-section-divided" disabled={running || busy}>
+                  <legend class="section-label">Connection</legend>
+
+                  <div class="field">
+                    <label for={`${uid}-server`}>Server URL</label>
+                    <div class="input-action-row">
+                      <input
+                        id={`${uid}-server`}
+                        type="url"
+                        value={draft.server_url}
+                        placeholder="http://127.0.0.1:8765"
+                        onInput={(e) => {
+                          pendingNewSessionIdRef.current = null;
+                          setDraft((prev) => ({ ...prev, server_url: e.currentTarget.value }));
+                          setCheckResult(null);
+                          setServerCaps({ pairing: false, diagnostics: false });
+                          setDiagnosticsOptIn(false);
+                          setPairStatus(null);
+                          setSavedFeedback(false);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="btn"
+                        disabled={running || busy}
+                        onClick={() => void handleTestServer()}
+                      >
+                        {busyAction === 'test' ? 'Testing…' : 'Test'}
+                      </button>
+                    </div>
+                    {checkResult && (
+                      <p class={checkResult.ok ? 'check-ok' : 'form-error'} role={checkResult.ok ? 'status' : 'alert'}>
+                        {checkResult.ok ? (
+                          <>
+                            <IconCheck class="inline-icon" />
+                            <span>
+                              Connected{checkResult.version ? ` v${checkResult.version}` : ''}
+                              {serverCaps.pairing ? ' · Pairing' : ''}
+                              {serverCaps.diagnostics ? ' · Diagnostics' : ''}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{checkResult.error || 'Unable to reach server.'}</span>
+                        )}
+                      </p>
+                    )}
+                  </div>
+
+                  {showPairingSection && (
+                    <div class="drawer-subblock">
+                      <div class="fieldset-toolbar">
+                        <span class="pair-title">
+                          <IconKey class="inline-icon" />
+                          <strong>Desktop Pairing</strong>
+                        </span>
+                        <div class="drawer-foot-right">
+                          {pairingState.status === 'paired_match' && !pairEditing && (
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-sm"
+                              disabled={running || busy}
+                              onClick={() => setPairEditing(true)}
+                            >
+                              Re-pair
+                            </button>
+                          )}
+                          {hasStoredAuth && (
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-sm"
+                              disabled={running || busy}
+                              onClick={() => void handleClearAuth()}
+                            >
+                              {busyAction === 'clear_auth' ? 'Clearing…' : 'Clear'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {pairingState.status === 'paired_match' ? (
+                        <p class="check-ok" role="status">
+                          <IconCheck class="inline-icon" />
+                          <span>Paired with {pairingState.pairedServerUrl}</span>
+                        </p>
+                      ) : pairingState.status === 'paired_mismatch' ? (
+                        <p class="check-warn" role="status">
+                          <IconAlert class="inline-icon" />
+                          <span>Paired with {pairingState.pairedServerUrl} — does not match {pairingState.targetOrigin}</span>
+                        </p>
+                      ) : pairingState.status === 'paired_unbound' ? (
+                        <p class="card-meta" role="status">
+                          Stored credential ({pairingState.pairedServerUrl ?? 'unbound'}) — enter a valid server URL or pair again.
+                        </p>
+                      ) : (
+                        <p class="card-meta" role="status">Not paired with this server.</p>
+                      )}
+                      {(pairingState.status !== 'paired_match' || pairEditing) && (
+                        <div class="input-action-row">
+                          <input
+                            type="password"
+                            autocomplete="off"
+                            value={pairCode}
+                            placeholder={pairingState.status === 'paired_match' ? 'New pairing code' : 'One-time pairing code'}
+                            aria-label="Desktop pairing code"
+                            onInput={(e) => setPairCode(e.currentTarget.value)}
+                          />
+                          <button
+                            type="button"
+                            class="btn"
+                            disabled={running || busy || !pairCode.trim()}
+                            onClick={() => void handlePairDesktop()}
+                          >
+                            {busyAction === 'pair' ? 'Pairing…' : 'Pair'}
+                          </button>
+                        </div>
+                      )}
+                      {pairStatus && (
+                        <p class="check-ok" role="status">
+                          <IconCheck class="inline-icon" />
+                          <span>{pairStatus}</span>
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </fieldset>
+              </>
+            )}
+
+            <section class={`drawer-section${bridge.isDesktopHost ? ' drawer-section-divided' : ''}`} aria-label="Appearance">
+              <h2 class="section-label">Appearance</h2>
+
+              <div class="setting-row">
+                <span class="setting-label">Text size</span>
+                <div class="font-stepper">
                   <button
                     type="button"
-                    class="btn"
-                    disabled={running || busy || !pairCode.trim()}
-                    onClick={() => void handlePairDesktop()}
+                    class="icon-btn icon-sm"
+                    aria-label="Smaller text"
+                    data-tip="Smaller (-)"
+                    disabled={view.fontIdx === 0}
+                    onClick={() => view.onStepFont(-1)}
                   >
-                    {busyAction === 'pair' ? 'Pairing…' : 'Pair'}
+                    <IconMinus />
+                  </button>
+                  <span class="tabular font-readout">{Math.round(view.scale * 100)}%</span>
+                  <button
+                    type="button"
+                    class="icon-btn icon-sm"
+                    aria-label="Larger text"
+                    data-tip="Larger (+)"
+                    disabled={view.fontIdx === view.fontMaxIdx}
+                    onClick={() => view.onStepFont(1)}
+                  >
+                    <IconPlus />
                   </button>
                 </div>
-                {pairStatus && (
-                  <p class="check-ok" role="status">
+              </div>
+
+              <div class="setting-row">
+                <span class="setting-label">Theme</span>
+                <div class="seg-toggle" role="group" aria-label="Theme">
+                  <button
+                    type="button"
+                    class={`seg-toggle-btn${!view.isDark ? ' is-active' : ''}`}
+                    aria-pressed={!view.isDark}
+                    onClick={() => view.onSetTheme(false)}
+                  >
+                    <IconSun class="inline-icon" />
+                    <span>Light</span>
+                  </button>
+                  <button
+                    type="button"
+                    class={`seg-toggle-btn${view.isDark ? ' is-active' : ''}`}
+                    aria-pressed={view.isDark}
+                    onClick={() => view.onSetTheme(true)}
+                  >
+                    <IconMoon class="inline-icon" />
+                    <span>Dark</span>
+                  </button>
+                </div>
+              </div>
+
+              {!view.isViewer && (
+                <div class="setting-row">
+                  <span class="setting-label">Web Audio playback</span>
+                  <button
+                    type="button"
+                    class={`btn btn-sm${view.webAudio ? ' btn-primary' : ''}`}
+                    aria-pressed={view.webAudio}
+                    onClick={view.onToggleWebAudio}
+                  >
+                    {view.webAudio ? <IconVolumeOn class="inline-icon" /> : <IconVolumeOff class="inline-icon" />}
+                    <span>{view.webAudio ? 'On' : 'Muted'}</span>
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section class="drawer-section drawer-section-divided" aria-label="Session">
+              <h2 class="section-label">Session</h2>
+
+              <dl class="info-list">
+                <div class="info-row">
+                  <dt>Session ID</dt>
+                  <dd class="info-session">
+                    <code>{store.sessionId}</code>
+                    <button
+                      type="button"
+                      class="icon-btn icon-sm icon-ghost"
+                      aria-label="Copy session ID"
+                      data-tip="Copy session ID"
+                      onClick={view.onCopySessionId}
+                    >
+                      <IconCopy />
+                    </button>
+                  </dd>
+                </div>
+                <div class="info-row">
+                  <dt>Transcription</dt>
+                  <dd><span role="status">{activeModeLabel}</span></dd>
+                </div>
+                <div class="info-row">
+                  <dt>Connection</dt>
+                  <dd>
+                    {store.transport.detail}
+                    {view.isViewer ? ' · Read-only' : ''}
+                  </dd>
+                </div>
+                {hostInfo && (
+                  <div class="info-row">
+                    <dt>Client</dt>
+                    <dd class="tabular">{hostInfo.platform} · v{hostInfo.version}</dd>
+                  </div>
+                )}
+              </dl>
+
+              {(view.canExport || canShareInvite || canRelease) && (
+                <div class="session-actions-row">
+                  {view.canExport && (
+                    view.exportMdUrl && !view.useAuthenticatedExport ? (
+                      <a class="btn btn-sm" href={view.exportMdUrl} download={view.exportFile}>
+                        <IconDownload class="inline-icon" />
+                        <span>Export Markdown</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={!view.exportMdUrl}
+                        onClick={view.onAuthenticatedExport}
+                      >
+                        <IconDownload class="inline-icon" />
+                        <span>Export Markdown</span>
+                      </button>
+                    )
+                  )}
+                  {canShareInvite && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleGenerateInvite(false)}
+                    >
+                      <IconShare class="inline-icon" />
+                      <span>{busyAction === 'invite' ? 'Sharing…' : 'Share link'}</span>
+                    </button>
+                  )}
+                  {canRelease && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleReleaseSession()}
+                    >
+                      <IconTrash class="inline-icon" />
+                      <span>{busyAction === 'release' ? 'Releasing…' : 'Release'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <details class="shortcuts-details">
+                <summary class="shortcuts-summary">
+                  <span>Keyboard shortcuts</span>
+                  <IconChevronDown class="inline-icon ai-chevron" />
+                </summary>
+                <dl class="shortcut-list">
+                  {SHORTCUTS.map(([key, desc]) => (
+                    <div key={key} class="shortcut-row">
+                      <dt><kbd>{key}</kbd></dt>
+                      <dd>{desc}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            </section>
+          </div>
+
+          {bridge.isDesktopHost && (
+            <footer class="drawer-foot">
+              <div class="drawer-foot-left">
+                {savedFeedback && (
+                  <span class="check-ok" role="status">
                     <IconCheck class="inline-icon" />
-                    <span>{pairStatus}</span>
-                  </p>
+                    <span>Saved</span>
+                  </span>
                 )}
               </div>
-            )}
-          </fieldset>
-
-          <fieldset class="capture-fieldset" disabled={running || busy}>
-            <legend>Audio Sources</legend>
-            <div class="fieldset-toolbar">
-              <span class="card-meta">
-                {running ? 'Stop capture to switch devices' : `${loopbackDevices.length} output · ${micDevices.length} mic`}
-              </span>
-              <button
-                type="button"
-                class="chip-btn"
-                disabled={running || busy}
-                onClick={() => void handleRefreshDevices()}
-              >
-                <IconRefresh class="inline-icon" />
-                <span>{busyAction === 'devices' ? 'Refreshing…' : 'Refresh devices'}</span>
-              </button>
-            </div>
-
-            <div class="source-row">
-              <label class="check-label">
-                <input
-                  type="checkbox"
-                  checked={draft.sys}
-                  onChange={(e) => {
-                    const checked = e.currentTarget.checked;
-                    setDraft((prev) => ({ ...prev, sys: checked }));
-                    setSavedFeedback(false);
-                  }}
-                />
-                <span>System audio</span>
-              </label>
-              <select
-                class="source-select"
-                aria-label="System loopback device"
-                disabled={running || busy || !draft.sys}
-                value={draft.sys_device ?? ''}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, sys_device: e.currentTarget.value || null }));
-                  setSavedFeedback(false);
-                }}
-              >
-                <option value="">Default System Loopback</option>
-                {hasSavedSysDevice && draft.sys_device && (
-                  <option value={draft.sys_device}>{draft.sys_device} (Saved)</option>
+              <div class="drawer-foot-right">
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={!canSave}
+                  data-tip={running
+                    ? 'Stop capture to save changes'
+                    : !isDirty
+                      ? 'No unsaved changes'
+                      : 'Save settings'}
+                  onClick={() => void handleSaveConfig()}
+                >
+                  {busyAction === 'save' ? 'Saving…' : 'Save'}
+                </button>
+                {needsFinishRetry && (
+                  <button
+                    type="button"
+                    class="btn btn-stop"
+                    disabled={busy}
+                    onClick={() => void handleRetryFinish()}
+                  >
+                    <IconRefresh />
+                    <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
+                  </button>
                 )}
-                {loopbackDevices.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.is_default ? `${d.name} (Default)` : d.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div class="source-row">
-              <label class="check-label">
-                <input
-                  type="checkbox"
-                  checked={draft.mic}
-                  onChange={(e) => {
-                    const checked = e.currentTarget.checked;
-                    setDraft((prev) => ({ ...prev, mic: checked }));
-                    setSavedFeedback(false);
-                  }}
-                />
-                <span>Microphone</span>
-              </label>
-              <select
-                class="source-select"
-                aria-label="Microphone device"
-                disabled={running || busy || !draft.mic}
-                value={draft.mic_device ?? ''}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, mic_device: e.currentTarget.value || null }));
-                  setSavedFeedback(false);
-                }}
-              >
-                <option value="">Default Microphone</option>
-                {hasSavedMicDevice && draft.mic_device && (
-                  <option value={draft.mic_device}>{draft.mic_device} (Saved)</option>
+                {running ? (
+                  <button
+                    type="button"
+                    class="btn btn-stop"
+                    disabled={busy}
+                    onClick={() => void handleStopCapture()}
+                  >
+                    <IconStop />
+                    <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={busy || captureUnsupported || (!draft.sys && !draft.mic)}
+                    data-tip={!draft.sys && !draft.mic ? 'Enable at least one audio source' : undefined}
+                    onClick={() => void handleStartCapture(false)}
+                  >
+                    <IconPlay />
+                    <span>{busyAction === 'start' ? 'Starting…' : 'Start capture'}</span>
+                  </button>
                 )}
-                {micDevices.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.is_default ? `${d.name} (Default)` : d.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <label
-              class={`check-label check-dependent${aecEligible ? '' : ' is-dimmed'}`}
-              title={aecEligible ? 'Cancel system audio echo from microphone input' : 'Enable both System Audio and Microphone to use AEC3'}
-            >
-              <input
-                type="checkbox"
-                disabled={running || busy || !aecEligible}
-                checked={aecEligible && draft.aec}
-                onChange={(e) => {
-                  setDraft((prev) => ({ ...prev, aec: e.currentTarget.checked }));
-                  setSavedFeedback(false);
-                }}
-              />
-              <span>Echo cancellation (AEC3)</span>
-            </label>
-          </fieldset>
-
-          <fieldset class="capture-fieldset">
-            <legend>Live Levels &amp; Track Status</legend>
-            <DetailedTrackRow label="System audio" track={topbarSysTrack} running={running} />
-            <DetailedTrackRow label="Microphone" track={topbarMicTrack} running={running} />
-            <div class="telemetry-meta">
-              <span class="card-meta">
-                {running
-                  ? `Capturing to ${currentTelemetry.session_id}${currentTelemetry.aec_active ? ' · AEC3 active' : ''}`
-                  : store.sessionStatus === 'finished'
-                    ? `Session ${store.sessionId} finished`
-                    : 'Capture idle'}
-              </span>
-              {hostInfo && (
-                <span class="card-meta tabular">{hostInfo.platform} · v{hostInfo.version}</span>
-              )}
-            </div>
-          </fieldset>
-
-          <div class="dialog-actions capture-actions">
-            {savedFeedback && (
-              <span class="check-ok save-feedback" role="status">
-                <IconCheck class="inline-icon" />
-                <span>Saved</span>
-              </span>
-            )}
-            {canShareInvite && (
-              <button
-                type="button"
-                class="btn"
-                disabled={busy}
-                onClick={() => void handleGenerateInvite(false)}
-              >
-                <IconShare />
-                <span>{busyAction === 'invite' ? 'Generating…' : 'Share mobile link'}</span>
-              </button>
-            )}
-            {canRelease && (
-              <button
-                type="button"
-                class="btn"
-                disabled={busy}
-                onClick={() => void handleReleaseSession()}
-              >
-                <IconTrash />
-                <span>{busyAction === 'release' ? 'Releasing…' : 'Release session'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              class="btn"
-              disabled={!canSave}
-              title={running
-                ? 'Stop capture to save changes'
-                : !isDirty
-                  ? 'No unsaved changes'
-                  : 'Save settings'}
-              onClick={() => void handleSaveConfig()}
-            >
-              {busyAction === 'save' ? 'Saving…' : 'Save'}
-            </button>
-            {needsFinishRetry && (
-              <button
-                type="button"
-                class="btn btn-stop"
-                disabled={busy}
-                onClick={() => void handleRetryFinish()}
-              >
-                <IconRefresh />
-                <span>{busyAction === 'finish' ? 'Finishing…' : 'Retry Finish'}</span>
-              </button>
-            )}
-            {running ? (
-              <button
-                type="button"
-                class="btn btn-stop"
-                disabled={busy}
-                onClick={() => void handleStopCapture()}
-              >
-                <IconStop />
-                <span>{busyAction === 'stop' ? 'Finishing…' : 'Stop & Finish'}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                class="btn btn-primary"
-                disabled={busy || captureUnsupported || (!draft.sys && !draft.mic)}
-                title={!draft.sys && !draft.mic ? 'Enable at least one audio source' : undefined}
-                onClick={() => void handleStartCapture(false)}
-              >
-                <IconPlay />
-                <span>{busyAction === 'start' ? 'Starting…' : 'Start capture'}</span>
-              </button>
-            )}
-          </div>
+              </div>
+            </footer>
+          )}
         </div>
       </dialog>
     </>
