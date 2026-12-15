@@ -59,7 +59,7 @@ Windows x64 在独立的 GitHub Actions 作业中从锁文件构建 NSIS，执�
 
 ### 2.1 `sidear-io/`：Rust 采音库提取与平台抽象
 
-在 `sidear-io/Cargo.toml` 保留 `[[bin]] name = "sidear-io"` 同时新增 `[lib] name = "sidear_io"`，版本号与服务端保持一致（`0.3.1-rc.1`）：
+在 `sidear-io/Cargo.toml` 保留 `[[bin]] name = "sidear-io"` 同时新增 `[lib] name = "sidear_io"`，版本号与服务端保持一致：
 
 - **设备枚举（`backend/mod.rs`、`windows.rs`、`linux.rs`、`macos.rs`）**：
   - 定义跨平台模型 `AudioDevice { id, name, kind: Loopback | Mic, is_default }` 与 `list_devices() -> Result<Vec<AudioDevice>, String>`。
