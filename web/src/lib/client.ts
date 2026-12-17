@@ -10,7 +10,7 @@ import {
   type SidearStore,
   type SpeakerUpdateRequest,
   type UserInputRequest,
-} from './store.ts';
+} from '../state/store.ts';
 
 export type SinkConfig = {
   apiBase: string;

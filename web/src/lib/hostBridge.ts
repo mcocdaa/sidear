@@ -1,4 +1,4 @@
-import type { SessionSnapshot, SidearEvent, TransportKind, TransportState } from './store.ts';
+import type { SessionSnapshot, SidearEvent, TransportKind, TransportState } from '../state/store.ts';
 
 export type AudioDeviceKind = 'loopback' | 'mic';
 

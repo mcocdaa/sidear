@@ -1,6 +1,6 @@
 //! Thin Tauri v2 desktop host for Sidear.
 //!
-//! Exposes the 13 single-path IPC commands consumed by `web/src/hostBridge.ts`
+//! Exposes the 13 single-path IPC commands consumed by `web/src/lib/hostBridge.ts`
 //! (with zero raw `auth_token` arguments or WebView config fields), manages the
 //! single active `sidear_io::runtime::CaptureHandle`, proxies origin-bound
 //! Bearer-authenticated REST calls and generation-guarded `RawEventSubscriber`
@@ -54,7 +54,7 @@ const TRAY_MENU_TOGGLE: &str = "tray_toggle";
 const TRAY_MENU_STOP: &str = "tray_stop";
 const TRAY_MENU_QUIT: &str = "tray_quit";
 
-/// Host runtime capabilities matching `web/src/hostBridge.ts` (`HostInfo`).
+/// Host runtime capabilities matching `web/src/lib/hostBridge.ts` (`HostInfo`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub platform: String,
@@ -62,7 +62,7 @@ pub struct HostInfo {
     pub supports_capture: bool,
 }
 
-/// Pairing result returned to WebView (`web/src/hostBridge.ts`: `DesktopPairResult`).
+/// Pairing result returned to WebView (`web/src/lib/hostBridge.ts`: `DesktopPairResult`).
 /// Intentionally omits the raw Bearer `token`, which is stored natively on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPairResult {
@@ -73,7 +73,7 @@ pub struct DesktopPairResult {
 }
 
 /// Transport status payload emitted on `sidear://session-transport`, matching
-/// `TransportState` (`{ kind, detail }`) in `web/src/store.ts` and `web/src/hostBridge.ts`.
+/// `TransportState` (`{ kind, detail }`) in `web/src/state/store.ts` and `web/src/lib/hostBridge.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTransportPayload {
     pub kind: String,
@@ -1503,7 +1503,7 @@ mod tests {
                 detail: format!("detail-{kind}"),
             });
             assert_eq!(name, "sidear://session-transport");
-            // Must emit `{ kind, detail }` directly (matching web/src/hostBridge.ts unwrapTransportPayload),
+            // Must emit `{ kind, detail }` directly (matching web/src/lib/hostBridge.ts unwrapTransportPayload),
             // never the tagged enum `{ kind: "transport", status, detail }`!
             assert_eq!(
                 payload,

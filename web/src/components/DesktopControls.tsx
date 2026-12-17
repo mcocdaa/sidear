@@ -6,7 +6,7 @@ import {
   type PrepareSessionError,
   type ServerCapabilitiesInfo,
   type SidearClient,
-} from './client.ts';
+} from '../lib/client.ts';
 import {
   DEFAULT_DESKTOP_CONFIG,
   createIdleTelemetry,
@@ -20,7 +20,7 @@ import {
   type ServerCheckResult,
   type TelemetrySnapshot,
   type TrackTelemetry,
-} from './hostBridge.ts';
+} from '../lib/hostBridge.ts';
 import {
   IconAlert,
   IconCheck,
@@ -42,8 +42,8 @@ import {
   IconVolumeOff,
   IconVolumeOn,
 } from './icons.tsx';
-import { bindDialogLightDismiss, showToast } from './overlay.ts';
-import type { SidearStore } from './store.ts';
+import { bindDialogLightDismiss, showToast } from '../lib/overlay.ts';
+import type { SidearStore } from '../state/store.ts';
 
 const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['F', 'Toggle Focus Mode'],

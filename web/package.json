@@ -7,7 +7,7 @@
     "dev": "vite",
     "lint": "node scripts/check-ui.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/store.test.ts",
+    "test": "node --experimental-strip-types --test src/state/store.test.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },

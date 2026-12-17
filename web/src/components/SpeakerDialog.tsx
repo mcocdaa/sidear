@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
-import type { SidearClient } from './client.ts';
+import type { SidearClient } from '../lib/client.ts';
 import { IconClose } from './icons.tsx';
-import { bindDialogLightDismiss } from './overlay.ts';
-import { isUnassigned, SPEAKER_PALETTE, type SidearStore } from './store.ts';
+import { bindDialogLightDismiss } from '../lib/overlay.ts';
+import { isUnassigned, SPEAKER_PALETTE, type SidearStore } from '../state/store.ts';
 
 const SWATCH_NAMES = new Map<string, string>([
   ['#3b82f6', 'Blue'], ['#10b981', 'Green'], ['#f59e0b', 'Amber'], ['#ec4899', 'Pink'],

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodePcmChunk, isRawPcmMime, parseSampleRate } from './audioPlayer.ts';
-import { CaptionScroll } from './captionScroll.ts';
+import { decodePcmChunk, isRawPcmMime, parseSampleRate } from '../lib/audioPlayer.ts';
+import { CaptionScroll } from '../lib/captionScroll.ts';
 import {
   SidearClient,
   applyBrowserPairResult,
@@ -15,7 +15,7 @@ import {
   type HistoryLike,
   type LocationLike,
   type PrepareSessionError,
-} from './client.ts';
+} from '../lib/client.ts';
 import {
   DEFAULT_DESKTOP_CONFIG,
   captureWarnings,
@@ -35,7 +35,7 @@ import {
   type TauriEvent,
   type TauriGlobal,
   type TelemetrySnapshot,
-} from './hostBridge.ts';
+} from '../lib/hostBridge.ts';
 import {
   LIVE_EVENT_TYPES,
   SPEAKER_PALETTE,

@@ -1,14 +1,14 @@
 import './styles.css';
 import { render } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { WebAudioPlayer } from './audioPlayer.ts';
-import { getAudioSourceSpec } from './audioSources.tsx';
-import { CaptionScroll } from './captionScroll.ts';
-import { SidearClient, extractHashPairCode, redeemBrowserPairCode, resolveSinkConfig } from './client.ts';
-import { CompanionRail } from './CompanionRail.tsx';
-import { DesktopControls, type DesktopMenuState } from './DesktopControls.tsx';
+import { WebAudioPlayer } from './lib/audioPlayer.ts';
+import { getAudioSourceSpec } from './components/audioSources.tsx';
+import { CaptionScroll } from './lib/captionScroll.ts';
+import { SidearClient, extractHashPairCode, redeemBrowserPairCode, resolveSinkConfig } from './lib/client.ts';
+import { CompanionRail } from './components/CompanionRail.tsx';
+import { DesktopControls, type DesktopMenuState } from './components/DesktopControls.tsx';
 import faviconUrl from './favicon.svg';
-import { createHostBridge, extractLocalCaptureAlerts, type TelemetrySnapshot } from './hostBridge.ts';
+import { createHostBridge, extractLocalCaptureAlerts, type TelemetrySnapshot } from './lib/hostBridge.ts';
 import {
   IconAlert,
   IconArrowDown,
@@ -22,9 +22,9 @@ import {
   IconStop,
   IconUserSwitch,
   IconWaves,
-} from './icons.tsx';
-import { installHoverTooltips, showToast } from './overlay.ts';
-import { SpeakerDialog } from './SpeakerDialog.tsx';
+} from './components/icons.tsx';
+import { installHoverTooltips, showToast } from './lib/overlay.ts';
+import { SpeakerDialog } from './components/SpeakerDialog.tsx';
 import {
   SidearStore,
   describeTrack,
@@ -33,7 +33,7 @@ import {
   isItemExpired,
   type QualityMarker,
   type TranscriptSegment,
-} from './store.ts';
+} from './state/store.ts';
 
 const FONT_STEPS = [0.85, 1, 1.15, 1.35, 1.6, 1.9] as const;
 const AUDIO_STORAGE_KEY = 'sidear:web-audio';

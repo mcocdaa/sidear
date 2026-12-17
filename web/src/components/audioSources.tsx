@@ -1,5 +1,5 @@
 import type { ComponentType } from 'preact';
-import type { TrackState } from './hostBridge.ts';
+import type { TrackState } from '../lib/hostBridge.ts';
 import { IconFileAudio, IconMic, IconSpeaker, IconWaves } from './icons.tsx';
 
 export interface AudioSourceSpec {

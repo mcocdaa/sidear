@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import type { SidearClient } from './client.ts';
+import type { SidearClient } from '../lib/client.ts';
 import {
   IconArrowUp,
   IconChevronDown,
@@ -9,7 +9,7 @@ import {
   IconWaves,
 } from './icons.tsx';
 import { Markdown } from './markdown.tsx';
-import type { CardItem, MediaOut, SidearStore, UserInput } from './store.ts';
+import type { CardItem, MediaOut, SidearStore, UserInput } from '../state/store.ts';
 
 const humanize = (raw: string): string =>
   raw.replace(/[._/-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim().replace(/\b\w/g, (c) => c.toUpperCase());

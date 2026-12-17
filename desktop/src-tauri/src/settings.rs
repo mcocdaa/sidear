@@ -17,7 +17,7 @@ use sidear_io::runtime::CaptureOptions;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// WebView-facing desktop client settings matching `web/src/hostBridge.ts` (`DesktopConfig`).
+/// WebView-facing desktop client settings matching `web/src/lib/hostBridge.ts` (`DesktopConfig`).
 ///
 /// Intentionally omits any raw `auth_token` secret; WebView only observes
 /// `has_auth_token` and `paired_server_url` (both owned natively on disk).
