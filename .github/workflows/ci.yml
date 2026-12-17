@@ -15,15 +15,14 @@ permissions:
   contents: read
 
 jobs:
-  server-image:
-    name: Linux server image and offline session smoke test
+  deploy-config:
+    name: Deploy config validation
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-      - run: docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet
-      - run: docker build -f deploy/Dockerfile -t sidear:ci .
-      - run: docker run --rm -i --network none --read-only --tmpfs /tmp --entrypoint python sidear:ci - < deploy/smoke.py
+      - name: Validate Compose config syntax
+        run: docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet
 
   python:
     name: Python (ruff + ty + pytest)
@@ -117,10 +116,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint with Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
 
   sidear-io-windows:
     name: sidear-io Windows (fmt + clippy + test)
@@ -148,7 +147,43 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint with Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
+
+  desktop-windows:
+    name: desktop Windows (fmt + clippy + test)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Ensure frontendDist directory exists for tauri_build
+        run: mkdir -p web/dist && printf '<!doctype html>\n' > web/dist/index.html
+
+      - name: Check formatting with rustfmt
+        working-directory: desktop/src-tauri
+        run: cargo fmt --check
+
+      - name: Lint with Clippy
+        working-directory: desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked

@@ -26,7 +26,7 @@ npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri dev
 npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles nsis -- --locked
 ```
 
-The [Windows installer workflow](../.github/workflows/desktop-windows.yml) builds the shared UI, runs native tests, and uploads the unsigned installer and its SHA-256 checksum for 14 days. Download the artifact for the intended commit. Compare the output of `Get-FileHash -Algorithm SHA256 .\<installer>.exe` with the checksum before testing. This workflow has read-only repository access and cannot publish a release.
+The [Release workflow](../.github/workflows/release.yml) runs on `v*` tags and manual `workflow_dispatch`: after verifying version parity and checks, its read-only Windows packaging job builds the shared UI, runs native release tests with embedded assets, and produces the unsigned NSIS installer and its SHA-256 checksum (uploaded as workflow artifacts for 14 days, and published to the GitHub Release on `v*` tags). Compare the output of `Get-FileHash -Algorithm SHA256 .\<installer>.exe` with the checksum before testing. Regular branch commits only run fast code checks in [CI](../.github/workflows/ci.yml) without building installers.
 
 For local host checks, run `npm run build --prefix web` at the repository root. Then run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` in `desktop/src-tauri`.
 

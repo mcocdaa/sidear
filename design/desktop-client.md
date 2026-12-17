@@ -46,7 +46,7 @@ flowchart TB
 
 Tauri CLI 在前端工程根目录 `desktop/` 执行开发和构建命令，两者都通过 `../web` 使用共享前端。Tauri 按配置所在的 `desktop/src-tauri/` 解析 `frontendDist`，将 `../../web/dist` 嵌入安装包。任一命令失败即停止，不使用旧产物兜底。契约测试从两个基准目录解析并核对目标。
 
-Windows x64 在独立的 GitHub Actions 作业中从锁文件构建 NSIS，执行原生测试，仅将一个安装包和对应的 SHA-256 文件作为本次构建的产物。构建无发布权限。安装、WebView2、托盘、真实设备切换、回声和插话由 Windows 真机另行验收。
+日常提交与 PR 的 CI（`.github/workflows/ci.yml`）仅执行快速代码、格式化、Clippy 与单元测试，不构建 Docker 镜像或桌面安装包。Windows x64 NSIS 安装包构建归入统一 CD/Release 流水线（`.github/workflows/release.yml`，仅在推送 `v*` 标签或手动 `workflow_dispatch` 时触发）：先通过版本一致性与全量检查门禁，再在独立只读作业中从锁文件构建 NSIS 并执行内嵌资源原生测试，仅产出单个安装包与对应 SHA-256 校验文件（手动触发仅上传 14 天构建产物；`v*` 标签由独立 `publish-release` 作业随 `sidear-io` 二进制一并发布至 GitHub Release）。安装、WebView2、托盘、真实设备切换、回声和插话由 Windows 真机另行验收。
 
 ### 多端本机构建
 

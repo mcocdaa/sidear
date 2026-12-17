@@ -4,10 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "sidear-io/Cargo.toml"
   workflow_dispatch:
 
 concurrency:
@@ -18,8 +14,92 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Release gate (version parity + checks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install Python dependencies
+        run: uv sync --frozen
+
+      - name: Verify tag matches manifest versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          uv run --frozen python - <<'PY'
+          import json
+          import os
+          import tomllib
+          from pathlib import Path
+          from packaging.version import Version
+
+          tag_ver = os.environ["TAG_NAME"].removeprefix("v")
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          assert Version(py_ver) == Version(tag_ver), (py_ver, tag_ver)
+          for manifest in ("sidear-io/Cargo.toml", "desktop/src-tauri/Cargo.toml"):
+              cargo_ver = tomllib.loads(Path(manifest).read_text(encoding="utf-8"))["package"]["version"]
+              assert cargo_ver == tag_ver, (manifest, cargo_ver, tag_ver)
+          tauri_ver = json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          assert tauri_ver == tag_ver, (tauri_ver, tag_ver)
+          print(f"Verified tag v{tag_ver} across Python, Rust, and Tauri manifests.")
+          PY
+
+      - name: Validate Compose config syntax
+        run: docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet
+
+      - name: Lint, format, typecheck, and test Python
+        run: |
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check src tests
+          uv run --frozen ty check src
+          uv run --frozen pytest
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Lint, typecheck, test, and build Web
+        working-directory: web
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+
+  server-image:
+    name: Build & smoke-test Linux server image
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build Linux server container image
+        run: docker build -f deploy/Dockerfile -t sidear:release .
+
+      - name: Run offline container session smoke test
+        run: docker run --rm -i --network none --read-only --tmpfs /tmp --entrypoint python sidear:release - < deploy/smoke.py
+
   build-sidear-io:
     name: Build sidear-io (${{ matrix.asset_name }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -40,6 +120,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -90,12 +172,78 @@ jobs:
             dist/${{ matrix.asset_name }}
             dist/${{ matrix.asset_name }}.sha256
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
+
+  build-desktop-windows:
+    name: Build Windows desktop NSIS installer
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install shared Web dependencies
+        run: npm ci --prefix web
+
+      - name: Build the Windows x64 installer with the shared Web UI
+        working-directory: desktop
+        run: npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles nsis -- --locked
+
+      - name: Test the native host with embedded assets
+        working-directory: desktop/src-tauri
+        run: cargo test --locked --release --features tauri/custom-protocol
+
+      - name: Package installer and SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(desktop/src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if [ "${#files[@]}" -ne 1 ] || [ ! -s "${files[0]}" ]; then
+            echo "Expected one nonempty NSIS installer" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          asset_name="$(basename "${files[0]}")"
+          cp "${files[0]}" "dist/${asset_name}"
+          (cd dist && sha256sum "${asset_name}" > "${asset_name}.sha256")
+          ls -lh dist/
+          cat "dist/${asset_name}.sha256"
+
+      - name: Upload desktop installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidear-desktop-windows-x64
+          path: |
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
 
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-sidear-io
+    needs:
+      - verify
+      - server-image
+      - build-sidear-io
+      - build-desktop-windows
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -104,7 +252,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: sidear-io-*
+          pattern: sidear-*
           path: dist
           merge-multiple: true
 

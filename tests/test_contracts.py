@@ -254,3 +254,29 @@ def test_design_docs_separate_user_design_and_index_all_files() -> None:
     agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "(design/user-design.md)" in agents_text
     assert "(design/README.md)" in agents_text
+
+
+def test_ci_and_release_workflows_separate_checks_from_packaging() -> None:
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    workflows = sorted(p.name for p in wf_dir.glob("*.yml"))
+    assert workflows == ["ci.yml", "release.yml"], workflows
+
+    ci_text = (wf_dir / "ci.yml").read_text(encoding="utf-8")
+    assert "pull_request:" in ci_text
+    assert "docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet" in ci_text
+    for forbidden in ("docker build", "tauri build", "gh release"):
+        assert forbidden not in ci_text, f"CI must not run packaging step: {forbidden}"
+
+    release_text = (wf_dir / "release.yml").read_text(encoding="utf-8")
+    assert 'tags:\n      - "v*"' in release_text
+    assert "workflow_dispatch:" in release_text
+    assert "pull_request:" not in release_text
+    assert "branches:" not in release_text
+    for required in (
+        "docker build -f deploy/Dockerfile",
+        "deploy/smoke.py",
+        "cargo build --locked --release",
+        "tauri build --ci --bundles nsis -- --locked",
+        "startsWith(github.ref, 'refs/tags/v')",
+    ):
+        assert required in release_text, f"release.yml missing CD step: {required}"
