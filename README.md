@@ -35,7 +35,7 @@ flowchart LR
     CORE <-->|"subscribe + Gate + emit"| PROC["Processor Plugins (ASR / LLM / Agent / TTS / Audio-LLM)"]
     CORE -->|"in-process subscribe"| SINK["Sink Plugins (CLI Subtitles / Audio Out / Archive)"]
     CORE <-->|"SessionManager RPC / stream"| TRANS["External Transports (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
-    TRANS -->|"WS / SSE (no audio.chunk)"| WEB["Web Sink (Preact + TS, ~1.5k LOC)"]
+    TRANS -->|"WS / SSE (no audio.chunk)"| WEB["Web Sink (Shared Preact + TS UI)"]
     TRANS <-->|"stdio / Streamable HTTP /mcp"| MCP["External MCP Clients (agy / codex)"]
 ```
 
@@ -49,7 +49,7 @@ flowchart LR
 - **Track-isolated speakers with retroactive merge/unmerge & single-segment reassign**: Speakers on `ambient` tracks start track-prefixed (`mic:spk_1`, `sys:spk_1`, `file:spk_1`) with a unified 8-color palette and can be renamed, merged, unmerged (`merge_into: ""`), or reassigned per individual segment (`seg_id`) via `speaker.updated`, syncing live across the Web UI, CLI, and MCP.
 - **Unified fault alerting (zero new `EventType`)**: Capture failures (`sidear-io`), universal read-only ASR error monitoring (`health.py`), and `XfyunASRProcessor` fault/reconnect notices all reuse `card.emit` with deterministic `card_id`s and auto-clear on recovery via `ttl_sec=0`, surfacing as an always-visible top alert banner in the Web UI even in CC Focus Mode.
 
-See [design/architecture.md](design/architecture.md) for the single-path kernel specification, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md) for the v0.2 AEC3 + streaming diarization + fast CLI upgrade, and [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) for v0.3.1 capture recovery, ASR hardening, unified fault alerting, and frontend sync.
+See [design/user-design.md](design/user-design.md) for the user-mandated product and UX baseline, [design/README.md](design/README.md) for the full documentation index, [design/architecture.md](design/architecture.md) for the single-path kernel specification, [design/server-boundaries.md](design/server-boundaries.md) and [design/app-api.md](design/app-api.md) for service extension and multi-client contracts, and [design/desktop-client.md](design/desktop-client.md) for the desktop, capture, and shared Web client architecture.
 
 ---
 
@@ -73,7 +73,7 @@ Sidear builds strictly bottom-up: **v0 + L0 + L1 Audio I/O + L2** locks the mini
 | **External Transports** | `server.py` (FastAPI HTTP/SSE/WS: sessions CRUD, `/transcript`, `/segments/{seg_id}/speaker`, `/inputs`, `/state/{ns}`, `/context/{name}`, progressive `/media/{id}`, `/media/stop`, `/export?format=md\|json`, persistent `?role=` WS with single-active-writer guard; strict `404`/`4404`), `McpBridge` (`src/sidear/mcp_bridge.py`, Live MCP via `stdio` or `/mcp` with 9 session tools including `session_update_speaker(seg_id=...)`) | Authenticated remote gateway (external proxy) |
 | **Sources & Audio I/O** | `FileReplaySource` (off-thread WAV replay + `audio.eos`), persistent WebSocket binary PCM16LE ingest (`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}` + single-active-writer guard), unified Rust host sidecar **`sidear-io/`** (pure-Rust `sonora` WebRTC AEC3 with `has_clock_drift` on `--sys`+`--mic`; Windows WASAPI self-excluded loopback + 6-code capture recovery + default-device hot-switch listener + best-effort `StreamOption::Raw`; Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with reopen loop & half-duplex anti-loop gate; WS connect/send timeouts + Ping-first keepalive + `alert-io-<track>` fault/auto-clear cards; `WH_KEYBOARD_LL` / terminal PTT defaulting to `F9` on Windows / `Enter` on Linux; `<25ms` interruptible `media.out` playback; crash-safe Windows ducking) | macOS `CATapDescription` backend in `sidear-io` |
 | **Processors** | **ASR**: `QwenASRProcessor` (streaming with local speaker labels), `DeepSeekASRProcessor` (BYO DeepSeek ASR API, pipelined per-track RMS VAD with onset `t_session`) + `LocalSpeakerTurns` (`--asr deepseek-diarized`, primary local-diarized interview ASR using local ONNX segmentation & embedding), `XfyunASRProcessor` (iFlytek RTASR LLM streaming WebSocket, `<500ms` captions, `role_type=2` word-level diarization, send/liveness timeouts, exponential backoff, `XFYUN_VAD_RMS`, idle auto-close, native fault & reconnect alerts, `TrackRole.QUERY` isolation), `MockASRProcessor` · **Health**: read-only `watch_asr_health` (`health.py`) emitting/clearing `alert-asr-<proc_id>` cards · **L2 Fast-Track & TTS**: `LLMProcessor` + 3-tier bounded `context_window` + `notes`/`qa`/`secretary` presets, `OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 Slow-Track Agent**: read-only sandboxed `AgentProcessor` (`CodexAppServerDriver` with hermetic isolated `CODEX_HOME`, env scrubbing & watermark push wakeup; external clients like `agy` connect manually to `/mcp` or `sidear mcp`) | Additional streaming ASR providers (Soniox / Doubao SAUC / local Sherpa-ONNX); optional local `sherpa-onnx` TTS; L3: thin scenario presets & specialist `AudioLLMProcessor` |
-| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), opt-in `JsonlArchiveSink` + `render_markdown` (`GET /api/sessions/{id}/export?format=md\|json`), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, and lean **Preact + TypeScript + Vite Web Sink** (`web/`, ~1.5k LOC: Live CC Captions sorted by `(t_session, seq)`, CC Focus Mode, always-visible top fault alert banner even in CC Focus Mode, speaker rename/merge/unmerge & live single-segment reassign UI, IME-safe "Ask AI" `user.input`, streaming Web Audio `audio/pcm` + container `media.out` playback muted by default, 1-click Export Markdown) | Downstream sync integrations (e.g. [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
+| **Sinks & Web UI** | `CliSubtitleSink` (ANSI terminal CC), opt-in `JsonlArchiveSink` + `render_markdown` (`GET /api/sessions/{id}/export?format=md\|json`), `sidear-io` Single Playback Authority `<25ms` interruptible audio player, Tauri v2 desktop host (`desktop/`), and the shared **Preact + TypeScript + Vite Web UI** (`web/`: Live CC Captions sorted by `(t_session, seq)`, CC Focus Mode, always-visible top fault alert banner, live SVG audio meters, single Settings drawer, speaker rename/merge/unmerge & live single-segment reassign UI, conversational AI rail, streaming Web Audio `audio/pcm` + container `media.out` playback muted by default, 1-click Export Markdown) | Downstream sync integrations (e.g. [MeetFlow](https://github.com/mcocdaa/MeetFlow)) |
 
 ---
 
@@ -105,7 +105,7 @@ cd web && npm install && npm run build && cd ..
 
 ### 2. Run Sidear
 
-Use `sidear help` to list commands and `sidear help serve` for transcription modes and startup examples. The host capture tool supports `--help`. With the server running, open **Help** in the browser toolbar to see the session’s active transcription mode and capture commands for Windows and Linux.
+Use `sidear help` to list commands and `sidear help serve` for transcription modes and startup examples. The host capture tool supports `--help`. With the server running, open **Settings** in the browser or desktop toolbar to view the session's active transcription mode, devices, pairing, and preflight status.
 
 `serve`, `replay`, and `mcp` with WAV replay default to `deepseek-diarized`. Install the speaker models below before starting. A missing key or model stops startup. For an offline demo, select `--asr mock` explicitly. Remove `--asr auto` from old scripts or select the intended provider.
 
@@ -154,7 +154,7 @@ Confirm `asr_mode=qwen` before capture. The separate `--glossary` file stays loc
 
 | Command | Role | Options |
 |---|---|---|
-| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | Single HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (with opt-in L2 plugins, `--plugin` hooks & live replay) | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--glossary FILE] [--access-token-file FILE] [--diagnostics-dir DIR] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | Pure local CLI replay (no HTTP server) | `[--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | Pure `stdio` MCP server for CLI agents (`agy` / `codex`) | `[--session default] [--replay WAV] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | Thin HTTP client reading live transcript (`--since-seq`, includes `seg=<seg_id>`), Markdown (`--no-cards`), speakers, state, inputs, or sessions | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
@@ -259,7 +259,8 @@ uv run --frozen ruff format --check src tests
 uv run --frozen ty check src
 uv run --frozen pytest
 cd web && npm run lint && npm run typecheck && npm test && npm run build
-cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cd sidear-io && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+cd desktop/src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ```
 
 ---
@@ -302,10 +303,16 @@ Read [SECURITY.md](SECURITY.md) for the full threat model and vulnerability repo
 
 ## Documentation & License
 
+- [design/user-design.md](design/user-design.md) — User Design anchor (persistent product, UX, and principles baseline)
+- [design/README.md](design/README.md) — Full design index, repository layout map, and archived iteration specs
 - [design/architecture.md](design/architecture.md) — Root single-path architecture design and event schemas
+- [design/server-boundaries.md](design/server-boundaries.md) — Server extension boundaries, single-path wiring, and Qwen 3.1 streaming ASR
+- [design/app-api.md](design/app-api.md) — Shared desktop/mobile/CLI session, quality, diagnostics, and pairing API contract
+- [design/desktop-client.md](design/desktop-client.md) — Client architecture (`sidear-io` / `desktop` / `web`) and local build limits
 - [design/v1-foundation.md](design/v1-foundation.md) — v1 foundation blueprint: 8×7 building blocks, L0→L3 roadmap, invariants & verified platform constraints
-- [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md) — v0.2 AEC3, streaming diarization, onset timeline & fast client CLI spec
-- [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) — v0.3.1 capture recovery, ASR hardening, unified fault alerting & frontend sync spec
+- [desktop/README.md](desktop/README.md) — Tauri v2 desktop app development, Windows NSIS packaging, and config paths
+- [deploy/README.md](deploy/README.md) — Linux Docker server deployment, pairing workflow, and opt-in diagnostics
+- [benchmarks/README.md](benchmarks/README.md) — Offline local speaker regression benchmark and results
 - [AGENTS.md](AGENTS.md) — Core invariants and repository map for developers & coding agents
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines and verification gates
 - [SECURITY.md](SECURITY.md) — Audio privacy, read-only agent sandbox policy, and vulnerability reporting

@@ -1,7 +1,8 @@
 # Sidear v1 基础架构蓝图（第一性原理 · 自底向上）
 
+> **文档归属（AI 派生蓝图）**：产品意图与用户拍板基准见[用户设计](user-design.md)；完整文档导航见[设计文档索引](README.md)。  
 > **核心抽象**：Sidear 是一个**不侵入第三方软件、挂载在任意实时声音上的通用 Agent 行动流内核（app-agnostic real-time audio-to-action kernel）**。  
-> 本文定义 v1 的产品认知、正交积木、不可妥协不变量、已核实的平台硬约束与 L0→L3 依赖序；当前单路径核心契约见 [architecture.md](architecture.md)。
+> 本文定义 v1 的正交积木、不可妥协不变量、已核实的平台硬约束与 L0→L3 依赖序；当前单路径核心契约见 [architecture.md](architecture.md)。
 
 ---
 

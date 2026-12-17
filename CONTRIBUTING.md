@@ -5,7 +5,11 @@ Thank you for your interest in contributing to **Sidear**!
 ## Architectural Guardrails (Read First)
 
 Before proposing a feature or opening a pull request, read:
+- [design/user-design.md](design/user-design.md) — user-mandated product, UX, and architecture anchor
+- [design/README.md](design/README.md) — full design index and repository layout
 - [design/architecture.md](design/architecture.md) — root single-path design and event contract
+- [design/server-boundaries.md](design/server-boundaries.md) and [design/app-api.md](design/app-api.md) — server extension boundaries and shared client-server API contract
+- [design/desktop-client.md](design/desktop-client.md) — desktop, capture sidecar, shared Web UI, and local Cargo build limits
 - [AGENTS.md](AGENTS.md) — repository invariants, layout, and commands
 
 Every contribution must preserve Sidear's core invariants:
@@ -50,11 +54,16 @@ Every contribution must preserve Sidear's core invariants:
    npm run build
    cd ..
 
-   # Native Rust audio sidecar formatting, clippy & tests
+   # Native Rust audio sidecar & desktop host formatting, clippy & tests
+   # Run from inside this checkout so .cargo/config.toml limits concurrent jobs
    cd sidear-io
    cargo fmt --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked
+   cd ../desktop/src-tauri
+   cargo fmt --check
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked
    ```
 
 5. **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/):
@@ -70,6 +79,6 @@ Every contribution must preserve Sidear's core invariants:
 - [ ] Changes respect the honest single-path contract (`Source -> Core Bus ⇄ Processor -> Sink`, with external transports like `server.py` / `McpBridge` over `SessionManager`).
 - [ ] `uv run --frozen ruff check .`, `uv run --frozen ruff format --check src tests`, `uv run --frozen ty check src`, and `uv run --frozen pytest` pass without live API keys.
 - [ ] `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` pass in `web/` (when touching frontend files).
-- [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass in `sidear-io/` (when touching Rust files).
+- [ ] `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` pass in `sidear-io/` and `desktop/src-tauri/` (when touching Rust files).
 - [ ] No secrets, `.env` files, or private audio assets are included in the diff.
-- [ ] Documentation (`README.md`, `README_CN.md`, `AGENTS.md`, `.env.example`, or `design/architecture.md`) is updated if contracts, env vars, or CLI commands change.
+- [ ] Documentation (`README.md`, `README_CN.md`, `AGENTS.md`, `.env.example`, or `design/` specs) is updated if contracts, env vars, or CLI commands change.

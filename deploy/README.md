@@ -54,7 +54,7 @@ uv run --frozen sidear pair list --token-file "$SIDEAR_HOME/owner.token"
 uv run --frozen sidear pair revoke DEVICE_ID --token-file "$SIDEAR_HOME/owner.token"
 ```
 
-桌面与手机客户端按[接口说明](../design/app-api.md)兑换配对码。桌面凭据有主机操作权限，手机只读本场字幕。现有旧版网页和采音 CLI 尚未接入配对界面。远程使用须在同源 HTTPS / WSS 代理后部署，配置代理转发 WebSocket、信任的代理地址与协议头。不要把未启用访问控制的实例开放到公网。
+桌面与手机客户端按[接口说明](../design/app-api.md)兑换配对码。桌面凭据有主机操作权限，手机只读本场字幕。独立 `sidear-io` 命令行工具不提供交互式配对界面；桌面 App 与共享网页均已接入上述配对流程。远程使用须在同源 HTTPS / WSS 代理后部署，配置代理转发 WebSocket、信任的代理地址与协议头。不要把未启用访问控制的实例开放到公网。
 
 结束时等待 `POST /api/sessions/{id}/finish` 返回最终快照，再按需导出并释放会话。服务重启会清空内存会话和配对，管理凭据与已保存的样本保留。停止容器用 `docker compose --env-file /dev/null -f deploy/compose.yaml down`。
 

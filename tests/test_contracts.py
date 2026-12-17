@@ -18,6 +18,11 @@ _ENV_EXAMPLE_KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]+)\s*=", re.MULTILINE
 _RUST_ENV_RE = re.compile(
     r'(?:env\s*=\s*|var(?:_os)?\s*\(\s*)"((?:SIDEAR|DEEPSEEK|OPENAI|XFYUN)_[A-Z0-9_]+)"'
 )
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+_HOST_PATH_RE = re.compile(r"file:///|/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|C:\\Users\\")
+_DOC_SKIP_DIRS = {".git", ".venv", "node_modules", "target", "dist", "gen", "__pycache__"}
 
 
 def _extract_python_env_reads(py_file: Path) -> set[str]:
@@ -193,3 +198,59 @@ for mode in ("none", "mock"):
         ],
         check=True,
     )
+
+
+def _repo_markdown_files() -> list[Path]:
+    docs: list[Path] = []
+    for path in sorted(REPO_ROOT.rglob("*.md")):
+        if path.is_symlink():
+            continue
+        rel_parts = path.relative_to(REPO_ROOT).parts
+        if any(part in _DOC_SKIP_DIRS for part in rel_parts):
+            continue
+        docs.append(path)
+    return docs
+
+
+def test_markdown_docs_have_no_host_paths_or_broken_relative_links() -> None:
+    host_hits: list[str] = []
+    broken_links: list[str] = []
+
+    for doc in _repo_markdown_files():
+        rel = doc.relative_to(REPO_ROOT)
+        text = doc.read_text(encoding="utf-8")
+        if match := _HOST_PATH_RE.search(text):
+            host_hits.append(f"{rel}: {match.group(0)}")
+
+        cleaned = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+        for raw_target in _MD_LINK_RE.findall(cleaned):
+            if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            target_path = raw_target.split("#", 1)[0].split("?", 1)[0]
+            if not target_path:
+                continue
+            resolved = (doc.parent / target_path).resolve()
+            if not resolved.exists() or not resolved.is_relative_to(REPO_ROOT):
+                broken_links.append(f"{rel} -> {raw_target}")
+
+    assert not host_hits, f"Machine-local host path(s) found in docs: {host_hits}"
+    assert not broken_links, f"Broken relative Markdown link(s): {broken_links}"
+
+
+def test_design_docs_separate_user_design_and_index_all_files() -> None:
+    design_dir = REPO_ROOT / "design"
+    user_design = design_dir / "user-design.md"
+    index_doc = design_dir / "README.md"
+    assert user_design.is_file() and user_design.read_text(encoding="utf-8").strip()
+    assert index_doc.is_file()
+
+    index_text = index_doc.read_text(encoding="utf-8")
+    design_files = sorted(
+        p.relative_to(design_dir).as_posix() for p in design_dir.rglob("*.md") if p != index_doc
+    )
+    missing = [rel for rel in design_files if f"({rel})" not in index_text]
+    assert not missing, f"design/README.md is missing index entry for: {missing}"
+
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "(design/user-design.md)" in agents_text
+    assert "(design/README.md)" in agents_text

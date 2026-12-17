@@ -35,7 +35,7 @@ flowchart LR
     CORE <-->|"显式订阅 + Gate + 回写"| PROC["Processor 插件群 (ASR / LLM / Agent / TTS / Audio-LLM)"]
     CORE -->|"进程内只读订阅"| SINK["Sink 插件群 (CLI 字幕 / 音频解说 / 归档)"]
     CORE <-->|"SessionManager 读写 / 只读推流"| TRANS["外部传输层 (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
-    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 瘦前端, ~1.5k LOC)"]
+    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 共享前端)"]
     TRANS <-->|"stdio / Streamable HTTP /mcp"| MCP["外部 MCP 客户端 (agy / codex)"]
 ```
 
@@ -49,7 +49,7 @@ flowchart LR
 - **多轨说话人默认隔离 + 回溯合并/解并与单句改标**：`ambient` 轨道说话人默认加轨道前缀（`mic:spk_1`、`sys:spk_1`、`file:spk_1`）并统一 8 色调色板，随时通过 `speaker.updated` 改名、跨轨合并、解并（`merge_into: ""`）或按 `seg_id` 单句改标，在 Web UI、CLI 与 MCP 间实时热同步。
 - **统一故障告警与自动消警（不新增 `EventType`）**：采集端断流（`sidear-io`）、通用只读 ASR 健康监控（`health.py`）与 `XfyunASRProcessor` 故障/重连提醒均复用 `card.emit` 确定性 `card_id`，恢复后以 `ttl_sec=0` 自动消警，并在 Web 顶部始终以高对比度横幅展示（即使处于 CC 专注模式也可见）。
 
-单路径核心契约见 [design/architecture.md](design/architecture.md)，v1 正交积木蓝图与实测平台约束见 [design/v1-foundation.md](design/v1-foundation.md)，v0.2 物理消回声、流式分人与极速 CLI 升级方案见 [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md)，v0.3.1 采集恢复、ASR 加固、统一故障告警与前端热同步方案见 [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md)。
+用户拍板的产品与界面基准见 [design/user-design.md](design/user-design.md)，完整设计导航与目录说明见 [design/README.md](design/README.md)；单路径内核契约见 [design/architecture.md](design/architecture.md)，服务端扩展边界见 [design/server-boundaries.md](design/server-boundaries.md)，多端接口与客户端架构见 [design/app-api.md](design/app-api.md) 与 [design/desktop-client.md](design/desktop-client.md)。
 
 ---
 
@@ -73,7 +73,7 @@ Sidear 严格自底向上推进：**v0 + L0 + L1 音频 I/O + L2** 已夯实单�
 | **外部传输层** | `server.py`（FastAPI HTTP/SSE/WS：会话 CRUD、`/transcript`、`/segments/{seg_id}/speaker`、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、`/export?format=md\|json`、带单写者保护的持久 `?role=` WS；未知会话严格 `404`/`4404`）、`McpBridge`（`src/sidear/mcp_bridge.py`，基于 `stdio` 或 `/mcp` 提供 9 个实时会话工具，含 `session_update_speaker(seg_id=...)`） | 外部鉴权代理 |
 | **Source 与音频 I/O** | `FileReplaySource`（后台线程解码 WAV + `audio.eos`）、持久 WebSocket 二进制 PCM16LE 推流（`/ws/sessions/{id}/audio/{track}?role=ambient\|query` + JSON `{"type":"eos"}` + 单写者保护）、统一 Rust 宿主机侧车 **`sidear-io/`**（`--sys`+`--mic` 双轨自动启用纯 Rust `sonora` WebRTC AEC3 含 `has_clock_drift`；Windows WASAPI 排己回环 + 6 种可恢复错误重开 + 默认设备热切换监听 + 尽力启用 `StreamOption::Raw`；Linux PulseAudio/PipeWire-Pulse 运行时 `dlopen` 含断流重开循环与半双工防自激门控；WS 建连/发送超时 + Ping 优先保活 + `alert-io-<track>` 故障上报与自动消警；`WH_KEYBOARD_LL` / 终端 PTT 默认 `F9`（Win）/ `Enter`（Linux）；`<25ms` 可打断 `media.out` 播报；Windows 崩溃自恢复压低原声） | `sidear-io` macOS `CATapDescription` 后端 |
 | **Processor 处理器** | **ASR**：`QwenASRProcessor`（千问流式转写与本地分人）、`DeepSeekASRProcessor`（BYO DeepSeek ASR API、按轨流水线 RMS VAD 与起音 `t_session` 锚定）+ `LocalSpeakerTurns`（`--asr deepseek-diarized`，面试主力本地 ONNX 分段与音色分人）、`XfyunASRProcessor`（讯飞实时语音转写大模型流式 WebSocket、`<500ms` 延迟、`role_type=2` 词级分人、发送/活性超时、指数退避、`XFYUN_VAD_RMS`、空闲止损、自带故障与重连提醒、`TrackRole.QUERY` 隔离）、`MockASRProcessor` · **健康监控**：只读 `watch_asr_health`（`health.py`）发射/自动消警 `alert-asr-<proc_id>` · **L2 快轨与 TTS**：`LLMProcessor` + 三层有界记忆 `context_window` + `notes`/`qa`/`secretary` 预设、`OpenAICompatTTSBackend` / `MockTTSBackend` / `ClauseSplitter` / `TTSProcessor` · **L2 慢轨 Agent**：只读沙箱 `AgentProcessor`（`CodexAppServerDriver`，隔离临时 `CODEX_HOME`、环境变量脱敏与水位推送唤醒；`agy` 等外部客户端手动接入 `/mcp` 或 `sidear mcp`） | 其他流式 ASR 后端（Soniox / 豆包 SAUC / 本地 Sherpa-ONNX）；可选本地 `sherpa-onnx` TTS；L3：薄场景预设与特化 `AudioLLMProcessor` |
-| **Sink 与瘦前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器，以及轻量 **Preact + TypeScript + Vite Web Sink**（`web/`，约 1.5k LOC：按 `(t_session, seq)` 排序的实时 CC 字幕、CC 专注模式、全模式始终可见的顶部故障告警条、说话人改名/合并/解并与单句改标热同步、IME 安全的 Ask AI `user.input`、默认静音的流式 Web Audio `audio/pcm` + 容器 `media.out` 播报与一键导出 Markdown） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
+| **Sink 与共享前端** | `CliSubtitleSink`（终端 ANSI 实时字幕）、可选 `JsonlArchiveSink` + `render_markdown`（`GET /api/sessions/{id}/export?format=md\|json`）、`sidear-io` 单一播报权 `<25ms` 可打断播放器、Tauri v2 桌面端（`desktop/`），以及桌面与手机共用的 **Preact + TypeScript + Vite 前端**（`web/`：按 `(t_session, seq)` 排序的实时 CC 字幕、CC 专注模式、全模式始终可见的顶部故障告警条、实时音量液面 SVG、单一设置抽屉、说话人改名/合并/解并与单句改标热同步、对话流式 AI 侧栏、默认静音的流式 Web Audio 播报与一键导出 Markdown） | 下游系统同步集成（如 [MeetFlow](https://github.com/mcocdaa/MeetFlow)） |
 
 ---
 
@@ -105,7 +105,7 @@ cd web && npm install && npm run build && cd ..
 
 ### 2. 启动、回放与 MCP 桥接
 
-在终端运行 `sidear help` 查看命令，`sidear help serve` 查看转写模式和启动示例。采集端支持 `--help`。服务启动后，浏览器工具栏的 **Help** 会显示当前会话实际使用的转写模式，以及 Windows 和 Linux 的采音命令。
+在终端运行 `sidear help` 查看命令，`sidear help serve` 查看转写模式和启动示例。采集端支持 `--help`。服务启动后，可在浏览器或桌面端顶栏打开 **Settings** 查看当前会话的转写模式、音频设备、配对状态与预检信息。
 
 `serve`、`replay` 和带回放的 `mcp` 默认使用 `deepseek-diarized`。启动前按下方说明放好分人模型。密钥或模型缺失时启动失败。只做离线演示请显式指定 `--asr mock`。旧脚本需删除 `--asr auto` 或改为指定供应商。
 
@@ -154,7 +154,7 @@ uv run --frozen --extra speakers sidear serve --asr qwen
 
 | 命令 | 职责 | 选项 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock\|none] [--glossary FILE] [--access-token-file FILE] [--diagnostics-dir DIR] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
 | `sidear replay <wav>` | 纯本地 CLI 回放（不启动 HTTP 服务） | `[--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
 | `sidear mcp` | 纯 `stdio` Live MCP 服务（供 `agy` / `codex` 接入） | `[--session default] [--replay WAV] [--asr qwen\|xfyun\|deepseek\|deepseek-diarized\|mock] [--fast] [--context KEY=PATH]` |
 | `sidear read` | 薄 HTTP 客户端：增量读转写（`--since-seq`，每行含 `seg=<seg_id>`）、Markdown（`--no-cards`）、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
@@ -259,7 +259,8 @@ uv run --frozen ruff format --check src tests
 uv run --frozen ty check src
 uv run --frozen pytest
 cd web && npm run lint && npm run typecheck && npm test && npm run build
-cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cd sidear-io && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+cd desktop/src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ```
 
 ---
@@ -302,10 +303,16 @@ cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings &
 
 ## 文档与许可证
 
+- [design/user-design.md](design/user-design.md) — 用户设计锚点（产品形态、核心原则与界面基准）
+- [design/README.md](design/README.md) — 设计文档总索引、代码目录说明与历史迭代归档
 - [design/architecture.md](design/architecture.md) — 根架构设计稿与事件契约
+- [design/server-boundaries.md](design/server-boundaries.md) — 服务端扩展边界、单一装配路径与千问流式分人
+- [design/app-api.md](design/app-api.md) — 桌面端、手机端与 CLI 会话、质量、诊断与配对接口契约
+- [design/desktop-client.md](design/desktop-client.md) — 客户端三层架构（`sidear-io` / `desktop` / `web`）与多端本机构建说明
 - [design/v1-foundation.md](design/v1-foundation.md) — v1 基础架构蓝图：8 场景 × 7 积木、L0→L3 路线、不变量与已核实平台约束
-- [design/v0.2-audio-quality-and-diarization.md](design/v0.2-audio-quality-and-diarization.md) — v0.2 AEC3、流式分人、起音时间轴与极速客户端 CLI 规范
-- [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) — v0.3.1 采集恢复、ASR 加固、统一故障告警与前端热同步规范
+- [desktop/README.md](desktop/README.md) — 桌面 App 开发、Windows NSIS 打包与配置路径
+- [deploy/README.md](deploy/README.md) — Linux Docker 部署、配对管理与知情同意诊断留样
+- [benchmarks/README.md](benchmarks/README.md) — 离线本地音色分人回归脚本与基线数据
 - [AGENTS.md](AGENTS.md) — 开发者与编程 Agent 速查手册与核心不变量
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 贡献流程与提交前门禁
 - [SECURITY.md](SECURITY.md) — 音频隐私、只读 Agent 沙箱策略与安全漏洞报告渠道

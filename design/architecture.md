@@ -1,8 +1,8 @@
 # Sidear — 根架构设计稿（单路径 · 插件化）
 
-服务装配、权限、配对和诊断的扩展约定见[服务端的扩展边界](server-boundaries.md)。对外协议见[会话接口](app-api.md)。
+> **文档归属（AI 派生架构）**：产品意图、界面基准与核心原则以[用户设计](user-design.md)为准；完整设计索引与仓库布局见[设计文档索引](README.md)。
 
-桌面 App、手机网页与 Linux Docker 服务如何协作，见 [多端架构提案](client-server.md)。
+服务装配、权限、配对和诊断的扩展约定见[服务端的扩展边界](server-boundaries.md)，对外协议见[会话接口](app-api.md)，桌面 App、采音侧车与共享网页实现见[客户端架构](desktop-client.md)。
 
 > **一句话定位**：**Sidear（耳朵的 Sidecar）** 是一个本地优先、可平滑切换远端的**实时音频-语义流内核**。
 > **核心铁律：内核零双路径、零伪继承。** 系统由三层清晰构成：**Core 流内核**（`AudioRingBuffer` + `MediaStore` + `EventBus` + `SessionContext` / `SpeakerRegistry` / `SessionManager` + `SidearRuntime`）、**外部传输层**（`server.py` HTTP/SSE/WS 与 `mcp_bridge.py` Live MCP，基于 `SessionManager`），以及 **3 个纯插件基类**（`Source` / `Processor` / `Sink`）。
@@ -25,7 +25,7 @@ flowchart LR
     CORE <-->|"显式订阅 + Gate + 回写"| PROC["Processor 插件群 (ASR / LLM / Agent / TTS / Audio-LLM)"]
     CORE -->|"进程内只读订阅"| SINK["Sink 插件群 (CLI 字幕 / 音频播报 / 归档)"]
     CORE <-->|"SessionManager 读写 / 只读推流"| TRANS["外部传输层 (server.py HTTP/SSE/WS & McpBridge Live MCP)"]
-    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 瘦前端, ~1.5k LOC)"]
+    TRANS -->|"WS / SSE (不含 audio.chunk)"| WEB["Web Sink (Preact + TS 共享前端)"]
     TRANS <-->|"stdio / Streamable HTTP /mcp"| AGENT["外部 MCP 客户端 (agy / codex)"]
 ```
 
@@ -148,14 +148,15 @@ class Sink(ABC):
 
 | 命令 | 职责 | 参数契约 |
 |---|---|---|
-| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与 `--replay WAV` 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr MODE] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
-| `sidear replay <wav>` | 纯本地 CLI 回放（`FileReplaySource -> Core -> ASR -> CliSubtitleSink`，不启动 HTTP 服务） | `[--asr MODE] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
-| `sidear mcp` | 纯 `stdio` MCP 服务（供 `agy` / `codex` 接入；Streamable HTTP `/mcp` 统一使用 `sidear serve`） | `[--session default] [--replay WAV] [--asr MODE] [--fast] [--context KEY=PATH]` |
-| `sidear read` | 薄 HTTP 客户端：读取实时转写（含 `seg=<seg_id>`）、Markdown、说话人、状态、提问或会话列表 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
+| `sidear serve` | 唯一 HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` 服务（支持按需 L2 插件、`--plugin` 钩子与 `--replay WAV` 实时回放） | `[--host 127.0.0.1] [--port 8765] [--session default] [--asr MODE] [--glossary FILE] [--access-token-file FILE] [--diagnostics-dir DIR] [--replay WAV] [--fast] [--hold/--no-hold] [--track file] [--chunk-ms 500] [--record DIR] [--archive DIR] [--llm notes\|qa\|secretary] [--tts none\|openai\|mock] [--agent codex] [--agent-prompt TEXT_OR_FILE] [--plugin SPEC] [--no-mcp] [--no-cli-sink] [--no-deltas] [--context KEY=PATH]` |
+| `sidear replay <wav>` | 纯本地 CLI 回放（`FileReplaySource -> Core -> ASR -> CliSubtitleSink`，不启动 HTTP 服务） | `[--asr MODE] [--glossary FILE] [--fast\|--realtime] [--track file] [--chunk-ms 500] [--record DIR] [--session default] [--no-deltas] [--context KEY=PATH]` |
+| `sidear mcp` | 纯 `stdio` MCP 服务（供 `agy` / `codex` 接入；Streamable HTTP `/mcp` 统一使用 `sidear serve`） | `[--session default] [--replay WAV] [--asr MODE] [--glossary FILE] [--fast] [--context KEY=PATH]` |
+| `sidear read` | 薄 HTTP 客户端：读取实时转写（含 `seg=<seg_id>`）、Markdown、说话人、状态、提问、会话列表或质量指标 | `[--what transcript\|md\|speakers\|state\|inputs\|sessions\|quality] [--recent-sec N] [--since-seq N] [--limit 50] [--speaker ID] [--query TEXT] [--include-deltas] [--no-cards] [--json] [--server URL] [--session ID]` |
 | `sidear wait` | 订阅实时 SSE 阻塞等待新定稿句段并按停顿防抖返回 | `[--since-seq N] [--min-segments 1] [--idle-ms 2000] [--timeout 120] [--limit 500] [--speaker ID] [--query TEXT] [--json] [--server URL] [--session ID]` |
 | `sidear card <title> <body>` | 向运行中的服务发/更新伴侣卡片（`-` 从 stdin 读） | `[--kind insight] [--id CARD_ID] [--plugin cli] [--ttl SEC] [--reply-to ID] [--json] [--server URL] [--session ID]` |
 | `sidear speaker <id>` | 改名、设置角色/颜色、合并/解并说话人，或单句改标（`--seg`） | `[--name NAME] [--role ROLE] [--color HEX] [--merge-into ID] [--seg SEG_ID] [--json] [--server URL] [--session ID]` |
-| `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|help]` |
+| `sidear pair ACTION [ID]` | 生成桌面/手机一次性配对码、列出已配对设备或撤销授权 | `desktop\|viewer SESSION_ID\|list\|revoke DEVICE_ID`（配合 `--token-file FILE`） |
+| `sidear help [COMMAND]` | 查看命令总览或指定子命令帮助与启动示例 | `[serve\|replay\|mcp\|read\|wait\|card\|speaker\|pair\|help]` |
 
 ---
 
@@ -164,7 +165,7 @@ class Sink(ABC):
 **当前已落地主干**：
 - **Core（Python）**：`AudioRingBuffer`（per-track `TrackRole` 与 `sample_rate`）+ `MediaStore`（纯内存流式输出）+ `EventBus`（`GateRunner`、有界 UI 流、原子 `seq`、`audio.chunk`/`transcript.delta` 不进 `_log`）+ `SessionContext`（`SpeakerRegistry`、`inputs`、9 规范事件）+ `SessionManager`（托管 `SidearRuntime` 生命周期）+ 3 个对称插件基类 + 运行期可热插拔 `SidearRuntime` + 通用只读 ASR 健康监控（`src/sidear/health.py`）
 - **外部传输层**：`server.py`（FastAPI HTTP / SSE / WS：会话 CRUD、`/transcript`、`/segments/{seg_id}/speaker`、`/inputs`、`/state/{ns}`、`/context/{name}`、流式 `/media/{id}`、`/media/stop`、`/export`、带单写者保护的持久 PTT `?role=` WS；未知会话返回 `404` / `4404`）+ `McpBridge`（`src/sidear/mcp_bridge.py`，通过 `stdio` 或 Streamable HTTP `/mcp` 暴露 9 个实时会话工具，含 `session_update_speaker(seg_id=...)`）
-- **插件、侧车与瘦前端**：`FileReplaySource` + `ws_ingest` + Rust 音频侧车 `sidear-io`（WASAPI/PulseAudio 自动恢复、默认设备热切换、WebRTC AEC3、故障上报）；`DeepSeekASRProcessor`（含本地 `LocalSpeakerTurns` 音色分人 `--asr deepseek-diarized`）/ `XfyunASRProcessor` / `MockASRProcessor`、L2 `LLMProcessor` / `TTSProcessor` / `AgentProcessor`、`CliSubtitleSink` / `JsonlArchiveSink`，以及 `web/`（**Preact + TypeScript + Vite 瘦 Web Sink，约 1.5k LOC**：实时 CC 字幕、按 `(t_session, seq)` 排序、CC 专注模式、全局顶部故障告警条、单句/全局说话人改标热同步、Ask AI 提问、默认静音的可抢占 `media.out` 队列）
+- **插件、侧车与共享前端**：`FileReplaySource` + `ws_ingest` + Rust 音频侧车 `sidear-io`（提取为库 `sidear_io` 与薄 CLI，供桌面 App 共用）与 Tauri v2 桌面宿主机 `desktop/`；ASR 插件含 `QwenASRProcessor`（流式转写 + 本地声纹分人）、`DeepSeekASRProcessor`（含 `LocalSpeakerTurns` 本地分人 `--asr deepseek-diarized`）、`XfyunASRProcessor` 与 `MockASRProcessor`；辅助与认知插件含 `GlossaryProcessor`、L2 `LLMProcessor` / `TTSProcessor` / `AgentProcessor`、`CliSubtitleSink` / `JsonlArchiveSink`，以及 `web/`（桌面与手机共用的 Preact + TypeScript + Vite 前端，按 `components/`、`lib/`、`state/` 分层组织）
 
 **已锁定默认策略**：
 1. **原始音频与私有轨隐私默认**：`AudioRingBuffer` 与 `MediaStore` 默认**仅内存（关会即焚）**；仅显式 `--record` 时落盘 `ambient` 轨 WAV，`query` 轨默认不落盘也不污染转录与说话人。
@@ -175,4 +176,4 @@ class Sink(ABC):
 - 不将跨 OS 音频采集/全局热键耦合进内核（由宿主机薄侧车 `sidear-io` 经冻结 WS/HTTP 接入）；
 - 不将声纹模型耦合进内核（云端或可选本地 `sherpa-onnx` 分人 `LocalSpeakerTurns` 均严格封装在 ASR `Processor` 插件内）；
 - 不在内核硬编码垂域重 UI 或状态机（面试/挂听/播客/游戏等均作为 L1–L3 插件与薄预设组合挂载主干）；
-- 演进规范：[v1-foundation.md](v1-foundation.md)（v1 积木与 L0→L3 路线）、[v0.2-audio-quality-and-diarization.md](v0.2-audio-quality-and-diarization.md)（AEC3 与流式分人）、[v0.3-reliability-and-hardening.md](v0.3-reliability-and-hardening.md)（v0.3.1 采集恢复、ASR 稳定性、统一故障告警与前端热同步）。
+- 相关文档：[user-design.md](user-design.md)（用户设计锚点）、[v1-foundation.md](v1-foundation.md)（v1 积木与 L0→L3 路线）、[archive/v0.2-audio-quality-and-diarization.md](archive/v0.2-audio-quality-and-diarization.md)（v0.2 归档与 2026-12-09 复测）、[archive/v0.3-reliability-and-hardening.md](archive/v0.3-reliability-and-hardening.md)（v0.3.1 加固归档）。

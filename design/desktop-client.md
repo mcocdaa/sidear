@@ -1,6 +1,6 @@
 # Sidear 客户端架构与接口契约设计（`sidear-io` / `desktop` / `web`）
 
-> **对齐上游**：衔接 [client-server.md](client-server.md)（`codex/client-server-design`）、[app-api.md](app-api.md)（`codex/sidear-server`）与 [v0.3-reliability-and-hardening.md](v0.3-reliability-and-hardening.md)。
+> **文档归属（AI 派生实现）**：界面体验与产品形态基准以[用户设计](user-design.md)为准；本文件定义客户端侧技术架构与协议接入，并衔接 [app-api.md](app-api.md)、[server-boundaries.md](server-boundaries.md) 与 [设计文档索引](README.md)。
 > **职责边界**：客户端范围严格限定在 `sidear-io/`、`desktop/`、`web/`；Python 服务端、ASR、音色分人、异常录音诊断接口、Docker 与配对认证由服务端统一定义并经显式契约对接。保持现有 `sidear-io` CLI 参数与面试启动脚本 100% 兼容。
 
 ---
@@ -47,6 +47,12 @@ flowchart TB
 Tauri CLI 在前端工程根目录 `desktop/` 执行开发和构建命令，两者都通过 `../web` 使用共享前端。Tauri 按配置所在的 `desktop/src-tauri/` 解析 `frontendDist`，将 `../../web/dist` 嵌入安装包。任一命令失败即停止，不使用旧产物兜底。契约测试从两个基准目录解析并核对目标。
 
 Windows x64 在独立的 GitHub Actions 作业中从锁文件构建 NSIS，执行原生测试，仅将一个安装包和对应的 SHA-256 文件作为本次构建的产物。构建无发布权限。安装、WebView2、托盘、真实设备切换、回声和插话由 Windows 真机另行验收。
+
+### 多端本机构建
+
+采音端与桌面端共用仓库根目录的 [Cargo 配置](../.cargo/config.toml)。在仓库内启动 Cargo 时，每次构建默认最多并行两个编译任务，给同时工作的编辑器和服务留出内存。已有命令无需更改。这个默认值也适用于在仓库内启动的 CI 构建，专用构建机可用 `CARGO_BUILD_JOBS` 或 `--jobs` 覆盖。
+
+每个 Cargo 进程单独计数。多工作区同时构建时并行数会叠加，链接器和测试进程也可自行启动线程。共享机器上依次执行大型构建，内存紧张时用 `cargo check --locked --jobs 1`。若有内存分配失败，先停止安排新构建，确认资源恢复后再试。运行时采音、回声消除和转写不读取该配置。
 
 ### 释放会话与实时阅读
 
@@ -120,16 +126,15 @@ desktop/
 
 ### 2.3 `web/`：桌面 App 与移动端共享 Preact 界面
 
-保持 `web/package.json` 零新增第三方运行时依赖（通过 Tauri `withGlobalTauri` 访问 `window.__TAURI__`，浏览器环境零负担）：
+保持 `web/package.json` 零新增第三方运行时依赖（通过 Tauri `withGlobalTauri` 访问 `window.__TAURI__`，浏览器环境零负担），按职责划分为 `main.tsx` / `styles.css` 顶层入口 + `components/`（UI 组件）+ `lib/`（通信、宿主桥接、音频播放、浮层与滚动工具）+ `state/`（状态机与单测）：
 
-- **`web/src/hostBridge.ts`**：统一定义 13 命令 + 5 事件的单一路径 `HostBridge` 接口（`DesktopConfig` 与全部命令签名均不含 `auth_token` / `authToken`，暴露 `has_auth_token` 与 `paired_server_url`），浏览器模式返回干净的只读降级实现。
-- **界面视觉与交互基准（对标 SiteFlow 简洁大气风格，`styles.css`、`overlay.ts`、`audioSources.tsx`、`main.tsx`、`DesktopControls.tsx`、`CompanionRail.tsx`、`SpeakerDialog.tsx`）**：
-  - **中性色板与克制层次**：亮色画布 `#fafafa` / 表面 `#ffffff`，暗色中性炭黑 `#0f1115` / 表面 `#171a21`，单强调色 `#4f46e5` / `#818cf8`，统一圆角（卡片 `14px`、按钮 `9px`）与克制 1px 细线；字幕主舞台增大行距与段间距，弱化边框杂音，使字幕文本成为视觉主角。
-  - **语义化音频来源 SVG 与实时音量填充（`audioSources.tsx`）**：以可扩展的来源元数据映射统一 `sys`（扬声器 SVG）、`mic`（麦克风 SVG）、`file`（音频文件 SVG）及未来扩展轨道的颜色与图标。顶栏采音控制与设置抽屉不再渲染无意义的 `"Healthy"` 文案或纯绿点，而是直接在 `sys`/`mic` SVG 按钮内部按实时音量（`0.0..1.0`）呈自底向上液面填充与柔和发光，仅在异常/重连/关闭时标示故障态；每条字幕头仅保留「可点击彩色来源 SVG（点击展开轻量详情 Popover 查看轨道、时间戳、分段 ID 与快捷操作）+ 说话人名称 + 时间戳」，去除冗余角色/轨道文字堆叠；多轨并行收音的未定稿字幕以独立灰色流式填充条呈现，清晰区分并发输入源。
-  - **极简单行顶栏与单一「设置」收口**：顶栏严格单行并按逻辑分两组——桌面采音组（`sys`/`mic` 实时音量 SVG 按钮 + `Start`/`Stop`）与 3 个通用等大 `36×36px` 方块图标（专注模式 `Focus`、AI 对话侧栏、统一 `Settings` 齿轮抽屉）；手机与普通浏览器仅展示该 3 个图标。异常标记按钮严格就近放在对应字幕行与来源详情内，不再悬浮占用顶栏；全部外观（字号、亮暗主题、Web Audio）、采音设备、配对、邀请分享、导出、释放与快捷键均统一收拢在单一右侧滑出 `Settings` 抽屉（固定头尾、主体独立滚动、毛玻璃遮罩、内部去框套框、零 CLI/模型部署命令暴露）。
-  - **Codex 对话流式 AI 侧栏（`CompanionRail.tsx`）**：移除顶部输入框与 `CARDS / STATE / RECENT QUESTIONS` 分区标题壳，改为上段自然时间线对话流（用户提问气泡 + 助手正文 Markdown/语音回复 + 顶部可折叠状态摘要芯片）+ 底部固定输入框，弱化装饰性卡片元信息。
-  - **原生顶层 Tooltip、Popover 与 Toast（`overlay.ts`）**：以零依赖 `popover="manual"` / `popover="auto"` 驱动视口防裁切提示、来源详情卡片与非阻塞轻反馈 Toast（模态框开启时抑制背景 Toast，支持 `ariaNotify()` 与 live region 降级，故障仍走顶部常驻告警横幅）。
-- **桌面采音控制与会话生命周期（`web/src/DesktopControls.tsx`，统一承载桌面与通用设置抽屉）**：
+- **`web/src/lib/hostBridge.ts`**：统一定义 13 命令 + 5 事件的单一路径 `HostBridge` 接口（`DesktopConfig` 与全部命令签名均不含 `auth_token` / `authToken`，暴露 `has_auth_token` 与 `paired_server_url`），浏览器模式返回干净的只读降级实现。
+- **人类界面实现映射（严格承接[用户设计 · 人类界面基准](user-design.md#5-人类界面与交互设计基准)）**：
+  - **视觉样式与中性色板（`styles.css`）**：亮色画布 `#fafafa` / 表面 `#ffffff`，暗色中性炭黑 `#0f1115` / 表面 `#171a21`，单强调色 `#4f46e5` / `#818cf8`，统一圆角（卡片 `14px`、按钮 `9px`）与克制 1px 细线。
+  - **音频来源 SVG 与液面音量指示（`components/audioSources.tsx`、`components/icons.tsx`）**：以可扩展来源元数据映射 `sys`/`mic`/`file` 与未来轨道的颜色和 SVG，在图标内按实时音量（`0.0..1.0`）做自底向上液面填充与发光；多轨并发未定稿字幕以独立灰色流式填充条呈现。
+  - **顶栏、单设置抽屉与对话侧栏（`main.tsx`、`components/DesktopControls.tsx`、`components/CompanionRail.tsx`、`components/SpeakerDialog.tsx`）**：顶栏严格单行（桌面采音组 + 3 个 `36×36px` 图标：专注模式、AI 侧栏、统一 `Settings` 抽屉）；异常标记就近放在字幕行与来源详情中；全部配置与共享/导出/释放收敛于单一右侧滑出 `Settings` 抽屉；AI 侧栏采用对话流 + 底部输入框。
+  - **原生顶层 Tooltip、Popover 与 Toast（`lib/overlay.ts`）**：零依赖 `popover="manual"` / `popover="auto"` 驱动防裁切提示、来源详情卡片与轻反馈 Toast（模态框开启时抑制背景 Toast，支持 `ariaNotify()` 降级，故障仍走顶部常驻告警横幅）。
+- **桌面采音控制与会话生命周期（`web/src/components/DesktopControls.tsx`，统一承载桌面与通用设置抽屉）**：
   - 单一路径原生配对：服务器地址、连通性及能力探测（`pairing` / `diagnostics`）、仅支持桌面一次性配对码兑换（`pairDesktop`）与「Clear auth」（`clearDesktopAuth`），清晰展示 `has_auth_token` 及 `paired_server_url` 是否与当前 `server_url` 匹配，不提供手动输入明文 Bearer token 入口；支持移动端只读邀请链接生成（`/#pair=<code>` + 倒计时复制）。
   - 单一路径新建 UUID 会话生命周期：移除 `'existing'` 会话切换模式与无参 `createSession()`（`createSession(sessionId, options?)` 强制要求显式非空 `sessionId`），每次点击 **Start** 始终生成唯一 `call-<uuid>`（仅在该次启动遇瞬态网络失败重试时复用同一待建 UUID，`409 Conflict` 绝不自动接管）、按需勾选知情同意诊断采样（默认关闭且跨场不记忆）、采音前严格校验快照 `status === "running"` 且非空 `asr_mode !== "none"`；**Stop** 顺序执行 `stopCapture()` + `finishSession()`（失败展示「Retry Finish」）、结束后支持「Release session」调用 `DELETE /api/sessions/{id}`；无论通过界面 Stop 还是托盘 Stop 结束，再次点击 Start 均自然新建全新 UUID 会话。
   - 双轨音量表与设备选择：原生语义 `<meter>` + `tabular-nums` 实时显示 `sys`/`mic` 音量与状态，支持设备刷新与 AEC3 开关。
@@ -137,7 +142,7 @@ desktop/
   - 采用 `viewport-fit=cover`、`height: 100dvh`、安全区 `env(safe-area-inset-*)` 内边距与 `scroll-padding-bottom`；
   - `@media (pointer: coarse)` 下触控目标 `>= 44×44px`，桌面端保持紧凑 `>= 24×24px`；
   - 命名 CSS `@container` 查询与弹性换行工具栏，320px 宽屏下零水平溢出；窄屏优先展示实时字幕与顶部故障横幅，默认收起伴侣侧栏并支持一键滑出。
-- **客户端连接、质量监测与配对（`web/src/client.ts`、`web/src/store.ts`、`web/src/main.tsx`）**：
+- **客户端连接、质量监测与配对（`web/src/lib/client.ts`、`web/src/state/store.ts`、`web/src/main.tsx`）**：
   - 桌面模式经 `HostBridge.serverRequest` 发起全部 REST、经串行化队列（`nativeSubQueue` + `gen` 守卫）调度 `HostBridge.subscribeSessionEvents` + `subscribeNativeSession` 接收快照与实时事件（重连/切换会话直接调用原子替换的 `subscribeSessionEvents`，不在之前竞态触发 `unsubscribeSessionEvents`，仅在真正卸载/停止时调用 `unsubscribeSessionEvents`）；浏览器模式走同源 `credentials: 'same-origin'` + WS/SSE，在 WS 正常/异常关闭（含正常关闭码 `1000`）或 SSE EOF/断开时拉取一次 `/snapshot`，若 `status === "finished"` 则应用终态快照并立即停止重连循环。
   - 浏览器配对统一路径：启动时 `#pair=<code>` 片段与页面内手动输入配对码共用同一兑换与 URL 持久化流程——`#pair=` 在提交 `POST /api/pair` 前即经 `history.replaceState` 立即剥离，兑换成功后统一调用 `history.replaceState` 将 `?session=<session_id>` 写入浏览器地址栏（保留 `api`/`lang` 等非敏感查询参数，大小写无关剥离 `pair`/`code`/`token`/`auth`/`access_token` 及全部 `#hash`，绝不将配对码或 token 写入 URL），保证刷新页面时直接经 HttpOnly Cookie 恢复已配对会话而非回退到 `default`（403）。
   - 支持 `GET /api/sessions/{id}/quality` 轮询与固定规范端点 `POST /api/sessions/{id}/markers` 异常标记（显式处理 409/410/429），并按显式默认拒绝策略独立执行快照权限信号 `permissions.{edit_speakers, send_input, flag_anomaly}` 与 `viewer_role === "viewer"` 只读裁剪。
@@ -146,7 +151,7 @@ desktop/
 
 ## 3. 已对齐并接入的 4 项服务端接口契约（`app-api.md`）
 
-客户端（`sidear-io`、`desktop`、`web`）已与 `codex/sidear-server:design/app-api.md` 的 4 项核心契约完成对齐并全链路接入单一路径实现：
+客户端（`sidear-io`、`desktop`、`web`）已与 [app-api.md](app-api.md) 的 4 项核心契约完成对齐并全链路接入单一路径实现：
 
 1. **源绑定鉴权隔离、原生事件订阅与双端配对流**：
    - **桌面端**：原生进程仅在请求目标与 `paired_server_url` 同源（`scheme://host:effective_port`）时携带 `Authorization: Bearer <token>`（省略 `Origin` 避免反代 CSWSH 拦截）；WebView 绝不持有、传入或接收明文凭据（`DesktopConfig` 与全部 IPC 命令无 `auth_token` 字段/参数，仅暴露 `has_auth_token` 与 `paired_server_url`）。桌面所有 REST 经 `server_request` 代理，实时字幕与状态经原子替换 + `AtomicU64` 代际守卫的 `subscribe_session_events`（`RawEventSubscriber`：`GET /snapshot` → `WS /ws/sessions/{id}/events?since_seq={last_seq}`）转发至页面。

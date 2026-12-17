@@ -4,11 +4,13 @@ Sidear (an ear sidecar) is a local-first, remote-capable **real-time audio-seman
 
 ## Core Invariants (Single-Path Kernel)
 
+Separate **User Design** from **AI Design**: treat [design/user-design.md](design/user-design.md) as the persistent product, UX, and principles anchor (never silently overwritten or diluted by AI; user-requested changes are tracked cleanly in Git history), and see [design/README.md](design/README.md) for the full map of active AI-derived specs and archived history.
+
 Follow [the server extension boundaries](design/server-boundaries.md). Keep provider selection in composition, access decisions in policy, and persistence behind replaceable stores. For structural or public contract changes, write the design first and commit the implementation, documentation and contract tests together. Test doubles stay in tests. Use explicit offline mode for demos. Keep one canonical configuration and migrate callers together. Remove superseded arguments, aliases and implicit selection.
 
 Keep the kernel and clients provider-independent. Add business features only for an explicit use case and place each policy in its owning plugin. A disabled plugin must require no imports, models, credentials, or network calls. Use the ASR catalog for help and the session's declared mode for display.
 
-Read [design/architecture.md](design/architecture.md) for the single-path kernel contract, [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, non-negotiable invariants (Single Playback Authority, `ambient`/`query` boundary, `MediaStore` preemption, read-only agent sandbox), and verified platform constraints, and [design/v0.3-reliability-and-hardening.md](design/v0.3-reliability-and-hardening.md) for v0.3.1 capture recovery, ASR hardening, unified fault alerting, and frontend sync contracts before modifying architecture or adding capabilities.
+Read [design/user-design.md](design/user-design.md) for user-mandated product/UX anchors, [design/architecture.md](design/architecture.md) for the single-path kernel contract, [design/app-api.md](design/app-api.md) and [design/desktop-client.md](design/desktop-client.md) for multi-client session/pairing/host contracts, and [design/v1-foundation.md](design/v1-foundation.md) for the v1 building-block blueprint, L0→L3 roadmap, non-negotiable invariants (Single Playback Authority, `ambient`/`query` boundary, `MediaStore` preemption, read-only agent sandbox), and verified platform constraints before modifying architecture or adding capabilities.
 
 - **Honest layering, zero dual paths, no fake inheritance**:
   - **Core** (`src/sidear/core/`): `AudioRingBuffer`, `MediaStore`, `EventBus` + `GateRunner`, `SessionContext` / `SpeakerRegistry` / `SessionManager`, `SidearRuntime`.
@@ -32,35 +34,42 @@ Read [design/architecture.md](design/architecture.md) for the single-path kernel
   - `sidear serve`: the sole HTTP/WS/SSE/Web Sink + Streamable HTTP `/mcp` server (accepts `--asr qwen|xfyun|deepseek|deepseek-diarized|mock|none` — `--asr deepseek-diarized` (`LocalSpeakerTurns` + `DeepSeekASRProcessor`) is the default for every audio command. Missing dependencies or credentials fail startup; `--replay WAV` for live Web UI + `/mcp` replay; opt-in L2 flags `--archive DIR`, `--llm notes|qa|secretary`, `--tts none|openai|mock`, `--agent codex` with hermetic isolated `CODEX_HOME`, `--agent-prompt TEXT_OR_FILE` supporting `@path/to/file`, and repeatable `--plugin SPEC`; memory-only and zero-LLM/Agent by default). Other external MCP clients such as `agy` connect manually to `/mcp` or `sidear mcp`.
   - `sidear replay <wav>`: pure local CLI replay (`FileReplaySource -> Core -> ASR -> CliSubtitleSink`, no HTTP server).
   - `sidear mcp`: pure `stdio` MCP server for CLI agents (`agy` / `codex`). For Streamable HTTP `/mcp`, use `sidear serve`.
-  - `sidear read` / `sidear wait` / `sidear card` / `sidear speaker`: fast lazy-imported thin HTTP/SSE client commands (`src/sidear/client.py`) against a running `sidear serve` (`--server` / `--session` / `--json`, zero MCP config, per-session opt-in for any agent; `format_transcript` includes `seg=<seg_id>` per line; `sidear wait` blocks on SSE with idle debounce; `sidear read --what md --no-cards` exports clean transcript Markdown; `sidear speaker --seg` reassigns single segments).
+  - `sidear read` / `sidear wait` / `sidear card` / `sidear speaker` / `sidear pair` / `sidear help`: fast lazy-imported thin HTTP/SSE client and pairing management commands (`src/sidear/client.py`) against a running `sidear serve` (`--server` / `--session` / `--json`, zero MCP config, per-session opt-in for any agent; `format_transcript` includes `seg=<seg_id>` per line; `sidear wait` blocks on SSE with idle debounce; `sidear read --what md --no-cards` exports clean transcript Markdown; `sidear speaker --seg` reassigns single segments; `sidear pair` issues/lists/revokes desktop & viewer codes).
 
 ## Layout
 
-- `design/server-boundaries.md` and `design/app-api.md` — service extension rules and the desktop/mobile contract
-- `src/sidear/composition.py` and `providers.py` — application wiring, `ServeConfig`, provider selection and shared transcription factory
-- `src/sidear/app_sessions.py` and `access.py` — app session orchestration and request, stream and snapshot access policy
-- `src/sidear/pairing.py` and `incident_store.py` — revocable pairing and incident storage contracts with the default in-memory and local implementations
-- `src/sidear/quality.py` and `diagnostics.py` — per-track health, per-session consent, incident selection and retention
-- `design/architecture.md` — root single-path design, diagrams, and event contract
-- `design/v1-foundation.md` — v1 foundation blueprint: 8×7 building-block matrix, L0→L3 roadmap, invariants, verified platform constraints & day-1 checks
-- `design/v0.2-audio-quality-and-diarization.md` — v0.2 field-driven upgrade spec: pure-Rust AEC3, iFlytek RTASR LLM streaming diarization, onset `t_session` timeline, single-segment speaker reassignment, `sidear wait` & lazy CLI
-- `design/v0.3-reliability-and-hardening.md` — v0.3.1 hardening spec: WASAPI/PulseAudio recovery, device hot-switch, WS timeouts & single-writer guard, Xfyun hardening, universal `card.emit` (`ttl_sec=0` clear) fault alerting, Web live `seg_id` sync & global alert banner
-- `src/sidear/core/` — 9 canonical `EventType`s (`TrackRole`, `UserInput`, `MediaOut`), `AudioRingBuffer`, `MediaStore`, `EventBus` + `GateRunner` (task reset on cancel), `SessionContext` + `SpeakerRegistry` + `SessionManager`, ABCs + `SidearRuntime`
-- `src/sidear/sources/` — `FileReplaySource`, persistent WebSocket PCM ingest with `?role=`, JSON `eos`, and per-`(ctx, track)` single-active-writer guard (`ws_ingest.py`)
-- `src/sidear/processors/` — `Processor` plugins: ASR (`QwenASRProcessor` + `QwenStream` for explicit `--asr qwen` with local speaker labels, `DeepSeekASRProcessor` pipelined with onset `t_session` + `LocalSpeakerTurns` in `speaker_turns.py` for primary local-diarized `--asr deepseek-diarized`, `XfyunASRProcessor` streaming + `role_type=2` word-level diarization + idle auto-close + send/liveness timeouts + exponential backoff + `XFYUN_VAD_RMS` + native fault/reconnect alerts, `MockASRProcessor` with `TrackRole.QUERY` privacy), L2 3-tier bounded context (`context_window.py`), fast-track `LLMProcessor` + `notes`/`qa`/`secretary` presets (`llm.py`), streaming `TTSBackend` (`OpenAICompatTTSBackend`, `MockTTSBackend`, `ClauseSplitter`, `TTSProcessor` in `tts.py`), and read-only sandboxed slow-track `AgentProcessor` (`CodexAppServerDriver` with hermetic ephemeral `CODEX_HOME` in `agent.py`)
-- `src/sidear/health.py` — read-only universal ASR health monitor (`watch_asr_health`) emitting deterministic `alert-asr-<proc_id>` cards on consecutive errors without finalized progress and auto-clearing via `ttl_sec=0`
-- `src/sidear/sinks/` — `Sink` plugins (`CliSubtitleSink`, opt-in `JsonlArchiveSink` + pure `render_markdown` in `archive.py`)
-- `src/sidear/server.py` — FastAPI HTTP / SSE / WS external transport (`create_app`: sessions, `/transcript`, `/segments/{seg_id}/speaker`, `/inputs`, `/state`, `/context`, `/cards`, streaming media, `GET /api/sessions/{id}/export?format=md|json&include_cards=true|false`)
-- `src/sidear/client.py` — thin async HTTP/SSE client & text/JSON renderers (`format_transcript` includes `seg=<seg_id>`) backing `sidear read`, `sidear wait`, `sidear card`, and `sidear speaker`
-- `src/sidear/mcp_bridge.py` — `McpBridge` external Live MCP transport (`stdio` & Streamable HTTP `/mcp`, 9 session tools; `session_update_speaker(seg_id=...)` supports single-segment reassignment)
-- `src/sidear/cli.py` — lazy-imported single-mechanism CLI (`sidear serve`, `sidear replay`, `sidear mcp`, `sidear read`, `sidear wait`, `sidear card`, `sidear speaker`, `sidear help`)
-- `sidear-io/` — thin unified Rust native Audio I/O sidecar (pure-Rust `sonora` WebRTC AEC3 on `--sys` + `--mic` with `has_clock_drift` & `--no-aec` fallback; Windows WASAPI process-excluded loopback + 6-code capture recovery + default-device-change listener + best-effort `StreamOption::Raw`; Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with reopen loop & half-duplex anti-loop gate; WS connect/send timeouts + Ping-first loop + bounded PTT EOS + `alert-io-<track>` fault/auto-clear cards; `WH_KEYBOARD_LL` global PTT defaulting to `F9` on Windows / `Enter` on Linux; `<25ms` interruptible `media.out` playback; crash-safe volume ducking)
-- `web/` — lean Preact + TypeScript + Vite thin Web Sink (~1.5k LOC; CC Focus Mode, always-visible top fault alert banner even in CC Focus Mode, `(t_session, seq)` live sorting, live `seg_id` sync on `speaker.updated` & single-segment reassign UI, Ask AI `user.input`, streaming Web Audio PCM + container `media.out` playback muted by default, 1-click Export Markdown)
-- `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_deepseek_diarized.py`, `test_qwen_asr.py`, `test_local_speaker_turns.py`, `test_v02_features.py`, `test_v03_hardening.py`, `test_client_cli.py`, `test_cli_help.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`, `test_contracts.py`)
+- **Design (`design/`)**:
+  - `design/user-design.md` — **User Design anchor** (persistent product/UX/principles baseline; Git-tracked on user edits)
+  - `design/README.md` — repository documentation & layout index
+  - `design/architecture.md` — root single-path kernel design, diagrams, and event contract
+  - `design/server-boundaries.md` — service extension boundaries, single-path wiring, plugins, and Qwen 3.1 streaming ASR
+  - `design/app-api.md` — shared desktop/mobile/CLI session, quality, diagnostics, and pairing API contract
+  - `design/desktop-client.md` — client three-layer architecture (`sidear-io` / `desktop` / `web`) and local build limits
+  - `design/v1-foundation.md` — v1 foundation blueprint: 8×7 building-block matrix, L0→L3 roadmap, invariants & platform constraints
+  - `design/archive/` — completed historical specs (`client-server-proposal.md`, `v0.2-audio-quality-and-diarization.md`, `v0.3-reliability-and-hardening.md`)
+- **Python Server, Kernel & CLI (`src/sidear/`)**:
+  - `src/sidear/core/` — 9 canonical `EventType`s (`TrackRole`, `UserInput`, `MediaOut`), `AudioRingBuffer`, `MediaStore`, `EventBus` + `GateRunner` (task reset on cancel), `SessionContext` + `SpeakerRegistry` + `SessionManager`, ABCs + `SidearRuntime`
+  - `src/sidear/composition.py` and `providers.py` — application wiring, `ServeConfig`, provider catalog and shared transcription factory
+  - `src/sidear/app_sessions.py` and `access.py` — app session orchestration and request, stream and snapshot access policy
+  - `src/sidear/pairing.py` and `incident_store.py` — revocable pairing and incident storage contracts with default in-memory and local implementations
+  - `src/sidear/quality.py`, `diagnostics.py`, `health.py`, and `streams.py` — per-track quality, per-session consent diagnostics, universal ASR health monitor (`alert-asr-<proc_id>`), and stream wait/cancellation helpers
+  - `src/sidear/sources/` — `FileReplaySource`, persistent WebSocket PCM ingest with `?role=`, JSON `eos`, and per-`(ctx, track)` single-active-writer guard (`ws_ingest.py`)
+  - `src/sidear/processors/` — `Processor` plugins: ASR (`QwenASRProcessor` + `QwenStream` for explicit `--asr qwen` with local speaker labels, `DeepSeekASRProcessor` pipelined with onset `t_session` + `LocalSpeakerTurns` in `speaker_turns.py` for primary local-diarized `--asr deepseek-diarized`, `XfyunASRProcessor` streaming + `role_type=2` word-level diarization + idle auto-close + send/liveness timeouts + exponential backoff + `XFYUN_VAD_RMS` + native fault/reconnect alerts, `MockASRProcessor` with `TrackRole.QUERY` privacy), optional local glossary suggestions (`glossary.py`), L2 3-tier bounded context (`context_window.py`), fast-track `LLMProcessor` + `notes`/`qa`/`secretary` presets (`llm.py`), streaming `TTSBackend` (`OpenAICompatTTSBackend`, `MockTTSBackend`, `ClauseSplitter`, `TTSProcessor` in `tts.py`), and read-only sandboxed slow-track `AgentProcessor` (`CodexAppServerDriver` with hermetic ephemeral `CODEX_HOME` in `agent.py`)
+  - `src/sidear/sinks/` — `Sink` plugins (`CliSubtitleSink`, opt-in `JsonlArchiveSink` + pure `render_markdown` in `archive.py`)
+  - `src/sidear/server.py`, `mcp_bridge.py`, `client.py`, and `cli.py` — FastAPI HTTP/SSE/WS transport, `McpBridge` Live MCP (`stdio` & `/mcp`, 9 tools), thin async HTTP/SSE client, and lazy-imported CLI
+- **Native Capture, Desktop Host & Shared Web UI**:
+  - `sidear-io/` — thin unified Rust native Audio I/O library (`sidear_io`) + CLI sidecar (pure-Rust `sonora` WebRTC AEC3 on `--sys` + `--mic` with `has_clock_drift` & `--no-aec` fallback; Windows WASAPI process-excluded loopback + 6-code capture recovery + default-device-change listener + best-effort `StreamOption::Raw`; Linux PulseAudio/PipeWire-Pulse runtime `dlopen` with reopen loop & half-duplex anti-loop gate; WS connect/send timeouts + Ping-first loop + bounded PTT EOS + `alert-io-<track>` fault/auto-clear cards; `WH_KEYBOARD_LL` global PTT defaulting to `F9` on Windows / `Enter` on Linux; `<25ms` interruptible `media.out` playback; crash-safe volume ducking)
+  - `desktop/` — unified Tauri v2 desktop host (`src-tauri/src/{lib,settings,main}.rs`) embedding `web/dist` and `sidear_io` with system tray, origin-bound native Bearer auth, and generation-guarded event forwarding (see [desktop/README.md](desktop/README.md))
+  - `web/` — shared Preact + TypeScript + Vite Web Sink (`src/main.tsx`, `src/styles.css`, `src/components/`, `src/lib/`, `src/state/`, `scripts/check-ui.mjs`; live liquid-fill SVG source meters, single Settings drawer, CC Focus Mode, always-visible top fault alert banner, `(t_session, seq)` live sorting, live `seg_id` sync & single-segment reassign, Codex-style conversational AI rail, muted-by-default streaming Web Audio playback, 1-click Export Markdown)
+- **Deploy, Benchmarks, Examples & Tests**:
+  - `deploy/` — Linux Docker image, `compose.yaml`, offline `smoke.py`, and deployment guide ([deploy/README.md](deploy/README.md))
+  - `benchmarks/` — offline local speaker regression script & baseline results ([benchmarks/README.md](benchmarks/README.md))
+  - `examples/` — optional local session glossary sample (`math-glossary.json`)
+  - `tests/` — offline pytest suite (`test_core.py`, `test_processors.py`, `test_deepseek_diarized.py`, `test_qwen_asr.py`, `test_local_speaker_turns.py`, `test_glossary.py`, `test_app_sessions.py`, `test_server_boundaries.py`, `test_v02_features.py`, `test_v03_hardening.py`, `test_client_cli.py`, `test_cli_help.py`, `test_l2_archive.py`, `test_l2_cognition.py`, `test_l2_agent.py`, `test_l2_cli.py`, `test_contracts.py`)
 
 ## Commands
 
-Run Cargo from inside this checkout so the [shared build settings](.cargo/config.toml) apply to both Rust projects. On a shared development machine, run large builds sequentially across worktrees. If memory is tight, use `--jobs 1` and run focused tests first. See [local build limits](design/client-server.md#多端本机构建).
+Run Cargo from inside this checkout so the [shared build settings](.cargo/config.toml) apply to both Rust projects. On a shared development machine, run large builds sequentially across worktrees. If memory is tight, use `--jobs 1` and run focused tests first. See [local build limits](design/desktop-client.md#多端本机构建).
 
 ```bash
 uv sync --frozen                 # sync .venv without mutating uv.lock
@@ -72,7 +81,8 @@ uv run --frozen ruff format --check src tests  # formatting check
 uv run --frozen ty check src     # static typecheck
 uv run --frozen pytest           # run offline tests
 cd web && npm run lint && npm run typecheck && npm test && npm run build
-cd sidear-io && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cd sidear-io && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+cd desktop/src-tauri && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 ```
 
 ## Security & Hygiene
