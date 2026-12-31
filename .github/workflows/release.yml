@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
@@ -165,7 +165,7 @@ jobs:
           dist/sidear-io-windows-x86_64.exe --help >/dev/null
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset_name }}
           path: |
@@ -227,7 +227,7 @@ jobs:
           cat "dist/${asset_name}.sha256"
 
       - name: Upload desktop installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sidear-desktop-windows-x64
           path: |
@@ -250,7 +250,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: sidear-*
           path: dist
